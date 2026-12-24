@@ -2,6 +2,7 @@
 
 mod starlink;
 mod store;
+mod web;
 
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
@@ -144,6 +145,16 @@ fn serve() -> Result<(), String> {
     })
 }
 
+fn serve_web(options: web::Options) -> Result<(), String> {
+    let server = Server(Arc::new(Mutex::new(Starlink::new(Store::load()?))));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    runtime
+        .map_err(|e| e.to_string())?
+        .block_on(web::serve(options, move || server.clone()))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -156,11 +167,14 @@ fn main() {
             println!("That key is safe to share. The private half stays on this machine.");
         }),
         ["add-login", path] => add_login(path),
+        ["web", ref options @ ..] => web::Options::read(options).and_then(serve_web),
         [] if !std::io::stdin().is_terminal() => serve(),
         _ => Err(
             "Usage:\n  starlink-mcp setup             make this server's key\n  \
              starlink-mcp add-login <file>  store a login and try it\n  \
-             starlink-mcp                   serve MCP over stdio, started by an agent"
+             starlink-mcp                   serve MCP over stdio, started by an agent\n  \
+             starlink-mcp web --host <name> --team <name> --aud <tag> [--port 8788]\n  \
+             \x20                              serve MCP behind a Cloudflare Tunnel and Access"
                 .into(),
         ),
     };

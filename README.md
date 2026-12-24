@@ -107,6 +107,44 @@ That protects a copied file, not a server someone has taken over: they could use
 Starlink account. Run it as a user nothing else shares. It must be the same user the
 agent runs as, or set `STARLINK_MCP_HOME` for both.
 
+### For agents that need a web address
+
+Some agents, such as the Gemini app, only take a URL. For those the same server can run
+behind a Cloudflare Tunnel, with Cloudflare Access as the sign-in. It listens only on
+the machine itself, and refuses any request that Access has not signed for it.
+
+1. In Cloudflare Zero Trust, add an **Access application** (self-hosted) for the name you
+   want, say `starlink.example.com`, with one policy: allow your own email. In its
+   advanced settings turn on **Managed OAuth**, and allow your agent's redirect address.
+   Note the application's **AUD tag** and your **team name**. Do this before step 3, so
+   that the address is never open.
+2. Start the server. To keep it running, make `/etc/systemd/system/starlink-mcp.service`:
+
+   ```ini
+   [Unit]
+   Description=Starlink MCP server
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   User=ubuntu
+   ExecStart=/home/ubuntu/dishylink-rs/target/release/starlink-mcp web --host starlink.example.com --team YOUR-TEAM --aud YOUR-AUD-TAG
+   Restart=on-failure
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   ```bash
+   sudo systemctl enable --now starlink-mcp
+   ```
+
+3. In your tunnel, add the public hostname `starlink.example.com` with the service
+   `http://127.0.0.1:8788`. Leave the HTTP Host header setting empty.
+4. Give your agent `https://starlink.example.com/mcp`.
+
+`journalctl -u starlink-mcp` says why a request was refused.
+
 ## Checking it
 
 There is no ported unit-test suite. Correctness is judged by the validator, which
