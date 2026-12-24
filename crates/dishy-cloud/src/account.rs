@@ -13,6 +13,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_AFTER: Duration = Duration::from_millis(700);
 /// One hostname is several edges, and a bad one resets the connection.
 const ATTEMPTS: usize = 3;
+/// An old account can hold many. Each costs a request.
+const MOST_LINES: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CloudError {
@@ -199,27 +201,48 @@ impl Account {
             .map_err(|_| CloudError::Unreadable(step))
     }
 
+    fn get(&self, step: &'static str, path: &str) -> Result<Value, CloudError> {
+        let call = || {
+            let request = self.http.get(format!("{}{path}", self.api_url));
+            let request = request.header("cookie", self.session.header());
+            request.header("accept", "application/json").call()
+        };
+        self.json(step, retrying(call))
+    }
+
+    /// The account's service lines, as (account number, line number).
+    fn lines(&self) -> Result<Vec<(String, String)>, CloudError> {
+        let step = "finding the account";
+        let path = "/webagg/v2/accounts/service-lines?limit=100&page=0&isConverting=false\
+            &serviceAddressId=&onlyActive=false&searchString=&onlyNoUts=false";
+        let reply = self.get(step, path)?;
+        let rows = reply["content"]["results"].as_array().into_iter().flatten();
+        let text = |row: &Value, key: &str| Some(row[key].as_str()?.to_owned());
+        let lines: Vec<_> = rows
+            .filter_map(|row| {
+                Some((
+                    text(row, "accountReferenceId")?,
+                    text(row, "serviceLineNumber").unwrap_or_default(),
+                ))
+            })
+            .collect();
+        if lines.is_empty() {
+            Err(CloudError::Unreadable(step))
+        } else {
+            Ok(lines)
+        }
+    }
+
     /// The account's cached telemetry, one row per device.
     pub fn devices(&mut self) -> Result<Vec<Device>, CloudError> {
         self.signed_in(|account| {
-            let cookie = account.session.header();
-            let get = |path: &str| {
-                let url = format!("{}{path}", account.api_url);
-                account
-                    .http
-                    .get(url)
-                    .header("cookie", &cookie)
-                    .header("accept", "application/json")
-            };
-            let lines = "/webagg/v2/accounts/service-lines?limit=100&page=0&isConverting=false\
-                &serviceAddressId=&onlyActive=false&searchString=&onlyNoUts=false";
-            let lines = account.json("finding the account", retrying(|| get(lines).call()))?;
-            let number = lines["content"]["results"][0]["accountReferenceId"]
-                .as_str()
-                .ok_or(CloudError::Unreadable("finding the account"))?;
+            let number = &account.lines()?[0].0;
             let post = || {
                 let url = format!("{}/device-data/cache/v1/telemetry", account.api_url);
-                let request = account.http.post(url).header("cookie", &cookie);
+                let request = account
+                    .http
+                    .post(url)
+                    .header("cookie", account.session.header());
                 request
                     .header("accept", "application/json")
                     .send_json(json!({ "accountNumber": number }))
@@ -227,6 +250,24 @@ impl Account {
             Ok(devices_from(
                 &account.json("reading telemetry", retrying(post))?,
             ))
+        })
+    }
+
+    /// Data use by billing cycle, one reply per service line, as Starlink sends it.
+    pub fn data_usage(&mut self) -> Result<Vec<Value>, CloudError> {
+        self.signed_in(|account| {
+            let lines = account.lines()?;
+            let lines = lines
+                .iter()
+                .filter(|(_, line)| !line.is_empty())
+                .take(MOST_LINES);
+            let usage = lines.map(|(number, line)| {
+                let path = format!(
+                    "/telemetryagg/v1/data-usage/account/{number}/service-line/{line}/annotated"
+                );
+                Ok(account.get("reading data use", &path)?["content"].take())
+            });
+            usage.collect()
         })
     }
 
@@ -343,6 +384,32 @@ fn devices_from(telemetry: &Value) -> Vec<Device> {
 }
 
 /// Numbers arrive as numbers or as text.
-fn number(value: &Value) -> Option<f64> {
-    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+pub fn number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|n: &f64| n.is_finite())
+}
+
+/// The main router on a dish, as the dish's own status names it. An account may hold
+/// several kits, and nothing in its list says which router goes with which dish.
+pub fn main_router(status: &Value) -> Result<String, &'static str> {
+    let routers = status["downstreamRouters"]
+        .as_object()
+        .into_iter()
+        .flatten();
+    let fresh_after = chrono::Utc::now().timestamp_millis() as f64 - 60_000.0;
+    // Listing a router with no time is itself the dish's word that it is there.
+    let fresh = routers.filter(|(_, entry)| {
+        number(&entry["lastSeen"]).is_none_or(|ns| ns <= 0.0 || ns / 1e6 > fresh_after)
+    });
+    let fresh: Vec<_> = fresh.collect();
+    if fresh.iter().any(|(_, entry)| entry["role"] == "BYPASSED") {
+        return Err("This dish's Starlink router is bypassed, so it cannot run one.");
+    }
+    let main = fresh
+        .iter()
+        .find(|(_, entry)| entry["role"] == "CONTROLLER");
+    let main = main.ok_or("The dish named no main router of its own, so none can be run.")?;
+    Ok(main.0.clone())
 }

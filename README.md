@@ -10,6 +10,7 @@ desktop monitor. Early work: phase 0, a prototype of the risky parts.
 | `crates/dishy-device` | Protobuf and gRPC-web client for the dish and router |
 | `crates/dishy-app` | The desktop app |
 | `crates/dishy-cloud` | The user's own Starlink account, and `starlink-check` |
+| `crates/dishy-mcp` | `starlink-mcp`, for AI agents, and `starlink-login` |
 | `crates/dishy-signin` | The Starlink sign-in window, a separate short-lived process |
 | `crates/dishy-probe` | Answers the validator's questions ([PROTOCOL.md](PROTOCOL.md)) |
 | `validator/` | Compares this code with the original app, input by input |
@@ -51,6 +52,60 @@ cargo build --release -p dishy-signin -p dishy-cloud
 ```
 
 On Windows, run `target\release\starlink-check.exe`.
+
+## Letting an AI agent check on your Starlink
+
+`starlink-mcp` is an MCP server that works through your Starlink account, so it can run
+on a VPS far from the dish. It reports status, obstructions, alignment, the last 15
+minutes and data use, and can run a speed test: one every 30 minutes, four a day. It
+cannot reboot, move or reconfigure anything.
+
+**1. On the server** (Ubuntu shown), install Rust and what the build needs, then build
+and make the server's key:
+
+```bash
+sudo apt install -y build-essential pkg-config libssl-dev
+```
+
+```bash
+cargo build --release -p dishy-mcp
+```
+
+```bash
+./target/release/starlink-mcp setup
+```
+
+**2. On your own computer**, build the sign-in tool and run it with the `age1...` key the
+server printed. It saves `starlink-login.age`, which only that server can open:
+
+```bash
+cargo build --release -p dishy-signin -p dishy-mcp
+```
+
+```bash
+./target/release/starlink-login age1...
+```
+
+**3. Copy that file to the server**, then add it there. This also asks Starlink about
+your dish, so you see at once whether it works from that machine:
+
+```bash
+./target/release/starlink-mcp add-login starlink-login.age
+```
+
+**4. Tell your agent** to start `target/release/starlink-mcp`, by its full path and with
+no arguments, as a stdio MCP server. In most agents that is:
+
+```json
+{ "mcpServers": { "starlink": { "command": "/home/you/dishylink-rs/target/release/starlink-mcp" } } }
+```
+
+Repeat steps 2 and 3 when Starlink ends the login. The agent will say so.
+
+The login is kept encrypted in `~/.config/starlink-mcp`, beside the key that opens it.
+That protects a copied file, not a server someone has taken over: they could use your
+Starlink account. Run it as a user nothing else shares. It must be the same user the
+agent runs as, or set `STARLINK_MCP_HOME` for both.
 
 ## Checking it
 

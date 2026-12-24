@@ -2,7 +2,9 @@
 //! each thing once, and prints what came back. Nothing is stored, and nothing
 //! printed identifies the account, the devices or where they are.
 
-use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, Session, signin};
+use dishy_cloud::{
+    Account, CloudError, Device, DeviceKind, Read, Session, main_router, number, signin,
+};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
@@ -90,13 +92,6 @@ fn line(label: &str, value: impl std::fmt::Display) {
     println!("  {label:<26}{value}");
 }
 
-fn number(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .filter(|n| n.is_finite())
-}
-
 fn shown(value: Option<f64>, digits: usize, unit: &str) -> String {
     value.map_or("not included".into(), |value| {
         format!("{value:.digits$}{unit}")
@@ -114,29 +109,6 @@ fn reported(dish: &Device) -> String {
         ..172_800.0 => format!("{:.0} h ago", age / 3600.0),
         _ => format!("{:.0} days ago", age / 86_400.0),
     }
-}
-
-/// The main router on this dish, as the dish itself says. The account may hold other
-/// kits, and nothing in its own list says which router goes with which dish.
-fn main_router(status: &Value) -> Result<String, &'static str> {
-    let routers = status["downstreamRouters"]
-        .as_object()
-        .into_iter()
-        .flatten();
-    let fresh_after = chrono::Utc::now().timestamp_millis() as f64 - 60_000.0;
-    // Listing a router with no time is itself the dish's word that it is there.
-    let fresh = routers.filter(|(_, entry)| {
-        number(&entry["lastSeen"]).is_none_or(|ns| ns <= 0.0 || ns / 1e6 > fresh_after)
-    });
-    let fresh: Vec<_> = fresh.collect();
-    if fresh.iter().any(|(_, entry)| entry["role"] == "BYPASSED") {
-        return Err("This dish's Starlink router is bypassed, so it cannot run one.");
-    }
-    let main = fresh
-        .iter()
-        .find(|(_, entry)| entry["role"] == "CONTROLLER");
-    let main = main.ok_or("The dish named no main router of its own, so none can be run.")?;
-    Ok(main.0.clone())
 }
 
 fn telemetry(dish: &Device) {

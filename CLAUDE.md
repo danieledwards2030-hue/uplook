@@ -14,6 +14,8 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
   Starlink. `dishy-cloud` follows no redirects for that reason.
 - `dishy-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for. Do not add a general "send any request".
+- `starlink-mcp` answers an AI agent: no tool may change anything, bar the speed test
+  and its limits, and no answer may carry an ID, address or location.
 
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the
