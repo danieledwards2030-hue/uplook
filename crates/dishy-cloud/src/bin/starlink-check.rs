@@ -51,34 +51,36 @@ fn run() -> Result<(), Error> {
             count(DeviceKind::Router)
         ),
     );
-    // The one that reported last, in case an old kit is still on the account.
-    let newest = |kind: DeviceKind| {
-        let of_kind = devices.iter().filter(|device| device.kind == kind);
-        of_kind.max_by(|a, b| a.reported_ms.total_cmp(&b.reported_ms))
-    };
-    let dish = newest(DeviceKind::Dish);
-    // A mesh node is a router too. The main one is no hops from itself.
-    let main_router =
-        |device: &&Device| device.get("WifiHopsFromController").and_then(number) == Some(0.0);
-    let router = devices
+    // An account can hold several kits. Look at the one that reported last.
+    let mut dishes: Vec<_> = devices
         .iter()
-        .filter(|device| device.kind == DeviceKind::Router)
-        .find(main_router)
-        .or_else(|| newest(DeviceKind::Router).filter(|_| count(DeviceKind::Router) == 1));
-
-    if let Some(dish) = dish {
-        telemetry(dish);
-        relayed(&mut account, &dish.id);
-    } else {
-        println!("\nThe account named no dish, so nothing could be asked of one.");
-    }
-    println!("\nSPEED TEST");
-    match router {
-        None => println!("  The account named no main router, so none can be run."),
-        Some(router) if router.get("WifiIsBypassed").is_some_and(|v| v == true) => {
-            println!("  Your Starlink router is bypassed, so it cannot run one.");
+        .filter(|d| d.kind == DeviceKind::Dish)
+        .collect();
+    dishes.sort_by(|a, b| b.reported_ms.total_cmp(&a.reported_ms));
+    if dishes.len() > 1 {
+        for (index, dish) in dishes.iter().enumerate() {
+            let chosen = if index == 0 {
+                " (the one checked below)"
+            } else {
+                ""
+            };
+            line(
+                &format!("Dish {}", index + 1),
+                format!("last reported {}{chosen}", reported(dish)),
+            );
         }
-        Some(router) => speed_test(&mut account, &router.id)?,
+    }
+    let Some(dish) = dishes.first() else {
+        println!("\nThe account named no dish, so nothing could be asked of one.");
+        return Ok(());
+    };
+    telemetry(dish);
+    let status = relayed(&mut account, &dish.id);
+
+    println!("\nSPEED TEST");
+    match main_router(&status) {
+        Ok(router) => speed_test(&mut account, &router)?,
+        Err(why) => println!("  {why}"),
     }
     println!("\nDone. This output holds no login, IDs or addresses, so it is safe to share.");
     Ok(())
@@ -101,16 +103,44 @@ fn shown(value: Option<f64>, digits: usize, unit: &str) -> String {
     })
 }
 
-fn telemetry(dish: &Device) {
+fn reported(dish: &Device) -> String {
+    if dish.reported_ms <= 0.0 {
+        return "at an unknown time".into();
+    }
     let age = (chrono::Utc::now().timestamp_millis() as f64 - dish.reported_ms) / 1000.0;
-    line(
-        "Last report",
-        if dish.reported_ms > 0.0 {
-            format!("{age:.0} s ago")
-        } else {
-            "unknown".into()
-        },
-    );
+    match age {
+        ..120.0 => format!("{age:.0} s ago"),
+        ..7200.0 => format!("{:.0} min ago", age / 60.0),
+        ..172_800.0 => format!("{:.0} h ago", age / 3600.0),
+        _ => format!("{:.0} days ago", age / 86_400.0),
+    }
+}
+
+/// The main router on this dish, as the dish itself says. The account may hold other
+/// kits, and nothing in its own list says which router goes with which dish.
+fn main_router(status: &Value) -> Result<String, &'static str> {
+    let routers = status["downstreamRouters"]
+        .as_object()
+        .into_iter()
+        .flatten();
+    let fresh_after = chrono::Utc::now().timestamp_millis() as f64 - 60_000.0;
+    // Listing a router with no time is itself the dish's word that it is there.
+    let fresh = routers.filter(|(_, entry)| {
+        number(&entry["lastSeen"]).is_none_or(|ns| ns <= 0.0 || ns / 1e6 > fresh_after)
+    });
+    let fresh: Vec<_> = fresh.collect();
+    if fresh.iter().any(|(_, entry)| entry["role"] == "BYPASSED") {
+        return Err("This dish's Starlink router is bypassed, so it cannot run one.");
+    }
+    let main = fresh
+        .iter()
+        .find(|(_, entry)| entry["role"] == "CONTROLLER");
+    let main = main.ok_or("The dish named no main router of its own, so none can be run.")?;
+    Ok(main.0.clone())
+}
+
+fn telemetry(dish: &Device) {
+    line("Last report", reported(dish));
     let of = |column: &str| dish.get(column).and_then(number);
     line(
         "Obstructed time",
@@ -127,8 +157,10 @@ fn failure(error: &CloudError, id: &str) -> String {
     format!("NO: {}", error.to_string().replace(id, "<device>"))
 }
 
-fn relayed(account: &mut Account, id: &str) {
+/// Prints what the dish answers, and gives back its status.
+fn relayed(account: &mut Account, id: &str) -> Value {
     println!("\nASKED OF THE DISH THROUGH THE ACCOUNT");
+    let mut known = Value::Null;
     match account.read(id, Read::DishStatus) {
         Err(error) => line("Live status", failure(&error, id)),
         Ok(status) if !status.is_object() => line("Live status", "NO: the reply was empty"),
@@ -149,6 +181,7 @@ fn relayed(account: &mut Account, id: &str) {
             let lost = at("/obstructionStats/fractionObstructed").unwrap_or(0.0) * 100.0;
             line("  Sky obstructed", format!("{lost:.2}%"));
             alignment(&status["alignmentStats"]);
+            known = status;
         }
     }
     match account.read(id, Read::DishHistory) {
@@ -178,6 +211,7 @@ fn relayed(account: &mut Account, id: &str) {
             );
         }
     }
+    known
 }
 
 fn alignment(stats: &Value) {
