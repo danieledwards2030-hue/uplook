@@ -12,7 +12,7 @@ Expected results follow from the rule as written, never from what the Rust does.
 | 4 | `expandIpv6` and callers | More than eight groups around `::` throws | Not an address: `null`, as for any other malformed one |
 | 5 | `parseScheduleParam` | A blank weekday reads as Sunday, and an empty start or end as minute 0 | Neither is a number, so the entry is treated as any other unreadable one is |
 | 6 | Dish readings of `"NaN"` in power, throughput or drop rate | Joined as text into the sums | Reads as 0, like a missing reading |
-| 7 | `ClientTotalsCore.observe`, adopting an entry | An entry filed under a merged device's key, not its own, stays there as well when its device returns with a new id, so the device is listed twice | The entry moves: it is listed once, under the new key |
+| 7 | `ClientTotalsCore.observe`, adopting an entry | An entry can be filed under a merged device's key, not its own. When its device returns with a new id, the entry stays there as well, so the device is listed twice, and any other entry filed under the device's old id is deleted | The entry moves: it is listed once, under the new key, and no other entry is touched. The key it was filed under becomes an alias of the new key, just as its old id does and straight after it, and aliases that led to it now lead to the new key |
 
 "Local start" of a day is midnight, or the first moment after it on a day whose
 midnight a clock change skips.

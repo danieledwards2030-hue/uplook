@@ -514,7 +514,8 @@ impl ClientTotals {
             known_by_mac
                 .then(|| self.orphan(key, live, |state| state.mac_address == seen.mac_address))?
         });
-        let Some(mut state) = orphan.and_then(|held| self.states.shift_remove(&held)) else {
+        let adopted = orphan.and_then(|held| Some((self.states.shift_remove(&held)?, held)));
+        let Some((mut state, held_under)) = adopted else {
             let fresh = TotalState::new(seen.client_id, seen.mac_address, seen.name, seen.at_ms);
             self.states.insert(key.to_owned(), fresh);
             return;
@@ -524,8 +525,11 @@ impl ClientTotals {
         state.mac_address = seen.mac_address.to_owned();
         state.last_poll_ms = 0.0;
         self.states.insert(key.to_owned(), state);
-        if previous != key {
-            self.redirect(&previous, key);
+        self.redirect(&previous, key);
+        // After a merge it can be filed under a key that is not its own, which saved
+        // limits may name.
+        if held_under != previous {
+            self.redirect(&held_under, key);
         }
     }
 
