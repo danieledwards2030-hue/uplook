@@ -12,7 +12,7 @@ use std::time::Duration;
 /// The original recorder's own cadence. Do not shorten it.
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const DEMO_EVERY: Duration = Duration::from_secs(1);
-const RETENTION_MS: f64 = 6.0 * 3_600_000.0;
+pub const RETENTION_MS: f64 = 6.0 * 3_600_000.0;
 const TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn record(&self, held: &mut TelemetryAccumulator, window: HistoryWindow, status: Value) {
+    pub fn record(&self, held: &mut TelemetryAccumulator, window: HistoryWindow, status: Value) {
         let fresh = held.ingest(window, RouterReadings::default()).len();
         let mut live = self.read();
         live.samples = held.samples().to_vec();

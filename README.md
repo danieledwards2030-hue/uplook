@@ -23,17 +23,21 @@ packages for GTK 3, WebKitGTK 4.1, xkbcommon, libxdo and Ayatana AppIndicator.
 cargo run --release -p dishy-app
 ```
 
-That replays bundled samples and touches no network. Add `-- --dish` to poll your
-own dish every five seconds, with the original Dishylink closed. It never contacts the
-router. The sign-in button needs `cargo build --release` first, which builds the
-helper beside the app.
+That shows bundled samples until you sign in to Starlink, then your own dish as your
+account sees it: the last 15 minutes, the obstruction map and data use. It works from
+anywhere, loads when you sign in and when you press Refresh, and forgets the login
+when it closes. The sign-in button needs `cargo build --release` first, which builds
+its helper beside the app.
+
+Add `-- --dish` to read your own dish over your home network every five seconds, with
+the original Dishylink closed. It never contacts the router.
 
 ```bash
 cargo run --release -p dishy-app -- --self-test .
 ```
 
-That checks closing to the tray, recording while hidden, the 3D view and the
-floating widget on your own system, and saves two screenshots.
+That checks closing to the tray, recording while hidden and the 3D view on your own
+system, and saves two screenshots.
 
 ## Checking it
 

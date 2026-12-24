@@ -99,14 +99,9 @@ impl SelfTest {
                     app.painted == self.painted,
                 );
                 app.open(ctx);
-                app.widget.open = true;
             }
             4 => {
                 check("the window came back", app.painted > self.painted);
-                check(
-                    "the widget has a window of its own",
-                    app.widget.has_own_window(),
-                );
                 self.screenshot(ctx, "reopened.png");
             }
             _ => app.quit(ctx),

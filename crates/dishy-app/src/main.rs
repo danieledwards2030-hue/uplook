@@ -1,7 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Phase 0 prototype: closing to the tray while recording goes on, the 3D view, the
-//! floating widget and the sign-in hand-over.
+//! Phase 0 prototype: closing to the tray while recording goes on, the 3D view and the
+//! sign-in hand-over.
 
+mod account;
 mod app;
 mod feed;
 mod selftest;
@@ -12,7 +13,7 @@ use eframe::egui;
 
 const USAGE: &str = "dishy-app [--dish] [--self-test <folder>]
 
-  --dish                poll your dish; without it, bundled samples are replayed
+  --dish                poll your dish; without it, samples show until you sign in
   --self-test <folder>  check the prototype's risky parts, save screenshots, exit";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

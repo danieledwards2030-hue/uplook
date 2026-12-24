@@ -1,18 +1,14 @@
-use crate::feed::{self, Shared, Source};
+use crate::account::AccountFeed;
+use crate::feed::{self, Shared, Source, now_ms};
 use crate::selftest::{Failures, SelfTest};
 use crate::sky::Sky;
 use crate::tray::{self, Command, Tray};
-use dishy_cloud::{
-    Session,
-    signin::{self, Outcome},
-};
+use dishy_cloud::signin::{self, Outcome};
 use dishy_core::telemetry::TelemetrySample;
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
 use egui_plot::{Line, Plot, PlotPoints};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 const SURFACE: Color32 = Color32::from_rgb(12, 12, 12);
@@ -24,69 +20,17 @@ const AMBER: Color32 = Color32::from_rgb(224, 164, 34);
 const CRITICAL: Color32 = Color32::from_rgb(244, 63, 94);
 const CHART_MINUTES: f64 = 15.0;
 
-#[derive(Default)]
-pub struct Widget {
-    pub open: bool,
-    own_window: Arc<AtomicBool>,
-}
-
-impl Widget {
-    pub fn has_own_window(&self) -> bool {
-        self.own_window.load(Ordering::Relaxed)
-    }
-
-    /// The Windows throughput pill: frameless, always on top, draggable.
-    fn show(&self, ctx: &egui::Context, shared: &Shared) {
-        let (shared, own_window) = (shared.clone(), self.own_window.clone());
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Dishylink widget")
-            .with_inner_size([190.0, 30.0])
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(true)
-            .with_taskbar(false)
-            .with_has_shadow(false)
-            .with_active(false)
-            .with_always_on_top();
-        let id = egui::ViewportId::from_hash_of("widget");
-        ctx.show_viewport_deferred(id, builder, move |ui, class| {
-            own_window.store(class == egui::ViewportClass::Deferred, Ordering::Relaxed);
-            let newest = shared.read().samples.last().cloned();
-            let pill = Color32::from_rgba_unmultiplied(20, 22, 26, 224);
-            egui::Frame::new()
-                .fill(pill)
-                .corner_radius(6)
-                .inner_margin(6)
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        rate(ui, 1.0, DOWN, newest.as_ref().map(|s| s.downlink_bps));
-                        rate(ui, -1.0, UP, newest.as_ref().map(|s| s.uplink_bps));
-                        ui.allocate_space(ui.available_size());
-                    });
-                });
-            let whole = ui.interact(
-                ui.max_rect(),
-                ui.scope_id().with("drag"),
-                egui::Sense::drag(),
-            );
-            if whole.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            ui.ctx().request_repaint_after_secs(1.0);
-        });
-    }
-}
-
 pub struct App {
     pub shared: Shared,
     pub tray: Tray,
-    pub widget: Widget,
     pub hidden: bool,
     /// Frames drawn, so the self-test can tell hidden from merely unseen.
     pub painted: usize,
     sky: Result<Sky, String>,
     signing_in: Option<Receiver<Outcome>>,
-    account: Option<Result<Session, String>>,
+    account: Option<AccountFeed>,
+    account_error: Option<String>,
+    source: Source,
     quitting: bool,
     test: Option<SelfTest>,
 }
@@ -110,12 +54,13 @@ impl App {
         Ok(Self {
             shared: feed::start(source, wake.clone()),
             tray: tray::start(wake),
-            widget: Widget::default(),
             hidden: false,
             painted: 0,
             sky: Sky::new(gl),
             signing_in: None,
             account: None,
+            account_error: None,
+            source,
             quitting: false,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
         })
@@ -136,61 +81,130 @@ impl App {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
+    /// The account's readings stand in for the samples, never for a dish being polled.
+    fn account_shown(&self) -> Option<&AccountFeed> {
+        self.account
+            .as_ref()
+            .filter(|_| self.source == Source::Demo)
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, error: Option<&str>) {
         ui.horizontal(|ui| {
             ui.heading("Dishylink");
-            match error {
-                Some(error) => ui.label(RichText::new(error).color(CRITICAL)),
-                None => {
-                    dot(ui, UP);
-                    ui.label(RichText::new("Recording").color(UP))
-                }
+            let (color, text) = match (error, self.source) {
+                (Some(error), _) => (CRITICAL, error),
+                (None, Source::Dish) => (UP, "Recording"),
+                (None, Source::Demo) if self.account.is_some() => (UP, "Your dish"),
+                (None, Source::Demo) => (AMBER, "Sample data. Sign in to see your own dish"),
             };
+            dot(ui, color);
+            ui.label(RichText::new(text).color(color));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut self.widget.open, "Floating widget");
                 if self.signing_in.is_some() {
                     ui.spinner();
+                } else if self.account.is_some() {
+                    if ui.button("Sign out").clicked() {
+                        self.account = None;
+                    }
                 } else if ui.button("Sign in to Starlink").clicked() {
+                    self.account_error = None;
                     let ctx = ui.ctx().clone();
                     self.signing_in = Some(signin::start(move || ctx.request_repaint()));
                 }
-                match &self.account {
-                    Some(Ok(session)) => {
-                        let count = session.cookie_count();
-                        ui.label(format!("Session received ({count} cookies)"));
-                    }
-                    Some(Err(error)) => {
-                        ui.label(RichText::new(error).color(CRITICAL));
-                    }
-                    None => {}
-                }
             });
         });
+        if let Some(error) = &self.account_error {
+            ui.label(RichText::new(error).color(CRITICAL));
+        }
     }
 }
 
-/// The bundled fonts have no filled circle or arrows, so both are drawn.
+fn time_since(at_ms: f64) -> String {
+    let seconds = ((now_ms() - at_ms) / 1000.0).max(0.0);
+    match seconds {
+        ..60.0 => "just now".into(),
+        ..7200.0 => format!("{:.0} min ago", (seconds / 60.0).floor()),
+        ..172_800.0 => format!("{:.0} h ago", (seconds / 3600.0).floor()),
+        _ => format!("{:.0} days ago", (seconds / 86_400.0).floor()),
+    }
+}
+
+/// What the account adds to the dashboard, and when it was read.
+fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
+    let overview = account.overview();
+    let mut load = None;
+    ui.horizontal_wrapped(|ui| {
+        let chosen = overview.chosen;
+        let name = |at: usize| {
+            let reported = overview.reported_ms[at];
+            let when = if reported > 0.0 {
+                format!("reported {}", time_since(reported))
+            } else {
+                "has not reported".into()
+            };
+            format!("Dish {}, {when}", at + 1)
+        };
+        match overview.reported_ms.len() {
+            0 => {}
+            1 => {
+                ui.label(name(0));
+            }
+            count => {
+                ui.add_enabled_ui(!overview.loading, |ui| {
+                    egui::ComboBox::from_id_salt("dish")
+                        .width(210.0)
+                        .selected_text(name(chosen))
+                        .show_ui(ui, |ui| {
+                            for at in 0..count {
+                                if ui.selectable_label(at == chosen, name(at)).clicked() {
+                                    load = Some(at);
+                                }
+                            }
+                        });
+                });
+            }
+        }
+        let mut fact = |label: &str, value: Option<String>| {
+            if let Some(value) = value {
+                ui.label(RichText::new(label).color(MUTED));
+                ui.label(value);
+            }
+        };
+        fact(
+            "Up",
+            overview.uptime_s.map(|s| format!("{:.1} h", s / 3600.0)),
+        );
+        fact(
+            "Signal quality",
+            overview.signal_quality.map(|q| format!("{q:.2}")),
+        );
+        fact(
+            "Data this cycle",
+            overview.used_gb.map(|gb| format!("{gb:.1} GB")),
+        );
+        fact("Loaded", overview.loaded_ms.map(time_since));
+        if overview.loading {
+            ui.spinner();
+            ui.label(RichText::new("Loading from Starlink").color(MUTED));
+        } else if ui.button("Refresh").clicked() {
+            load = Some(chosen);
+        }
+    });
+    if let Some(error) = &overview.error {
+        ui.label(RichText::new(error).color(CRITICAL));
+    }
+    drop(overview);
+    if let Some(dish) = load {
+        account.load(dish);
+    }
+    // Keeps the ages above true while nothing else is drawing.
+    ui.ctx().request_repaint_after_secs(20.0);
+}
+
+/// The bundled fonts have no filled circle, so it is drawn.
 fn dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.5, color);
-}
-
-/// A rate behind an arrow, which points down for 1 and up for -1.
-fn rate(ui: &mut egui::Ui, direction: f32, color: Color32, bps: Option<f64>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
-    let along = egui::vec2(0.0, 9.0 * direction);
-    ui.painter().arrow(
-        rect.center() - along / 2.0,
-        along,
-        egui::Stroke::new(1.5, color),
-    );
-    let text = bps.map_or("—".into(), |bps| format!("{:.1} Mbps", bps / 1e6));
-    ui.label(
-        RichText::new(text)
-            .color(Color32::WHITE)
-            .strong()
-            .size(11.0),
-    );
 }
 
 fn tile(ui: &mut egui::Ui, label: &str, value: Option<f64>, digits: usize, unit: &str) {
@@ -269,7 +283,6 @@ impl eframe::App for App {
         while let Ok(command) = self.tray.commands.try_recv() {
             match command {
                 Command::Open => self.open(ctx),
-                Command::ToggleWidget => self.widget.open = !self.widget.open,
                 Command::Quit => self.quit(ctx),
             }
         }
@@ -282,9 +295,23 @@ impl eframe::App for App {
         }
         if let Some(outcome) = self.signing_in.as_ref().and_then(|o| o.try_recv().ok()) {
             self.signing_in = None;
-            if let Some(result) = outcome.transpose() {
-                self.account = Some(result);
+            match outcome {
+                Ok(Some(session)) => {
+                    let ctx = ctx.clone();
+                    self.account = Some(AccountFeed::start(session, move || ctx.request_repaint()));
+                }
+                // The window was closed.
+                Ok(None) => {}
+                Err(error) => self.account_error = Some(error),
             }
+        }
+        if self
+            .account
+            .as_ref()
+            .is_some_and(|account| account.overview().signed_out)
+        {
+            self.account = None;
+            self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
@@ -293,10 +320,10 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let shared = self.shared.clone();
-        if self.widget.open {
-            self.widget.show(ui.ctx(), &shared);
-        }
+        let shared = self
+            .account_shown()
+            .map_or(&self.shared, |account| &account.live)
+            .clone();
         // Some systems keep asking for frames from a hidden window.
         if self.hidden {
             return;
@@ -319,6 +346,9 @@ impl eframe::App for App {
         };
         egui::CentralPanel::default().show(ui, |ui| {
             self.header(ui, error.as_deref());
+            if let Some(account) = &self.account {
+                account_bar(ui, account);
+            }
             ui.add_space(8.0);
             let newest = samples.last();
             ui.columns(5, |columns| {
@@ -391,11 +421,6 @@ impl eframe::App for App {
                 }
             });
         });
-    }
-
-    /// Transparent, for the widget. The main window paints its own background.
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

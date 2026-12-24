@@ -9,7 +9,6 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Open,
-    ToggleWidget,
     Quit,
 }
 
@@ -21,7 +20,6 @@ fn build() -> Result<TrayIcon, Error> {
     let icon = tray_icon::Icon::from_rgba(image.into_raw(), width, height)?;
     let menu = Menu::with_items(&[
         &MenuItem::with_id("open", "Open Dishylink", true, None),
-        &MenuItem::with_id("widget", "Floating widget", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("quit", "Quit", true, None),
     ])?;
@@ -52,7 +50,6 @@ pub fn start(wake: impl Fn() + Send + Sync + Clone + 'static) -> Tray {
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let command = match event.id.as_ref() {
             "open" => Command::Open,
-            "widget" => Command::ToggleWidget,
             "quit" => Command::Quit,
             _ => return,
         };
