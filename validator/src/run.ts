@@ -3,8 +3,9 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
 import { GENERAL_ZONE, LOCAL_TIME_OPS, MODULES, TIME_ZONES, UNCOVERED } from "./ops.ts";
+import { INTENDED } from "./intended.ts";
 import { VALIDATOR_DIR } from "./paths.ts";
-import { matchesOnly, type Failure, type OpCount, type PartResult, type PartSpec } from "./worker.ts";
+import { matchesOnly, type Failure, type IntendedCount, type OpCount, type PartResult, type PartSpec } from "./worker.ts";
 
 export interface RunOptions {
   reference: string;
@@ -13,11 +14,13 @@ export interface RunOptions {
   scale: number;
   only: string[];
   zones?: string[];
+  audit?: boolean;
   onPart?: (result: PartResult) => void;
 }
 
 export interface RunResult {
   ops: Record<string, OpCount>;
+  intended: Record<string, IntendedCount>;
   failures: Failure[];
   violations: string[];
   otherWords: number;
@@ -54,7 +57,7 @@ function runPart(spec: PartSpec): Promise<PartResult> {
 export async function run(options: RunOptions): Promise<RunResult> {
   const { reference, probe, seed, scale, only } = options;
   const wants = matchesOnly(only);
-  const base = { reference, probe, seed, scale, only };
+  const base = { reference, probe, seed, scale, only, audit: options.audit };
   const parts: PartSpec[] = [];
   // A filter naming a module or op decides which parts have anything to do.
   const mayWant = (prefix: string) => only.length === 0 || only.some((pattern) => pattern.startsWith(prefix) || prefix.startsWith(pattern));
@@ -88,8 +91,16 @@ export async function run(options: RunOptions): Promise<RunResult> {
       total.refused += count.refused;
       for (const [source, cases] of Object.entries(count.sources)) total.sources[source] = (total.sources[source] ?? 0) + cases;
     }
+  const intended = Object.fromEntries(
+    INTENDED.map(({ id }) => {
+      const counts = results.flatMap((part) => part.intended[id] ?? []);
+      const sum = (pick: "followed" | "unfixed" | "wrong" | "notPorted") => counts.reduce((total, count) => total + count[pick], 0);
+      return [id, { followed: sum("followed"), unfixed: sum("unfixed"), wrong: sum("wrong"), notPorted: sum("notPorted"), ops: [...new Set(counts.flatMap((count) => count.ops))].sort() }];
+    }),
+  );
   return {
     ops,
+    intended,
     failures: results.flatMap((part) => part.failures),
     violations: results.flatMap((part) => part.violations),
     otherWords: results.reduce((sum, part) => sum + part.otherWords, 0),

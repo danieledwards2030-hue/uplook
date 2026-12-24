@@ -1,4 +1,5 @@
-// The expected answers: the original's own code, called through the protocol.
+// The expected answers: the original's own code, with the intended fixes of
+// intended.ts applied to it unless asked otherwise, called through the protocol.
 // Nothing here works a result out for itself.
 
 import { existsSync, readFileSync } from "node:fs";
@@ -12,6 +13,7 @@ import {
   type Outcome,
   type Wire,
 } from "./codec.ts";
+import { ALL_FIXES, withFixes } from "./intended.ts";
 import { FORBIDDEN_FIELD, LIVE_METHODS, MODULES } from "./ops.ts";
 
 type AnyFunction = (...args: unknown[]) => unknown;
@@ -56,7 +58,7 @@ function guardFetch(): void {
 /** Class methods whose argument at this position is a Set in the original. */
 const SET_ARGUMENTS: Record<string, number> = { "clientTotals.ClientTotalsCore.observe": 6 };
 
-export async function loadOracle(reference: string): Promise<Oracle> {
+export async function loadOracle(reference: string, fixes: string[] = ALL_FIXES): Promise<Oracle> {
   if (!existsSync(join(reference, "core", "telemetry.ts")))
     throw new Error(
       `no original app at ${reference}. Run "npm run reference", or set DISHYLINK_REFERENCE.`,
@@ -65,7 +67,7 @@ export async function loadOracle(reference: string): Promise<Oracle> {
   const modules: Record<string, Exports> = {};
   for (const [name, file] of Object.entries(MODULES))
     modules[name] = (await import(
-      pathToFileURL(join(reference, "core", file)).href
+      withFixes(pathToFileURL(join(reference, "core", file)).href, fixes)
     )) as Exports;
 
   const protoset = new Uint8Array(readFileSync(join(reference, "public", "dish.protoset")));

@@ -57,7 +57,8 @@ export function framingCases(c: Collector): void {
     "grpc-status: 3\r\ngrpc-status: 0", "grpc-status: 0\r\ngrpc-status: 9", "grpc-status: 3\ngrpc-message: x", "grpc-status:\r\n", "grpc-status: nope",
     "no colon here", "grpc-message: only", "", "\r\n\r\n", ": 4", "x-other: 1\r\ngrpc-status: 4", "grpc-status : 4", " grpc-status: 4", "grpc-message: a: b\r\ngrpc-status: 4",
     // A bare "%" is not valid percent-encoding, and the original's decoder throws on it.
-    "grpc-status: 13\r\ngrpc-message: 100% broken", "grpc-status: 0\r\ngrpc-message: 100% fine",
+    "grpc-status: 13\r\ngrpc-message: 100% broken", "grpc-status: 0\r\ngrpc-message: 100% fine", "grpc-message: 100%\r\ngrpc-status: 7", "grpc-message: %zz\r\ngrpc-status: 0",
+    "grpc-message: %E0%A4%A", "grpc-message: %C3%28\r\ngrpc-status: 4", "grpc-message: %ff\r\ngrpc-status: 4\r\ngrpc-message: fine",
   ]) {
     reply(concat(good, trailer(value)));
     reply(trailer(value));
@@ -76,6 +77,15 @@ export function framingCases(c: Collector): void {
     reply(frame(0, message, claimed));
     reply(concat(frame(0, message, claimed), ok));
   }
+  // The whole order of events: what was said before a frame that is cut short.
+  const short = frame(0, message, 7);
+  const broken = trailer("grpc-status: 0\r\ngrpc-message: 100%");
+  for (const before of [none, good, ok, trailer("grpc-status: 5"), trailer("x: y"), broken, trailer("grpc-status: 5\r\ngrpc-message: 5%")]) reply(concat(before, short));
+  reply(short, 200, { "grpc-status": "0" });
+  reply(short, 200, { "grpc-status": "4" });
+  reply(short, 404);
+  for (const flag of [1, 2, 0x7f, 0x80, 0x81]) reply(concat(good, frame(flag, text("grpc-status: 5"), 60)));
+  reply(concat(good, frame(0, none, 1)));
   reply(concat(good, ok.slice(0, 4)));
   reply(concat(good, ok.slice(0, 12)));
   reply(concat(good, Uint8Array.from([0, 0])));
@@ -84,7 +94,7 @@ export function framingCases(c: Collector): void {
   c.random(op, 300, (rng) => {
     const parts = rng.list(0, 4, () => {
       const payload = rng.chance(0.4)
-        ? text(rng.pick(["grpc-status: 0", "grpc-status: 7\r\ngrpc-message: no", "grpc-status:12", "x: y"]))
+        ? text(rng.pick(["grpc-status: 0", "grpc-status: 7\r\ngrpc-message: no", "grpc-status:12", "x: y", "grpc-message: 5% off\r\ngrpc-status: 0", "grpc-status: 3\r\ngrpc-message: %"]))
         : Uint8Array.from(rng.list(0, 20, () => rng.int(0, 255)));
       const flag = rng.pick([0, 0, 0x80, 0x80, 1, 2, 0x7f, 0x81]);
       return frame(flag, payload, rng.chance(0.1) ? rng.int(0, 40) : payload.length);

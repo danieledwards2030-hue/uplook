@@ -161,6 +161,19 @@ export function meterCases(c: Collector): void {
     const rules = rng.list(0, 5, () => rule(rng, now));
     return [rules, rng.some(DEVICE_KEYS).map((key) => reading(rng, key)), now];
   });
+  // Rules as the original stored them, whose day or week ends a fixed number of
+  // hours after it began, met by a poll around that end.
+  c.random("dataMeter.evaluateMeters", 80, (rng) => {
+    const now = moment(rng);
+    const rules = rng.list(1, 3, () => {
+      const kind = rng.pick([{ kind: "daily" }, { kind: "weekly", weekday: rng.int(0, 6) }]);
+      const at = new Date(now);
+      const back = kind.kind === "daily" ? rng.int(0, 1) : rng.int(0, 7);
+      const periodStartMs = new Date(at.getFullYear(), at.getMonth(), at.getDate() - back).getTime();
+      return { ...rule(rng, now), cycle: kind, periodStartMs, periodEndMs: periodStartMs + (kind.kind === "daily" ? 1 : 7) * DAY };
+    });
+    return [rules, rng.some(DEVICE_KEYS).map((key) => reading(rng, key)), now];
+  });
   c.random("dataMeter.collapseGroupAnnouncements", 80, (rng) => [
     rng.list(0, 6, () => {
       const made = rule(rng, NOW);
@@ -222,8 +235,23 @@ function scheduleCases(c: Collector): void {
       "allow;@60-120", "allow;1@60", "allow;1@", "allow;1", "allow;1@-60", "allow;1@60-", "allow;1@a-b", "allow;1@60-90-100", "allow;1@60-120@5",
       "allow;1 2@60-120", "allow;1189x@60-120", "allow;17@60-120", "allow;7@60-120", "allow;1@59.4-120.6", "allow;1@59.5-120.4", "allow;1@60-9999", "allow;1@60-120;bad;2@1-2", "Allow;1@60-120",
       "allow;6543210@1320-120", "block;1@1e2-2e2",
+      "allow; 1@60-120", "allow;1\t5 @60-120", "allow; @60-120", "allow; ~2026-07-01..@60-120", "allow;1@ -120", "allow;1@60- ", "allow;1@-", "allow;1@ 60 - 120 ", "allow;1@-60;2@5-9", "block;1@\u00a0-60",
+      "allow;0@0-0", "allow;01@0-60",
     ].map((value) => [value]),
   );
+  c.random("schedule.parseScheduleParam", 100, (rng) => {
+    const text = c.oracle.call("schedule.formatScheduleParam", schedule(rng, NOW, 1)) as string;
+    const blank = rng.pick([" ", "\t", "  "]);
+    // A blank among the weekdays, or in place of a start or an end or beside it.
+    return [
+      rng.pick([
+        text.replace(/;(\d?)/, `;$1${blank}`),
+        text.replace(/@\d+/, rng.pick(["@", `@${blank}`])),
+        text.replace(/-\d+(;|$)/, `-${rng.pick(["", blank])}$1`),
+        text.replace(/@(\d+)/, `@${blank}$1${blank}`),
+      ]),
+    ];
+  });
   c.random("schedule.parseScheduleParam", 80, (rng) => [c.oracle.call("schedule.formatScheduleParam", schedule(rng, NOW))]);
 }
 
