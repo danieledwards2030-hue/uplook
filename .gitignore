@@ -1,0 +1,5 @@
+target/
+node_modules/
+validator/.reference/
+validator/out/
+.DS_Store
