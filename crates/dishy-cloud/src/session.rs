@@ -25,15 +25,6 @@ impl Session {
         self.0.iter().any(|(name, _)| name == SSO)
     }
 
-    /// The login as bytes. Only for encrypting: never write or print these as they are.
-    pub fn to_secret_bytes(&self) -> Vec<u8> {
-        serde_json::json!(self.0).to_string().into_bytes()
-    }
-
-    pub fn from_secret_bytes(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok().map(Self::new)
-    }
-
     pub(crate) fn header(&self) -> String {
         let pairs: Vec<_> = self
             .0
