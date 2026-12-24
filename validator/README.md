@@ -111,7 +111,7 @@ The rewrite fixes these bugs of the original, by the owner's decision (see
 | `ipv6-too-many-groups` | Takes more than eight groups around `::` for what it is, not an address | The original throws a RangeError |
 | `schedule-blank-numbers` | A blank weekday, start or end in a timetable parameter is not a number: the weekday is dropped, the window is refused | The original reads it as 0: Sunday, or midnight |
 | `history-nan` | `"NaN"` for power, throughput or drop rate in the dish's history reads as 0, like a missing reading | The original keeps the text and joins it into the sums |
-| `adopted-entry-moves` | When `ClientTotalsCore` adopts an entry for a device back under a new id, the entry leaves the key it was filed under. Aliases are as before, and so is what the original does to an entry filed under the adopted one's own key: it is dropped | The original only clears the entry's own key. A merged device's entry is filed under another, stays there too, and the device is listed twice |
+| `adopted-entry-moves` | When `ClientTotalsCore` adopts an entry for a device back under a new id, the entry moves from the key it was filed under, and no other entry is touched. That key becomes an alias of the new one straight after the entry's own old id does, and aliases that led to it are led on | The original clears the entry's own key. A merged device's entry is filed under another, stays there too, and the device is listed twice; and whatever else is filed under its own key is lost |
 
 Month keys and calendar starts keep the original's behaviour on days without a
 midnight, because saved history is filed under them.

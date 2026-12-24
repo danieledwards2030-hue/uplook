@@ -215,7 +215,12 @@ function adoptionStories(c: Collector, op: string): void {
     [merged(), ...seen, observe(200, "aa", 60, 9, [100, 200])],
     // As the app gets there: a merge, then the survivor's record deleted.
     [observe(100, "aa", 10, 0, [100]), observe(101, "bb", 10, 0, [101]), ["merge", ["100", "101"]], ["remove", ["101"]], ...seen, back],
-    // After a restart the entry is filed under its own key, and a second is begun.
+    // Other keys that led to the one it was filed under, or to its own.
+    [["loadSnapshot", [{ version: 4, totals: [], sharedMacs: [], aliases: [["98", "100"], ["99", "101"], ["100", "101"], ["97", "99"]], userMerged: ["100"] }]], ...seen, back, ["resolveKey", ["97"]], ["resolveKey", ["98"]], ["resolveKey", ["99"]]],
+    // The key it was filed under reporting for itself, asked about at each step.
+    [merged(), ...seen, ["resolveKey", ["100"]], back, ["resolvedAliases", []], observe(101, "bb", 5, 13, [101, 200]), ["resolvedAliases", []], ["correctedCounters", [100, "aa"]], ["merge", ["101", "200"]]],
+    // After a restart the entry is filed under its own key, and a second is begun:
+    // only the second moves.
     [merged([held]), observe(100, "aa", 10, 0, [100], "cap"), observe(200, "bb", 60, 9, [200], "cap")],
   ];
   c.hand(op, ...stories.map((calls) => [{ new: [], calls: [...calls, ...asked] }]));
@@ -245,7 +250,7 @@ function adoptionStories(c: Collector, op: string): void {
       for (let left = rng.int(1, 3); left > 0; left--) poll(id, mac, rng.chance(0.15) ? [100] : []);
       if (rng.chance(0.2)) poll(rng.pick([100, 101]), mac, [id]);
       if (rng.chance(0.3))
-        calls.push(rng.pick<[string, unknown[]]>([["remove", ["101"]], ["merge", ["101", String(id)]], ["merge", [String(id), "101"]], ["compact", [now + 220 * DAY]], ["mergeCandidates", [now + HOUR, 0]], ["reset", ["101", now]]]));
+        calls.push(rng.pick<[string, unknown[]]>([["remove", ["101"]], ["resolvedAliases", []], ["resolveKey", ["101"]], ["merge", ["101", String(id)]], ["merge", [String(id), "101"]], ["compact", [now + 220 * DAY]], ["mergeCandidates", [now + HOUR, 0]], ["reset", ["101", now]]]));
     }
     calls.push(["lifetimes", []], ["resolvedAliases", []], ["totals", [undefined]], ["totals", ["101"]], ["resolveLegacyMac", [mac]], ["toSnapshot", []]);
     return [{ new: [], calls }];

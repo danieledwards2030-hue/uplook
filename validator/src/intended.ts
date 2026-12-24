@@ -97,13 +97,23 @@ export const INTENDED: IntendedDifference[] = [
   },
   {
     id: "adopted-entry-moves",
-    rule: "an adopted entry leaves the key it was filed under, which need not be its own",
+    rule: "an adopted entry moves from the key it is filed under, which need not be its own and becomes an alias; no other entry is touched",
     ops: ["clientTotals.ClientTotalsCore"],
     file: "clientTotals.ts",
     edits: [
       [
         "this.states.delete(previousKey);",
-        "this.states.delete(previousKey);\nfor (const [filed, state] of this.states) if (state === orphan) this.states.delete(filed);",
+        "const filedUnder = [...this.states].find(([, state]) => state === orphan)![0];\nthis.states.delete(filedUnder);",
+      ],
+      [
+        "      this.aliases.set(previousKey, key);\n    }\n",
+        `      this.aliases.set(previousKey, key);
+    }
+    if (filedUnder !== previousKey) {
+      for (const [alias, target] of this.aliases) if (target === filedUnder) this.aliases.set(alias, key);
+      this.aliases.set(filedUnder, key);
+    }
+`,
       ],
     ],
   },
