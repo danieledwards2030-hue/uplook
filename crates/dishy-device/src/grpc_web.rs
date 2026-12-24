@@ -99,17 +99,16 @@ pub fn decode_reply(
         rest = next;
         if *flag == 0 {
             message = Some(payload);
-        } else if flag & TRAILERS_FRAME != 0 {
-            if let (Some(grpc_status), message) = parse_trailers(&String::from_utf8_lossy(payload))
-            {
-                has_status = true;
-                if grpc_status != 0 {
-                    return Err(GrpcWebError {
-                        grpc_status,
-                        message,
-                        http_status: None,
-                    });
-                }
+        } else if flag & TRAILERS_FRAME != 0
+            && let (Some(grpc_status), message) = parse_trailers(&String::from_utf8_lossy(payload))
+        {
+            has_status = true;
+            if grpc_status != 0 {
+                return Err(GrpcWebError {
+                    grpc_status,
+                    message,
+                    http_status: None,
+                });
             }
         }
     }
