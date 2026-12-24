@@ -71,7 +71,9 @@ function outageJson(rng: Rng): Record<string, unknown> {
  *  hardware, short here so that every index is seen. */
 export function historyJson(rng: Rng, counter?: number, length = rng.pick([1, 2, 7, 60, 60, 300])): Record<string, unknown> {
   const current = counter ?? rng.pick([1, length - 1, length, length + 1, rng.int(1, 5 * length), rng.int(1, 4e6)]);
-  const series = (make: () => number) => Array.from({ length }, make);
+  // One history in four has a reading here and there that is not a number.
+  const holes = rng.chance(0.25);
+  const series = (make: () => number) => Array.from({ length }, () => (holes && rng.chance(0.05) ? "NaN" : make()));
   return {
     current: rng.chance(0.9) ? String(current) : current,
     popPingLatencyMs: Array.from({ length }, () =>
@@ -119,6 +121,8 @@ export function telemetryCases(c: Collector, history: Record<string, unknown>): 
     [{ current: 3, popPingLatencyMs: [10, 0, -3, 12] }, NOW],
     [{ current: "4", popPingLatencyMs: [10, 11, 12], popPingDropRate: [1], powerIn: [50, 51] }, NOW],
     [{ current: "2", popPingLatencyMs: ["NaN", "Infinity"] }, NOW],
+    ...["popPingDropRate", "downlinkThroughputBps", "uplinkThroughputBps", "powerIn"].map((field) => [{ current: "3", popPingLatencyMs: [20, 21, 22], powerIn: [50, 51, 52], [field]: [1, "NaN"] }, NOW]),
+    [{ current: "1", popPingLatencyMs: ["NaN"], popPingDropRate: ["NaN"], downlinkThroughputBps: ["NaN"], uplinkThroughputBps: ["NaN"], powerIn: ["NaN"] }, NOW],
   );
   c.random("telemetry.decodeHistoryWindow", 200, (rng) => [historyJson(rng), rng.int(1.6e12, 1.9e12)]);
 

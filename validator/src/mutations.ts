@@ -131,6 +131,18 @@ export const ANSWER_MUTATIONS: Record<string, (outcome: Outcome, op: string, sch
   "request with a default written out": onRequest((body) => (topLevelFields(body)?.includes(TARGET_ID) ? null : Buffer.concat([body, Uint8Array.from([...TARGET_ID_TAG, 0])]))),
   // The one change that is not a fault: it must go unreported.
   "request put another legal way": onRequest((body, schema) => schema.reworded(body)),
+  "every answer wrong in some way": (outcome) => {
+    if ("err" in outcome) return { ok: { $: "undefined" } };
+    const result = changeFirst(outcome.ok, (value, replace) => {
+      if (Array.isArray(value) || isPlain(value) || isTag(value, "map")) return false;
+      if (typeof value === "number") replace(value + 1 === value ? 0 : value + 1);
+      else if (typeof value === "boolean") replace(!value);
+      else if (typeof value === "string") replace(`${value}_`);
+      else replace(value === null ? 0 : null);
+      return true;
+    });
+    return result ? { ok: result.changed } : { err: { kind: "error", message: "made up" } };
+  },
   "error swallowed": (outcome) => ("err" in outcome ? { ok: { $: "undefined" } } : null),
   "answer turned into an error": (outcome) => ("ok" in outcome ? { err: { kind: "error", message: "made up" } } : null),
   "gRPC status off by one": (outcome) =>

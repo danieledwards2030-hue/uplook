@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { INTENDED } from "./intended.ts";
 import { UNCOVERED } from "./ops.ts";
 import { referencePath, VALIDATOR_DIR } from "./paths.ts";
 import { run, unaccountedExports, type RunResult } from "./run.ts";
@@ -81,14 +82,24 @@ for (const failure of result.failures) {
   const args = JSON.stringify(failure.request.args);
   console.log(`\n${failure.op}  [${failure.source}${failure.scenario ? `, ${failure.scenario}` : ""}, TZ ${failure.zone}]`);
   console.log(`  args      ${args.length > 300 ? `${args.slice(0, 300)}… (whole request in the report)` : args}`);
+  if (failure.intended) console.log(`  intended  ${failure.intended.join(", ")}: ${failure.unfixed ? "the answer is still the original's, without the fix" : "neither the fix nor the original's answer"}`);
   for (const difference of failure.differences)
-    console.log(`  at ${difference.path}\n    original  ${difference.original}\n    rust      ${difference.rust}`);
+    console.log(`  at ${difference.path}\n    ${failure.intended ? "expected" : "original"}  ${difference.original}\n    rust      ${difference.rust}`);
 }
 
 const total = (pick: "pass" | "fail" | "notPorted") => ops.reduce((sum, [, count]) => sum + count[pick], 0);
 const [pass, fail, notPorted] = [total("pass"), total("fail"), total("notPorted")];
 const opsWhere = (test: (count: RunResult["ops"][string]) => boolean) => ops.filter(([, count]) => test(count)).length;
 const unaccounted = only.length === 0 ? await unaccountedExports(reference, new Set(ops.map(([op]) => op))) : [];
+
+const intended = INTENDED.map(({ id, rule }) => ({ id, rule, ...result.intended[id] }));
+const reached = intended.filter(({ followed, unfixed, wrong, notPorted: missing }) => followed + unfixed + wrong + missing > 0);
+if (reached.length > 0) {
+  console.log("\nIntended differences from the original: cases where the fix changes the answer");
+  console.log(`${"".padEnd(width)}  fixed  not fixed  wrong  not ported`);
+  for (const { id, followed, unfixed, wrong, notPorted: missing } of reached)
+    console.log(`${id.padEnd(width)} ${number(followed, 6)} ${number(unfixed, 10)} ${number(wrong, 6)} ${number(missing, 11)}`);
+}
 
 const reasons: string[] = [];
 if (result.violations.length > 0) reasons.push("something was sent that must never be");
@@ -97,6 +108,8 @@ if (unaccounted.length > 0) reasons.push("the original exports ops nobody has ac
 // Cases that never get past an error check only the error. get_ping is meant to be refused.
 const hollow = ops.filter(([op, count]) => op !== "live.rawField" && count.refused > 1 && count.refused === count.pass + count.fail + count.notPorted).map(([op]) => op);
 if (hollow.length > 0) reasons.push(`the original refuses every case for ${hollow.join(", ")}, so they prove nothing`);
+const unreached = intended.filter((item) => !reached.includes(item)).map(({ id }) => id);
+if (only.length === 0 && unreached.length > 0) reasons.push(`no case reaches ${unreached.join(", ")}`);
 if (pass + fail === 0) reasons.push("nothing was compared");
 if (values.strict && notPorted > 0) reasons.push("--strict, and not everything is ported");
 
@@ -119,7 +132,7 @@ writeFileSync(
     {
       ok: reasons.length === 0, reasons, seed, scale, only, probe, reference,
       totals: { pass, fail, notPorted },
-      ops: result.ops, violations: result.violations, unaccounted, uncovered: UNCOVERED, otherWords: result.otherWords,
+      intended, ops: result.ops, violations: result.violations, unaccounted, uncovered: UNCOVERED, otherWords: result.otherWords,
       parts: result.parts.map(({ spec, elapsedMs, restarts }) => ({ kind: spec.kind, zone: spec.zone, elapsedMs, restarts })),
       failures: result.failures,
     },

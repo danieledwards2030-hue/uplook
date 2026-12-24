@@ -234,7 +234,7 @@ const ADDRESSES = [
   "1:2:3:4:5:6:7:8:9", "1:2:3:4::5:6:7:8", "12345::1", "g::1", "::ffff:192.168.1.1", ":::", ":", "1:", "::1:", "fd00:1:2:3::/64", "2a0d:3344:1:2:3:4:5:6/64", "router.local", "http://192.168.1.1",
   "192.168.1.-1", "1e1.1.1.1", "%en0", "fd00::1%", "[::1", "::1]",
   // More than eight groups around a "::" trips the original's own arithmetic.
-  "1:2:3:4:5::6:7:8:9",
+  "1:2:3:4:5::6:7:8:9", "::1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8:9::", "[1:2:3:4:5::6:7:8:9]", "1:2:3:4:5::6:7:8:9%en0", "g:2:3:4:5::6:7:8:9", "::1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::8",
 ];
 
 const address = (rng: Rng): string => {
@@ -242,7 +242,7 @@ const address = (rng: Rng): string => {
   if (rng.chance(0.4)) return Array.from({ length: 4 }, () => rng.pick([0, 1, 10, 168, 192, 254, 255, 256])).join(".");
   const hex = () => rng.int(0, 0xffff).toString(16);
   const first = rng.pick(["fd00", "fc12", "fe80", "febf", "fec0", "ff02", "2001", "3fff", "4000", "1fff", "0", hex()]);
-  const groups = [first, ...Array.from({ length: 7 }, hex)];
+  const groups = [first, ...Array.from({ length: rng.chance(0.1) ? 9 : 7 }, hex)];
   if (rng.chance(0.5)) groups.splice(rng.int(1, 4), rng.int(1, 4), "");
   const text = groups.join(":") + (rng.chance(0.1) ? "%eth0" : "");
   return rng.chance(0.3) ? text.toUpperCase() : text;

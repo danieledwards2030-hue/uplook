@@ -133,6 +133,7 @@ export const TIME_ZONES = [
   "America/Santiago", // DST starts at midnight, so that midnight does not exist
   "Africa/Cairo", // likewise, and on a Friday
   "America/Sao_Paulo", // likewise until 2019, none since
+  "America/Havana", // midnight comes twice when the clocks go back
 ];
 
 /** Zone for everything else: far from UTC, so stray local time shows. */

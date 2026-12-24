@@ -67,6 +67,8 @@ export const SCENARIOS: Record<string, (message: Uint8Array) => Reply> = {
   "error-in-trailers": () => ({ chunks: [trailers("grpc-status: 5\r\ngrpc-message: not%20found\r\n")] }),
   "error-after-message": (message) => ({ chunks: [frame(0, message), trailers("grpc-status: 13\r\ngrpc-message: internal\r\n")] }),
   "error-shouted": () => ({ chunks: [trailers("Grpc-Status:14\r\nGRPC-MESSAGE:unavailable")] }),
+  "error-undecodable": () => ({ chunks: [trailers("grpc-message: 100% broken\r\ngrpc-status: 13\r\n")] }),
+  "ok-undecodable": (message) => ({ chunks: [frame(0, message), trailers("grpc-status: 0\r\ngrpc-message: 100% fine\r\n")] }),
   "error-with-http-500": () => ({ status: 500, headers: { "grpc-status": "8" } }),
   "http-400": () => ({ status: 400, chunks: [Buffer.from("bad request")] }),
   "http-401": () => ({ status: 401 }),
@@ -81,12 +83,19 @@ export const SCENARIOS: Record<string, (message: Uint8Array) => Reply> = {
   "truncated-header": () => ({ chunks: [Buffer.from([0, 0, 0])] }),
   "truncated-message": (message) => ({ chunks: [frame(0, message).subarray(0, 5 + Math.floor(message.length / 2))] }),
   "truncated-trailers": (message) => ({ chunks: [frame(0, message), OK.subarray(0, 12)] }),
+  "truncated-by-one": (message) => ({ chunks: [message.length > 0 ? frame(0, message).subarray(0, 4 + message.length) : Buffer.from([0, 0, 0, 0, 1])] }),
+  "truncated-after-error": (message) => ({ chunks: [trailers("grpc-status: 9\r\n"), Buffer.from([0, 0, 0, 0, 200]), message.subarray(0, 100)] }),
   "frame-too-long": () => ({ chunks: [Buffer.from([0, 0xff, 0xff, 0xff, 0xff, 1, 2, 3])] }),
   "not-protobuf": () => ({ chunks: [frame(0, Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff])), OK] }),
   "other-reply": () => ({ chunks: [frame(0, Uint8Array.from([0x1a, 0x02, 0x34, 0x32])), OK] }), // apiVersion alone
   "hang-up-at-once": () => ({ hangUp: true, chunks: [] }),
   "hang-up-midway": (message) => ({ hangUp: true, headers: { "content-length": String(message.length + 500) }, chunks: [frame(0, message).subarray(0, 5 + Math.floor(message.length / 2))] }),
 };
+
+/** Scenarios an intended fix may change; only there is the original asked too. */
+export const FIXED_SCENARIOS = new Set([
+  "error-undecodable", "ok-undecodable", "truncated-message", "truncated-by-one", "truncated-after-error", "truncated-trailers", "truncated-header", "frame-too-long",
+]);
 
 /** Scenarios that take real time, kept to a few calls. */
 export const SLOW_SCENARIOS = new Set(["slow", "slow-body"]);
