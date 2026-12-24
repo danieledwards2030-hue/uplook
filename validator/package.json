@@ -1,0 +1,22 @@
+{
+  "name": "dishylink-validator",
+  "private": true,
+  "type": "module",
+  "description": "Compares the Rust rewrite with the original Dishylink, input by input.",
+  "engines": { "node": ">=22.15" },
+  "scripts": {
+    "reference": "node scripts/fetch-reference.mjs",
+    "start": "tsx src/cli.ts",
+    "selfcheck": "tsx src/selfcheck.ts",
+    "mine": "tsx src/mine.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.12.1",
+    "tsx": "4.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~5.8.3"
+  }
+}
