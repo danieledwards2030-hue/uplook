@@ -48,6 +48,49 @@ pub fn map<T: Serialize>(rows: Vec<T>, key: impl Fn(&T) -> i64) -> Value {
     json!({ "$": "map", "v": pairs })
 }
 
+/// The pairs of a `Map` argument, in order.
+pub fn from_map(value: &Value) -> Value {
+    value.get("v").cloned().unwrap_or_default()
+}
+
+/// Puts back the endless periods that plain JSON holds as null.
+pub fn endless(value: Value, field: &str) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, held)| {
+                    let held = if key == field && held.is_null() {
+                        number(f64::INFINITY)
+                    } else {
+                        endless(held, field)
+                    };
+                    (key, held)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|held| endless(held, field)).collect())
+        }
+        other => other,
+    }
+}
+
+/// What JSON itself makes of an infinite or unreadable number.
+pub fn unreadable_as_null(value: Value) -> Value {
+    match value {
+        Value::Object(_) if tag(&value) == Some("num") => Value::Null,
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, held)| (key, unreadable_as_null(held)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(unreadable_as_null).collect()),
+        other => other,
+    }
+}
+
 /// Undo the tags inside an argument: undefined keys go, NaN becomes "NaN".
 pub fn plain(value: Value) -> Value {
     match value {

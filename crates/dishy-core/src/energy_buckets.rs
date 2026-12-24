@@ -1,7 +1,8 @@
 //! Per-minute energy and traffic buckets folded from per-second samples.
 
+use crate::local_time::{day_start, instant_sec, wall, weekday};
 use crate::telemetry::TelemetrySample;
-use jiff::{Timestamp, ToSpan, civil::DateTime, tz::TimeZone};
+use jiff::ToSpan;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -32,7 +33,12 @@ pub struct MonthBucket {
 }
 
 /// Groups by key, keeping first-seen order.
-fn slot<T>(rows: &mut Vec<T>, index: &mut HashMap<i64, usize>, key: i64, new: T) -> usize {
+pub(crate) fn slot<T>(
+    rows: &mut Vec<T>,
+    index: &mut HashMap<i64, usize>,
+    key: i64,
+    new: T,
+) -> usize {
     *index.entry(key).or_insert_with(|| {
         rows.push(new);
         rows.len() - 1
@@ -83,33 +89,6 @@ pub fn fold_minutes_to_months(buckets: &[MinuteBucket]) -> Vec<MonthBucket> {
     rows
 }
 
-/// Local wall-clock time.
-fn wall(ms: i64) -> DateTime {
-    let at = Timestamp::from_millisecond(ms).unwrap_or_default();
-    TimeZone::system().to_datetime(at)
-}
-
-/// The instant a wall-clock time names. One that a clock change skips lands as much
-/// later as the change skipped, and a repeated one is the first of the two: the
-/// same reading JavaScript's `Date` gives.
-fn instant_ms(wall_time: DateTime) -> i64 {
-    let zoned = TimeZone::system()
-        .to_ambiguous_zoned_datetime(wall_time)
-        .compatible();
-    zoned.map_or(0, |at| at.timestamp().as_millisecond())
-}
-
-fn instant_sec(wall_time: DateTime) -> i64 {
-    instant_ms(wall_time).div_euclid(1000)
-}
-
-/// `setHours(0)`, as the wall-clock time it really lands on: 01:00 on a day that
-/// has no midnight. The callers below keep that hour when they change the date, as
-/// the original does, because its month keys are in people's saved history.
-fn day_start(ms: i64) -> DateTime {
-    wall(instant_ms(wall(ms).start_of_day()))
-}
-
 /// Local start of the current calendar year.
 pub fn start_of_year_sec(now_ms: i64) -> i64 {
     instant_sec(day_start(now_ms).first_of_year())
@@ -118,7 +97,7 @@ pub fn start_of_year_sec(now_ms: i64) -> i64 {
 /// The uptime calendar's first day: the Sunday of the week a year back.
 pub fn uptime_calendar_start_sec(now_ms: i64) -> i64 {
     let at = day_start(now_ms);
-    let back = 364 + i64::from(at.weekday().to_sunday_zero_offset());
+    let back = 364 + weekday(at);
     instant_sec(at.saturating_sub(back.days()))
 }
 

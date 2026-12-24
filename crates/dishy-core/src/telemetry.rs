@@ -12,12 +12,22 @@ fn null_as_zero<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
     Ok(Option::deserialize(input)?.unwrap_or(0.0))
 }
 
+fn unread() -> f64 {
+    f64::NAN
+}
+
+/// For a rate that is averaged, where zero would claim a perfect second.
+fn null_as_unread<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    Ok(Option::deserialize(input)?.unwrap_or_else(unread))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySample {
     pub timestamp_ms: f64,
     pub latency_ms: Option<f64>,
-    #[serde(default, deserialize_with = "null_as_zero")]
+    /// NaN on old rows where it was not read.
+    #[serde(default = "unread", deserialize_with = "null_as_unread")]
     pub drop_rate: f64,
     #[serde(default, deserialize_with = "null_as_zero")]
     pub downlink_bps: f64,

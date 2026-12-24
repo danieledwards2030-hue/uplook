@@ -1,5 +1,6 @@
 //! Answers the validator over stdio. See PROTOCOL.md.
 
+mod logic;
 mod wire;
 
 use dishy_core::{energy_buckets as energy, telemetry as tel};
@@ -213,7 +214,7 @@ fn answer(op: &str, args: &Args, schema: &Schema) -> Answer {
         }
         _ => match op.strip_prefix("live.") {
             Some(method) => live(method, args, schema),
-            None => Err(Failure::Unsupported),
+            None => logic::answer(op, args),
         },
     }
 }

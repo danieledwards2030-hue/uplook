@@ -2,7 +2,7 @@
 
 A Rust and [egui](https://github.com/emilk/egui) rewrite of
 [Dishylink](https://github.com/DaveyHert/dishylink), the open-source Starlink
-desktop monitor. Early work: phase 0, a prototype of the risky parts.
+desktop monitor. Early work: the logic is ported, and the app is still a prototype.
 
 | Path | What it is |
 | :-- | :-- |
