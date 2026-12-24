@@ -95,6 +95,18 @@ export const INTENDED: IntendedDifference[] = [
     file: "telemetry.ts",
     edits: [zeroForNaN("popPingDropRate"), zeroForNaN("downlinkThroughputBps"), zeroForNaN("uplinkThroughputBps"), zeroForNaN("powerIn")],
   },
+  {
+    id: "adopted-entry-moves",
+    rule: "an adopted entry leaves the key it was filed under, which need not be its own",
+    ops: ["clientTotals.ClientTotalsCore"],
+    file: "clientTotals.ts",
+    edits: [
+      [
+        "this.states.delete(previousKey);",
+        "this.states.delete(previousKey);\nfor (const [filed, state] of this.states) if (state === orphan) this.states.delete(filed);",
+      ],
+    ],
+  },
 ];
 
 export const ALL_FIXES = INTENDED.map(({ id }) => id);

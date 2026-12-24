@@ -113,6 +113,7 @@ function odometer(c: Collector): void {
   });
 
   mergeStories(c, op);
+  adoptionStories(c, op);
 
   const v3 = { version: 3, totals: [{ clientId: 1, macAddress: MACS[0], rxBytes: 5, txBytes: 6, sinceMs: 1, lastSeenMs: 2, periodMonth: 24318, prevRx: 0, prevTx: 0, lastPollMs: 0 }], sharedMacs: [MACS[1]] };
   c.hand(
@@ -177,6 +178,76 @@ function mergeStories(c: Collector, op: string): void {
       ])());
     if (rng.chance(0.4)) calls.push(["compact", [now]]);
     calls.push(["totals", [undefined]], ["mergeCandidates", [now, 0]], ["resolvedAliases", []], ["toSnapshot", []]);
+    return [{ new: [], calls }];
+  });
+}
+
+/**
+ * A device merged into another, whose bucket is then gone: its next reading is
+ * filed under the other's key, not its own. Then it comes back with a new id.
+ */
+function adoptionStories(c: Collector, op: string): void {
+  const observe = (clientId: number, mac: string, counter: number, at: number, live: number[], captive?: string): [string, unknown[]] => [
+    "observe",
+    [clientId, mac, counter, counter * 2, NOW + at * SECOND, undefined, live.map(String), captive],
+  ];
+  const asked: [string, unknown[]][] = [
+    ["lifetimes", []], ["resolvedAliases", []], ["resolveKey", ["100"]], ["resolveKey", ["101"]], ["totals", [undefined]], ["totals", ["101"]], ["resolveLegacyMac", ["aa"]], ["toSnapshot", []],
+  ];
+  const merged = (totals: Json[] = []): [string, unknown[]] => [
+    "loadSnapshot",
+    [{ version: 4, totals, sharedMacs: [], aliases: [["100", "101"]], userMerged: ["100"] }],
+  ];
+  const seen: [string, unknown[]][] = [observe(100, "aa", 10, 0, [100]), observe(100, "aa", 50, 4, [100])];
+  const back = observe(200, "aa", 60, 9, [200]);
+  const held = { clientId: 100, macAddress: "aa", lifetimeRx: 777, lifetimeTx: 77, monthAnchorRx: 0, monthAnchorTx: 0, sinceMs: NOW, lastSeenMs: NOW - HOUR, periodMonth: 24_318, prevRx: 0, prevTx: 0, lastPollMs: 0 };
+  const stories: [string, unknown[]][][] = [
+    [merged(), ...seen, back],
+    [merged(), ...seen, back, observe(200, "aa", 90, 13, [200]), ["reset", ["200", NOW + 14 * SECOND]], observe(200, "aa", 95, 17, [200])],
+    // Told by the router's own hash, at another address.
+    [merged(), observe(100, "aa", 10, 0, [100], "cap"), observe(200, "bb", 60, 9, [200], "cap")],
+    // Again and again, and the old id turning up once more.
+    [merged(), ...seen, back, observe(300, "aa", 70, 13, [300]), observe(100, "aa", 80, 17, [100])],
+    [merged(), ...seen, back, observe(101, "aa", 5, 13, [101, 200])],
+    [merged(), ...seen, back, ["remove", ["200"]], observe(200, "aa", 80, 13, [200])],
+    [merged(), ...seen, back, ["mergeCandidates", [NOW + HOUR, 0]], ["merge", ["101", "200"]]],
+    // Still live under the old id, so not adopted.
+    [merged(), ...seen, observe(200, "aa", 60, 9, [100, 200])],
+    // As the app gets there: a merge, then the survivor's record deleted.
+    [observe(100, "aa", 10, 0, [100]), observe(101, "bb", 10, 0, [101]), ["merge", ["100", "101"]], ["remove", ["101"]], ...seen, back],
+    // After a restart the entry is filed under its own key, and a second is begun.
+    [merged([held]), observe(100, "aa", 10, 0, [100], "cap"), observe(200, "bb", 60, 9, [200], "cap")],
+  ];
+  c.hand(op, ...stories.map((calls) => [{ new: [], calls: [...calls, ...asked] }]));
+
+  c.random(op, 80, (rng) => {
+    let now = moment(rng);
+    let counter = rng.int(0, 1e6);
+    const calls: [string, unknown[]][] = [];
+    const captive = rng.pick([undefined, undefined, "cap-1"]);
+    const poll = (id: number, mac: string, others: number[] = []) => {
+      counter += rng.int(0, 1e6);
+      calls.push(["observe", [id, mac, counter, Math.floor(counter / 9), now, rng.pick([undefined, "TV"]), [id, ...others].map(String), captive]]);
+      now += rng.pick([SECOND, 4 * SECOND, 4 * SECOND, 15_001, HOUR]);
+    };
+    let mac = rng.pick(MACS);
+    if (rng.chance(0.5)) {
+      const aliases = rng.chance(0.3) ? [["100", "101"], ["101", "102"]] : [["100", "101"]];
+      calls.push(["loadSnapshot", [{ version: 4, totals: [], sharedMacs: rng.some(MACS, 0.05), aliases, userMerged: ["100"] }]]);
+    } else {
+      poll(100, mac);
+      poll(101, rng.pick(MACS));
+      calls.push(["merge", ["100", "101"]], rng.chance(0.8) ? ["remove", ["101"]] : ["clear", []]);
+    }
+    for (let left = rng.int(1, 3); left > 0; left--) poll(100, mac);
+    for (let id = 200; id < 200 + rng.int(1, 3); id++) {
+      if (captive && rng.chance(0.5)) mac = rng.pick(MACS);
+      for (let left = rng.int(1, 3); left > 0; left--) poll(id, mac, rng.chance(0.15) ? [100] : []);
+      if (rng.chance(0.2)) poll(rng.pick([100, 101]), mac, [id]);
+      if (rng.chance(0.3))
+        calls.push(rng.pick<[string, unknown[]]>([["remove", ["101"]], ["merge", ["101", String(id)]], ["merge", [String(id), "101"]], ["compact", [now + 220 * DAY]], ["mergeCandidates", [now + HOUR, 0]], ["reset", ["101", now]]]));
+    }
+    calls.push(["lifetimes", []], ["resolvedAliases", []], ["totals", [undefined]], ["totals", ["101"]], ["resolveLegacyMac", [mac]], ["toSnapshot", []]);
     return [{ new: [], calls }];
   });
 }

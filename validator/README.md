@@ -60,7 +60,8 @@ Run it after changing the validator.
 - `src/cases/`: hand-picked edges, and random cases from a seed.
 - `corpus/mined.json`: every call the original's own tests make into `core/`. Those
   tests record how real hardware behaved. Only their inputs are used; what they
-  assert is not. `npm run mine` rebuilds it, and needs a full checkout of the
+  assert is not. Rules lose the fields of an older stored form (`pauseState`), which
+  the original's store removes before `core/` sees them. `npm run mine` rebuilds it, and needs a full checkout of the
   original with its packages installed.
 - The recorded dish replies in the original's `schema/`.
 - Nine time zones for local-time functions, among them ones with no midnight on
@@ -88,6 +89,7 @@ The narrowest reading was taken each time:
 | `URLSearchParams` | Its query string (`dataMeter.cycleFromParams`) |
 | `energySummary` range specs | `{group, fixedSec?}`, without the `startSec` function, which these exports never read |
 | Optional arguments | Written as `{"$":"undefined"}` or left off the end; both occur and mean the same |
+| `listChanged` | Items are compared by identity in the original, so only lists of text and numbers are asked about |
 | Class results | Each call's result as it was when returned, not as later calls changed it |
 | Order | Lists and maps are compared in order, object keys are not. Where the original lists an object's keys (`freshDownstreamRouterIds`), the order they arrived in shows |
 | Errors | `grpcStatus` is compared as `err.grpcStatus`; one side having it and the other not is a difference. A failure whose text lacks the original's catalog key is only counted |
@@ -98,8 +100,8 @@ The narrowest reading was taken each time:
 
 ## Where the rewrite is meant to differ
 
-The rewrite fixes these bugs of the original, by the owner's decision. Everything
-else must match exactly.
+The rewrite fixes these bugs of the original, by the owner's decision (see
+[DIFFERENCES.md](../DIFFERENCES.md)). Everything else must match exactly.
 
 | Id | The rewrite | Why |
 | :-- | :-- | :-- |
@@ -109,6 +111,7 @@ else must match exactly.
 | `ipv6-too-many-groups` | Takes more than eight groups around `::` for what it is, not an address | The original throws a RangeError |
 | `schedule-blank-numbers` | A blank weekday, start or end in a timetable parameter is not a number: the weekday is dropped, the window is refused | The original reads it as 0: Sunday, or midnight |
 | `history-nan` | `"NaN"` for power, throughput or drop rate in the dish's history reads as 0, like a missing reading | The original keeps the text and joins it into the sums |
+| `adopted-entry-moves` | When `ClientTotalsCore` adopts an entry for a device back under a new id, the entry leaves the key it was filed under. Aliases are as before, and so is what the original does to an entry filed under the adopted one's own key: it is dropped | The original only clears the entry's own key. A merged device's entry is filed under another, stays there too, and the device is listed twice |
 
 Month keys and calendar starts keep the original's behaviour on days without a
 midnight, because saved history is filed under them.

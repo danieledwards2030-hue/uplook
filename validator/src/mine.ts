@@ -5,7 +5,7 @@
 // that note every call a test makes into core/, and the calls are written to
 // corpus/mined.json as cases. Run it again when the reference commit moves.
 
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -39,6 +39,18 @@ const CLOCK_READERS = new Set([
   "routerPresence.routerPresence",
 ]);
 
+/** What a stored rule holds. Tests also carry fields of an older stored form,
+ *  which the original's store takes off before core sees a rule. */
+const RULE_FIELDS = new Set(
+  [.../export interface MeterRule \{([\s\S]*?)\n\}/.exec(readFileSync(join(reference, "core", "dataMeter.ts"), "utf8"))![1].matchAll(/^ {2}(\w+)\??:/gm)].map(([, name]) => name),
+);
+const asStored = (rule: object): object => Object.fromEntries(Object.entries(rule).filter(([name]) => RULE_FIELDS.has(name)));
+
+/** Whether a call means the same once its arguments have been copied. */
+const crosses = (op: string, args: unknown[]): boolean =>
+  // It compares items by identity, which a copy does not keep.
+  op !== "dataMeter.listChanged" || !args.flat().some((item) => typeof item === "object" && item !== null);
+
 type AnyFunction = (...args: unknown[]) => unknown;
 const wrapped: Record<string, Record<string, unknown>> = {};
 (globalThis as Record<string, unknown>).__mined = wrapped;
@@ -47,7 +59,16 @@ function recordFunction(op: string, real: AnyFunction): AnyFunction {
   return (...args) => {
     // Written down before the call, in case it changes what it is given.
     try {
-      const passed = args.map(encode);
+      if (!crosses(op, args)) {
+        skip(op);
+        return real(...args);
+      }
+      const given = [...args];
+      if (op === "deviceGroup.projectGroupRules") {
+        const options = args[0] as { rules: object[] };
+        given[0] = { ...options, rules: options.rules.map(asStored) };
+      }
+      const passed = given.map(encode);
       if (op === "dataMeter.cycleFromParams") passed[0] = String(args[0]);
       // Without its `nowMs` this one reads the clock, so no two answers agree.
       const readsClock = CLOCK_READERS.has(op) && args.length < 2;
