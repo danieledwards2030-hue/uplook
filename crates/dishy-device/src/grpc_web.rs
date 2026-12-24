@@ -5,9 +5,11 @@ use percent_encoding::percent_decode_str;
 
 const TRAILERS_FRAME: u8 = 0x80;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GrpcWebError {
-    pub grpc_status: i32,
+    /// A whole number from any real device. Read as JavaScript reads numbers, so a
+    /// status that makes no sense is NaN, and never mistaken for success.
+    pub grpc_status: f64,
     pub message: String,
     /// Set when the reply carried no gRPC status, so whatever answered is not a
     /// Starlink device.
@@ -25,16 +27,6 @@ impl std::fmt::Display for GrpcWebError {
 }
 impl std::error::Error for GrpcWebError {}
 
-impl GrpcWebError {
-    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            grpc_status: 14,
-            message: message.into(),
-            http_status: None,
-        }
-    }
-}
-
 pub fn encode_frame(message: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(5 + message.len());
     frame.push(0);
@@ -43,12 +35,25 @@ pub fn encode_frame(message: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn parse_trailers(text: &str) -> (Option<i32>, String) {
+fn status_number(text: &str) -> f64 {
+    let text = text.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match digits {
+        "" if text.is_empty() => 0.0,
+        "Infinity" => text.replace("Infinity", "inf").parse().unwrap_or(f64::NAN),
+        // Rust would also take "inf" and "nan", which JavaScript does not.
+        _ if digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') => {
+            text.parse().unwrap_or(f64::NAN)
+        }
+        _ => f64::NAN,
+    }
+}
+
+fn parse_trailers(text: &str) -> (Option<f64>, String) {
     let (mut status, mut message) = (None, String::new());
     for (key, value) in text.split("\r\n").filter_map(|line| line.split_once(':')) {
         match key.trim().to_ascii_lowercase().as_str() {
-            // Unreadable is still a status, and not a success.
-            "grpc-status" => status = Some(value.trim().parse().unwrap_or(2)),
+            "grpc-status" => status = Some(status_number(value)),
             "grpc-message" => {
                 message = percent_decode_str(value.trim())
                     .decode_utf8_lossy()
@@ -68,12 +73,8 @@ pub fn decode_reply(
 ) -> Result<Vec<u8>, GrpcWebError> {
     let header_status = header("grpc-status");
     if let Some(text) = &header_status {
-        let grpc_status = if text.trim().is_empty() {
-            0
-        } else {
-            text.trim().parse().unwrap_or(2)
-        };
-        if grpc_status != 0 {
+        let grpc_status = status_number(text);
+        if grpc_status != 0.0 {
             let message = header("grpc-message").unwrap_or_else(|| "unknown error".into());
             return Err(GrpcWebError {
                 grpc_status,
@@ -84,7 +85,11 @@ pub fn decode_reply(
     }
     if !(200..300).contains(&status) {
         return Err(GrpcWebError {
-            grpc_status: if matches!(status, 401 | 403) { 16 } else { 2 },
+            grpc_status: if matches!(status, 401 | 403) {
+                16.0
+            } else {
+                2.0
+            },
             message: format!("HTTP {status}"),
             http_status: Some(status),
         });
@@ -103,7 +108,7 @@ pub fn decode_reply(
             && let (Some(grpc_status), message) = parse_trailers(&String::from_utf8_lossy(payload))
         {
             has_status = true;
-            if grpc_status != 0 {
+            if grpc_status != 0.0 {
                 return Err(GrpcWebError {
                     grpc_status,
                     message,
@@ -113,7 +118,7 @@ pub fn decode_reply(
         }
     }
     message.map(<[u8]>::to_vec).ok_or_else(|| GrpcWebError {
-        grpc_status: 2,
+        grpc_status: 2.0,
         message: "response contained no message frame".into(),
         http_status: (!has_status).then_some(status),
     })

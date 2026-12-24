@@ -4,21 +4,26 @@
 //! Replies stay as proto3 JSON (`serde_json::Value`): fields the firmware omits are
 //! absent, 64-bit integers are strings, and NaN is the string "NaN".
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+/// Older history files hold nulls where nothing was read.
+fn null_as_zero<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    Ok(Option::deserialize(input)?.unwrap_or(0.0))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySample {
     pub timestamp_ms: f64,
     pub latency_ms: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub drop_rate: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub downlink_bps: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub uplink_bps: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub power_w: f64,
     /// The router's own ping. Null wherever nothing was sampling, never carried forward.
     pub router_latency_ms: Option<f64>,

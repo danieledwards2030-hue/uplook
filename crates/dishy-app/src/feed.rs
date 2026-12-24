@@ -4,7 +4,7 @@
 use dishy_core::telemetry::{
     HistoryWindow, RouterReadings, TelemetryAccumulator, TelemetrySample, decode_history_window,
 };
-use dishy_device::{DISH_HANDLE_URL, DeviceClient, GrpcWebError, Schema};
+use dishy_device::{DISH_HANDLE_URL, DeviceClient, DeviceError, Schema};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -74,7 +74,7 @@ fn dish(shared: &Shared, wake: &dyn Fn()) {
     let client = DeviceClient::new(DISH_HANDLE_URL, Schema::bundled(), TIMEOUT);
     let mut held = TelemetryAccumulator::new(RETENTION_MS);
     loop {
-        let poll = || -> Result<_, GrpcWebError> { Ok((client.status()?, client.history()?)) };
+        let poll = || -> Result<_, DeviceError> { Ok((client.status()?, client.history()?)) };
         match poll() {
             Ok((status, history)) => {
                 shared.record(&mut held, decode_history_window(&history, now_ms()), status);

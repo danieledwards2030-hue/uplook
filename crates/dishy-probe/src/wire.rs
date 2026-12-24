@@ -12,6 +12,16 @@ pub fn undefined() -> Value {
     json!({ "$": "undefined" })
 }
 
+pub fn number(value: f64) -> Value {
+    let name = match value {
+        v if v.is_nan() => "NaN",
+        f64::INFINITY => "Infinity",
+        f64::NEG_INFINITY => "-Infinity",
+        _ => return json!(value),
+    };
+    json!({ "$": "num", "v": name })
+}
+
 pub fn is_undefined(value: &Value) -> bool {
     tag(value) == Some("undefined")
 }

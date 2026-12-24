@@ -60,7 +60,37 @@ const _: () = {
 /// `{ bool = 1 }` set to true.
 const FLAG_ONE: &[u8] = &[0x08, 0x01];
 
-type Reply = Result<Value, GrpcWebError>;
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeviceError {
+    /// The device, or whatever answered in its place, reported a failure.
+    Grpc(GrpcWebError),
+    /// Nothing answered, or not in time.
+    Unreachable(String),
+    /// The answer is not a message this schema can read.
+    Unreadable(String),
+    /// Never sent: the request field is not on this client's list.
+    Refused(u32),
+}
+
+impl std::fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Grpc(error) => error.fmt(f),
+            Self::Unreachable(why) => write!(f, "no answer from the device: {why}"),
+            Self::Unreadable(why) => write!(f, "unreadable answer from the device: {why}"),
+            Self::Refused(field) => write!(f, "request field {field} is not allowed"),
+        }
+    }
+}
+impl std::error::Error for DeviceError {}
+
+impl From<GrpcWebError> for DeviceError {
+    fn from(error: GrpcWebError) -> Self {
+        Self::Grpc(error)
+    }
+}
+
+type Reply = Result<Value, DeviceError>;
 
 /// A blocking client for one device. Call it from a worker thread.
 #[derive(Clone)]
@@ -113,11 +143,7 @@ impl DeviceClient {
     /// Send one request by field number. Unlisted fields are refused before any I/O.
     pub fn call(&self, field: u32, body: &[u8]) -> Reply {
         if !field::ALLOWED.contains(&field) {
-            return Err(GrpcWebError {
-                grpc_status: 7,
-                message: format!("request field {field} is not allowed"),
-                http_status: None,
-            });
+            return Err(DeviceError::Refused(field));
         }
         let mut reply = self
             .http
@@ -125,11 +151,11 @@ impl DeviceClient {
             .header("Content-Type", "application/grpc-web+proto")
             .header("X-Grpc-Web", "1")
             .send(&grpc_web::encode_frame(&encode_request(field, body))[..])
-            .map_err(|error| GrpcWebError::unavailable(error.to_string()))?;
+            .map_err(|error| DeviceError::Unreachable(error.to_string()))?;
         let bytes = reply
             .body_mut()
             .read_to_vec()
-            .map_err(|error| GrpcWebError::unavailable(error.to_string()))?;
+            .map_err(|error| DeviceError::Unreachable(error.to_string()))?;
         let header = |name: &str| {
             reply
                 .headers()
@@ -140,18 +166,14 @@ impl DeviceClient {
         let message = grpc_web::decode_reply(reply.status().as_u16(), header, &bytes)?;
         self.schema
             .decode_response(&message)
-            .map_err(|error| GrpcWebError {
-                grpc_status: 13,
-                message: error.to_string(),
-                http_status: None,
-            })
+            .map_err(|error| DeviceError::Unreadable(error.to_string()))
     }
 
     fn read(&self, field: u32, path: &[&str]) -> Reply {
         Ok(pick(self.call(field, &[])?, path, json!({})))
     }
 
-    fn act(&self, field: u32, body: &[u8]) -> Result<(), GrpcWebError> {
+    fn act(&self, field: u32, body: &[u8]) -> Result<(), DeviceError> {
         self.call(field, body).map(drop)
     }
 
@@ -195,20 +217,20 @@ impl DeviceClient {
         self.read(field::WIFI_GET_CONFIG, &["wifiGetConfig", "wifiConfig"])
     }
 
-    pub fn reboot(&self) -> Result<(), GrpcWebError> {
+    pub fn reboot(&self) -> Result<(), DeviceError> {
         self.act(field::REBOOT, &[])
     }
-    pub fn factory_reset(&self) -> Result<(), GrpcWebError> {
+    pub fn factory_reset(&self) -> Result<(), DeviceError> {
         self.act(field::FACTORY_RESET, &[])
     }
     /// The dish answers the generic factory reset with Unimplemented.
-    pub fn dish_factory_reset(&self) -> Result<(), GrpcWebError> {
+    pub fn dish_factory_reset(&self) -> Result<(), DeviceError> {
         self.act(field::DISH_FACTORY_RESET, FLAG_ONE)
     }
-    pub fn stow(&self, unstow: bool) -> Result<(), GrpcWebError> {
+    pub fn stow(&self, unstow: bool) -> Result<(), DeviceError> {
         self.act(field::DISH_STOW, if unstow { FLAG_ONE } else { &[] })
     }
-    pub fn clear_obstruction_map(&self) -> Result<(), GrpcWebError> {
+    pub fn clear_obstruction_map(&self) -> Result<(), DeviceError> {
         self.act(field::DISH_CLEAR_OBSTRUCTION_MAP, &[])
     }
 }

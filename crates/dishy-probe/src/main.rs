@@ -3,7 +3,7 @@
 mod wire;
 
 use dishy_core::{energy_buckets as energy, telemetry as tel};
-use dishy_device::{DeviceClient, GrpcWebError, Schema, grpc_web};
+use dishy_device::{DeviceClient, DeviceError, GrpcWebError, Schema, grpc_web};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -14,7 +14,7 @@ enum Failure {
     Unsupported,
     Error {
         message: String,
-        grpc_status: Option<i32>,
+        grpc_status: Option<f64>,
     },
 }
 type Answer = Result<Value, Failure>;
@@ -30,6 +30,15 @@ impl From<GrpcWebError> for Failure {
         Self::Error {
             message: error.to_string(),
             grpc_status: Some(error.grpc_status),
+        }
+    }
+}
+
+impl From<DeviceError> for Failure {
+    fn from(error: DeviceError) -> Self {
+        match error {
+            DeviceError::Grpc(error) => error.into(),
+            other => failed(other),
         }
     }
 }
@@ -230,7 +239,7 @@ fn main() -> std::io::Result<()> {
             }) => {
                 let mut err = json!({ "kind": "error", "message": message });
                 if let Some(status) = grpc_status {
-                    err["grpcStatus"] = status.into();
+                    err["grpcStatus"] = wire::number(status);
                 }
                 json!({ "id": id, "err": err })
             }
