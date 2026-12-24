@@ -19,4 +19,6 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
 - When the two disagree, fix the Rust. If the validator seems to misread the
   original, report the input and the original's behaviour to the validator's agent,
   without showing it any Rust.
+- The original's bugs are fixed, not copied, except where saved history depends on
+  them. Each one is described in DIFFERENCES.md, as behaviour, before it is changed.
 - CI-equivalent: `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, validator.

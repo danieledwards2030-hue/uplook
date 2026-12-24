@@ -49,15 +49,27 @@ fn status_number(text: &str) -> f64 {
     }
 }
 
+/// The text as sent where it is not valid percent-encoding, so that an odd message
+/// never costs us the status beside it.
+fn percent_decoded(text: &str) -> String {
+    let valid = text.split('%').skip(1).all(|rest| {
+        rest.as_bytes()
+            .get(..2)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    });
+    match percent_decode_str(text).decode_utf8() {
+        Ok(decoded) if valid => decoded.into_owned(),
+        _ => text.to_owned(),
+    }
+}
+
 fn parse_trailers(text: &str) -> (Option<f64>, String) {
     let (mut status, mut message) = (None, String::new());
     for (key, value) in text.split("\r\n").filter_map(|line| line.split_once(':')) {
         match key.trim().to_ascii_lowercase().as_str() {
             "grpc-status" => status = Some(status_number(value)),
             "grpc-message" => {
-                message = percent_decode_str(value.trim())
-                    .decode_utf8_lossy()
-                    .into_owned();
+                message = percent_decoded(value.trim());
             }
             _ => {}
         }
@@ -100,6 +112,13 @@ pub fn decode_reply(
     let mut rest = body;
     while let [flag, a, b, c, d, tail @ ..] = rest {
         let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        if length > tail.len() && *flag == 0 {
+            return Err(GrpcWebError {
+                grpc_status: 2.0,
+                message: "response was cut short".into(),
+                http_status: None,
+            });
+        }
         let (payload, next) = tail.split_at(length.min(tail.len()));
         rest = next;
         if *flag == 0 {
