@@ -12,6 +12,11 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the
   original app through `dishy-probe`; see PROTOCOL.md.
-- The validator is written from the original app only. Do not change it to make
-  the Rust code pass: fix the Rust, or show that the validator misreads the original.
+- Whoever writes or changes `validator/` must never read the Rust code: no opening
+  `crates/`, its diffs or its history. They work from the original app and
+  PROTOCOL.md, and meet the Rust only as a built `dishy-probe` they send inputs to.
+- So validator work goes to a separate agent, never to one that has seen `crates/`.
+- When the two disagree, fix the Rust. If the validator seems to misread the
+  original, report the input and the original's behaviour to the validator's agent,
+  without showing it any Rust.
 - CI-equivalent: `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, validator.
