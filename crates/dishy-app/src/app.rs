@@ -1,8 +1,11 @@
 use crate::feed::{self, Shared, Source};
 use crate::selftest::{Failures, SelfTest};
-use crate::signin::{self, Outcome, Session};
 use crate::sky::Sky;
 use crate::tray::{self, Command, Tray};
+use dishy_cloud::{
+    Session,
+    signin::{self, Outcome},
+};
 use dishy_core::telemetry::TelemetrySample;
 use eframe::egui::{self, Color32, RichText, ViewportCommand};
 use egui_plot::{Line, Plot, PlotPoints};

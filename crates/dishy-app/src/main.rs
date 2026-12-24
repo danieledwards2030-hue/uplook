@@ -5,7 +5,6 @@
 mod app;
 mod feed;
 mod selftest;
-mod signin;
 mod sky;
 mod tray;
 

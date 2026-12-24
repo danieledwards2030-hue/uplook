@@ -16,6 +16,10 @@ use wry::WebViewBuilder;
 const LOGIN_URL: &str = "https://www.starlink.com/account";
 /// Only a completed login carries it; earlier page loads have none.
 const SESSION_COOKIE: &str = "Starlink.Com.Sso";
+/// The rest of the login lands in the redirects just after the session cookie, so
+/// the cookies must hold still for this many checks before they are taken.
+const SETTLED: usize = 3;
+const GIVE_UP_SETTLING: usize = 12;
 const CHECK_EVERY: Duration = Duration::from_millis(700);
 
 /// `https://www.starlink.com/account` → `starlink.com`.
@@ -70,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.build_gtk(window.default_vbox().ok_or("window has no container")?)?
     };
 
+    let (mut seen, mut unchanged, mut checks) = (Vec::new(), 0, 0);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -93,7 +98,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Includes HttpOnly cookies, which page script could not read.
         let mut cookies = webview.cookies().unwrap_or_default();
         cookies.retain(|cookie| cookie.domain().is_some_and(|domain| within(domain, &site)));
-        if cookies.iter().any(|cookie| cookie.name() == SESSION_COOKIE) {
+        if !cookies.iter().any(|cookie| cookie.name() == SESSION_COOKIE) {
+            return;
+        }
+        // Only the login's own cookies: the page's others may never stop changing.
+        let login: Vec<_> = cookies
+            .iter()
+            .filter(|cookie| cookie.name().starts_with("Starlink.Com."))
+            .map(|cookie| (cookie.name().to_owned(), cookie.value().to_owned()))
+            .collect();
+        checks += 1;
+        unchanged = if login == seen { unchanged + 1 } else { 0 };
+        seen = login;
+        if unchanged >= SETTLED || checks >= GIVE_UP_SETTLING {
             let pairs: Vec<_> = cookies.iter().map(|c| [c.name(), c.value()]).collect();
             let sent = writeln!(std::io::stdout(), "{}", serde_json::json!(pairs));
             *control_flow = ControlFlow::ExitWithCode(if sent.is_ok() { 0 } else { 2 });

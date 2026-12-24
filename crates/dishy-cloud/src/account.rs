@@ -1,0 +1,341 @@
+use crate::Session;
+use dishy_device::{GrpcWebError, Schema, grpc_web};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use ureq::http::Response;
+
+const AUTH_URL: &str = "https://api.starlink.com/auth-rp/auth/user";
+const API_URL: &str = "https://starlink.com/api";
+/// The access token is short-lived. Mint one at most this often.
+const TOKEN_FOR: Duration = Duration::from_secs(60);
+const TIMEOUT: Duration = Duration::from_secs(20);
+const RETRY_AFTER: Duration = Duration::from_millis(700);
+/// One hostname is several edges, and a bad one resets the connection.
+const ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloudError {
+    /// The login has ended or never took. Sign in again.
+    SignedOut,
+    /// The device answered, or the relay did for it, with a failure.
+    Device(GrpcWebError),
+    Http {
+        step: &'static str,
+        status: u16,
+    },
+    Unreachable(String),
+    Unreadable(&'static str),
+}
+
+impl std::fmt::Display for CloudError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignedOut => write!(f, "Starlink did not accept the login"),
+            Self::Device(error) => {
+                write!(
+                    f,
+                    "refused with status {}: {}",
+                    error.grpc_status, error.message
+                )
+            }
+            Self::Http { step, status } => write!(f, "{step}: HTTP {status}"),
+            Self::Unreachable(why) => write!(f, "could not reach Starlink: {why}"),
+            Self::Unreadable(step) => write!(f, "{step}: unreadable reply"),
+        }
+    }
+}
+impl std::error::Error for CloudError {}
+
+/// What may be asked of a device through the account. Reads only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    DishStatus,
+    DishHistory,
+    ObstructionMap,
+    SpeedTestStatus,
+}
+
+impl Read {
+    /// The request's name, and where its answer sits in the reply.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DishStatus => ("getStatus", "dishGetStatus"),
+            Self::DishHistory => ("getHistory", "dishGetHistory"),
+            Self::ObstructionMap => ("dishGetObstructionMap", "dishGetObstructionMap"),
+            Self::SpeedTestStatus => ("getSpeedtestStatus", "getSpeedtestStatus"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Dish,
+    Router,
+}
+
+/// One row of the account's telemetry feed.
+#[derive(Clone)]
+pub struct Device {
+    pub kind: DeviceKind,
+    pub id: String,
+    pub reported_ms: f64,
+    pub values: Vec<(String, Value)>,
+}
+
+impl Device {
+    pub fn get(&self, column: &str) -> Option<&Value> {
+        self.values
+            .iter()
+            .find(|(name, _)| name == column)
+            .map(|(_, value)| value)
+    }
+}
+
+type Reply = Response<ureq::Body>;
+
+pub struct Account {
+    session: Session,
+    minted: Option<Instant>,
+    schema: Schema,
+    http: ureq::Agent,
+    auth_url: String,
+    api_url: String,
+}
+
+impl Account {
+    pub fn new(session: Session) -> Self {
+        Self::at(session, AUTH_URL.into(), API_URL.into())
+    }
+
+    /// Against a stand-in on this machine. Any other host is refused, because the
+    /// session goes wherever this points.
+    pub fn against_local(session: Session, port: u16) -> Self {
+        let base = format!("http://127.0.0.1:{port}");
+        Self::at(
+            session,
+            format!("{base}/auth-rp/auth/user"),
+            format!("{base}/api"),
+        )
+    }
+
+    fn at(session: Session, auth_url: String, api_url: String) -> Self {
+        let http = ureq::Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .http_status_as_error(false)
+            // Following one could carry the login to another host.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .user_agent("dishylink-rs")
+            .build()
+            .into();
+        Self {
+            session,
+            minted: None,
+            schema: Schema::bundled(),
+            http,
+            auth_url,
+            api_url,
+        }
+    }
+
+    /// The session as Starlink last issued it, for a host that stores it.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    fn mint(&mut self, force: bool) -> Result<(), CloudError> {
+        if !force && self.minted.is_some_and(|at| at.elapsed() < TOKEN_FOR) {
+            return Ok(());
+        }
+        let request = || {
+            self.http
+                .get(&self.auth_url)
+                .header("cookie", self.session.header())
+        };
+        let reply = retrying(|| request().call())?;
+        accepted("refreshing the login", &reply)?;
+        let lines = reply.headers().get_all("set-cookie").iter();
+        let lines: Vec<_> = lines
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        self.session
+            .merge(lines.iter().map(String::as_str), chrono::Utc::now());
+        self.minted = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Run with a valid token. A login that has only just been made, or a token that
+    /// ages out on the way, misses once: wait, mint another, and try once more.
+    fn signed_in<T>(
+        &mut self,
+        run: impl Fn(&Self) -> Result<T, CloudError>,
+    ) -> Result<T, CloudError> {
+        let first = self.mint(false).and_then(|()| run(self));
+        if !matches!(first, Err(CloudError::SignedOut)) {
+            return first;
+        }
+        std::thread::sleep(RETRY_AFTER);
+        self.mint(true)?;
+        run(self)
+    }
+
+    fn json(
+        &self,
+        step: &'static str,
+        reply: Result<Reply, CloudError>,
+    ) -> Result<Value, CloudError> {
+        let mut reply = reply?;
+        accepted(step, &reply)?;
+        reply
+            .body_mut()
+            .read_json()
+            .map_err(|_| CloudError::Unreadable(step))
+    }
+
+    /// The account's cached telemetry, one row per device.
+    pub fn devices(&mut self) -> Result<Vec<Device>, CloudError> {
+        self.signed_in(|account| {
+            let cookie = account.session.header();
+            let get = |path: &str| {
+                let url = format!("{}{path}", account.api_url);
+                account
+                    .http
+                    .get(url)
+                    .header("cookie", &cookie)
+                    .header("accept", "application/json")
+            };
+            let lines = "/webagg/v2/accounts/service-lines?limit=100&page=0&isConverting=false\
+                &serviceAddressId=&onlyActive=false&searchString=&onlyNoUts=false";
+            let lines = account.json("finding the account", retrying(|| get(lines).call()))?;
+            let number = lines["content"]["results"][0]["accountReferenceId"]
+                .as_str()
+                .ok_or(CloudError::Unreadable("finding the account"))?;
+            let post = || {
+                let url = format!("{}/device-data/cache/v1/telemetry", account.api_url);
+                let request = account.http.post(url).header("cookie", &cookie);
+                request
+                    .header("accept", "application/json")
+                    .send_json(json!({ "accountNumber": number }))
+            };
+            Ok(devices_from(
+                &account.json("reading telemetry", retrying(post))?,
+            ))
+        })
+    }
+
+    pub fn read(&mut self, target: &str, what: Read) -> Result<Value, CloudError> {
+        let (request, answer) = what.names();
+        let mut reply =
+            self.signed_in(|account| retry_unreachable(|| account.relay(target, request)))?;
+        Ok(reply[answer].take())
+    }
+
+    /// Have the router measure the line against the internet. Sent at most once: a
+    /// lost reply must not start a second test.
+    pub fn start_speed_test(&mut self, router: &str) -> Result<(), CloudError> {
+        self.mint(true)?;
+        self.relay(router, "startSpeedtest").map(drop)
+    }
+
+    fn relay(&self, target: &str, request: &str) -> Result<Value, CloudError> {
+        let body = json!({ "targetId": target, request: {} });
+        let message = self
+            .schema
+            .encode_request(&body)
+            .map_err(|_| CloudError::Unreadable("the request"))?;
+        let url = format!("{}/SpaceX.API.Device.Device/Handle", self.api_url);
+        let mut reply = self
+            .http
+            .post(url)
+            .header("cookie", self.session.header())
+            .header("Content-Type", "application/grpc-web+proto")
+            .header("X-Grpc-Web", "1")
+            .send(&grpc_web::encode_frame(&message)[..])
+            .map_err(unreachable)?;
+        let bytes = reply.body_mut().read_to_vec().map_err(unreachable)?;
+        let header = |name: &str| {
+            reply
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let message = grpc_web::decode_reply(reply.status().as_u16(), header, &bytes).map_err(
+            // 16 is gRPC's "not signed in".
+            |error| {
+                if error.grpc_status == 16.0 {
+                    CloudError::SignedOut
+                } else {
+                    CloudError::Device(error)
+                }
+            },
+        )?;
+        self.schema
+            .decode_response(&message)
+            .map_err(|_| CloudError::Unreadable("the device"))
+    }
+}
+
+fn unreachable(error: ureq::Error) -> CloudError {
+    CloudError::Unreachable(error.to_string())
+}
+
+fn retry_unreachable<T>(call: impl Fn() -> Result<T, CloudError>) -> Result<T, CloudError> {
+    let mut last = call();
+    for _ in 1..ATTEMPTS {
+        if !matches!(last, Err(CloudError::Unreachable(_))) {
+            break;
+        }
+        last = call();
+    }
+    last
+}
+
+fn retrying(call: impl Fn() -> Result<Reply, ureq::Error>) -> Result<Reply, CloudError> {
+    retry_unreachable(|| call().map_err(unreachable))
+}
+
+fn accepted(step: &'static str, reply: &Reply) -> Result<(), CloudError> {
+    match reply.status().as_u16() {
+        200..=299 => Ok(()),
+        401 | 403 => Err(CloudError::SignedOut),
+        status => Err(CloudError::Http { step, status }),
+    }
+}
+
+fn devices_from(telemetry: &Value) -> Vec<Device> {
+    let data = &telemetry["data"];
+    let rows = data["values"].as_array().into_iter().flatten();
+    rows.filter_map(|row| {
+        let kind = match row[0].as_str()? {
+            "u" => DeviceKind::Dish,
+            "r" => DeviceKind::Router,
+            _ => return None,
+        };
+        let columns = data["columnNamesByDeviceType"][row[0].as_str()?].as_array()?;
+        let values: Vec<_> = columns
+            .iter()
+            .zip(row.as_array()?)
+            .filter_map(|(name, value)| Some((name.as_str()?.to_owned(), value.clone())))
+            .collect();
+        let mut device = Device {
+            kind,
+            id: String::new(),
+            reported_ms: 0.0,
+            values,
+        };
+        device.id = device
+            .get("DeviceId")?
+            .as_str()
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        device.reported_ms = device.get("UtcTimestampNs").and_then(number).unwrap_or(0.0) / 1e6;
+        Some(device)
+    })
+    .collect()
+}
+
+/// Numbers arrive as numbers or as text.
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}

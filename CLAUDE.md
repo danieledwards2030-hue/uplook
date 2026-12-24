@@ -9,6 +9,12 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
 - Never add a poll against the dish or router. Reuse replies already fetched.
 - Never let two recorders run against the same kit.
 
+## The Starlink account
+- The session is a live login: never print, log or commit it, and send it only to
+  Starlink. `dishy-cloud` follows no redirects for that reason.
+- `dishy-cloud` can send a device only the reads in `Read`, plus one speed test the
+  user has asked for. Do not add a general "send any request".
+
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the
   original app through `dishy-probe`; see PROTOCOL.md.

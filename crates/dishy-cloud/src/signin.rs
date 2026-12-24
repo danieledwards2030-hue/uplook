@@ -1,22 +1,15 @@
 //! Runs the sign-in helper and reads the session it hands back over a pipe.
 
+use crate::Session;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
-/// Cookie names and values. Deliberately not `Debug`: the values are a live session.
-pub struct Session(Vec<(String, String)>);
-
-impl Session {
-    pub fn cookie_count(&self) -> usize {
-        self.0.len()
-    }
-}
-
 /// `Ok(None)` when the user closed the window.
 pub type Outcome = Result<Option<Session>, String>;
 
-fn run() -> Outcome {
+/// Open the window and wait for it.
+pub fn run() -> Outcome {
     let helper = std::env::current_exe()
         .map_err(|error| error.to_string())?
         .with_file_name(format!("dishy-signin{}", std::env::consts::EXE_SUFFIX));
@@ -32,7 +25,7 @@ fn run() -> Outcome {
     }
     match child.wait().map_err(|error| error.to_string())?.code() {
         Some(0) => serde_json::from_str(&line)
-            .map(|pairs| Some(Session(pairs)))
+            .map(|pairs| Some(Session::new(pairs)))
             .map_err(|_| "the sign-in window sent something unreadable".into()),
         Some(1) => Ok(None),
         _ => Err("the sign-in window stopped unexpectedly".into()),

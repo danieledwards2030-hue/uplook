@@ -9,6 +9,7 @@ desktop monitor. Early work: phase 0, a prototype of the risky parts.
 | `crates/dishy-core` | Pure logic: decoding, buckets, rules. No I/O |
 | `crates/dishy-device` | Protobuf and gRPC-web client for the dish and router |
 | `crates/dishy-app` | The desktop app |
+| `crates/dishy-cloud` | The user's own Starlink account, and `starlink-check` |
 | `crates/dishy-signin` | The Starlink sign-in window, a separate short-lived process |
 | `crates/dishy-probe` | Answers the validator's questions ([PROTOCOL.md](PROTOCOL.md)) |
 | `validator/` | Compares this code with the original app, input by input |
@@ -33,6 +34,23 @@ cargo run --release -p dishy-app -- --self-test .
 
 That checks closing to the tray, recording while hidden, the 3D view and the
 floating widget on your own system, and saves two screenshots.
+
+## What your Starlink account can see
+
+`starlink-check` finds out what can be read about your dish through your account,
+from anywhere. It signs you in, asks for each thing once, and prints what came back.
+It stores nothing, and prints no login, IDs or addresses. A speed test runs only if
+you type yes.
+
+```bash
+cargo build --release -p dishy-signin -p dishy-cloud
+```
+
+```bash
+./target/release/starlink-check
+```
+
+On Windows, run `target\release\starlink-check.exe`.
 
 ## Checking it
 
