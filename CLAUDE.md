@@ -27,4 +27,7 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
   without showing it any Rust.
 - The original's bugs are fixed, not copied, except where saved history depends on
   them. Each one is described in DIFFERENCES.md, as behaviour, before it is changed.
+- Differences in one time zone only: first compare the zone data. Node carries its own
+  (`process.versions.tz`), Rust uses the system's. To match them, run the validator
+  with `TZDIR` pointing at the same release from PyPI's `tzdata`.
 - CI-equivalent: `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, validator.

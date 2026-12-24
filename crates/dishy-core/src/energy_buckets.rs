@@ -1,9 +1,7 @@
 //! Per-minute energy and traffic buckets folded from per-second samples.
 
 use crate::telemetry::TelemetrySample;
-use chrono::{
-    DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
-};
+use jiff::{Timestamp, ToSpan, civil::DateTime, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -85,66 +83,52 @@ pub fn fold_minutes_to_months(buckets: &[MinuteBucket]) -> Vec<MonthBucket> {
     rows
 }
 
-/// Wall-clock time, moved about the way JavaScript's `Date` setters do.
-fn wall(ms: i64) -> NaiveDateTime {
-    DateTime::from_timestamp_millis(ms)
-        .unwrap_or_default()
-        .with_timezone(&Local)
-        .naive_local()
+/// Local wall-clock time.
+fn wall(ms: i64) -> DateTime {
+    let at = Timestamp::from_millisecond(ms).unwrap_or_default();
+    TimeZone::system().to_datetime(at)
 }
 
-/// The instant a wall-clock time names. One that a clock change skips is read with
-/// the offset in force before it, so it lands an hour later; a repeated one is the
-/// first of the two.
-fn instant_ms(wall_time: NaiveDateTime) -> i64 {
-    if let Some(at) = Local.from_local_datetime(&wall_time).earliest() {
-        return at.timestamp_millis();
-    }
-    let shift = TimeDelta::hours(3);
-    match Local.from_local_datetime(&(wall_time - shift)).earliest() {
-        Some(at) => (at + shift).timestamp_millis(),
-        None => wall_time.and_utc().timestamp_millis(),
-    }
+/// The instant a wall-clock time names. One that a clock change skips lands as much
+/// later as the change skipped, and a repeated one is the first of the two: the
+/// same reading JavaScript's `Date` gives.
+fn instant_ms(wall_time: DateTime) -> i64 {
+    let zoned = TimeZone::system()
+        .to_ambiguous_zoned_datetime(wall_time)
+        .compatible();
+    zoned.map_or(0, |at| at.timestamp().as_millisecond())
+}
+
+fn instant_sec(wall_time: DateTime) -> i64 {
+    instant_ms(wall_time).div_euclid(1000)
 }
 
 /// `setHours(0)`, as the wall-clock time it really lands on: 01:00 on a day that
 /// has no midnight. The callers below keep that hour when they change the date, as
 /// the original does, because its month keys are in people's saved history.
-fn day_start(ms: i64) -> NaiveDateTime {
-    wall(instant_ms(wall(ms).date().and_time(NaiveTime::MIN)))
-}
-
-fn on_date(at: NaiveDateTime, date: NaiveDate) -> i64 {
-    instant_ms(date.and_time(at.time())).div_euclid(1000)
-}
-
-fn first_of_month(at: NaiveDateTime) -> i64 {
-    on_date(at, at.date().with_day(1).expect("the 1st exists"))
+fn day_start(ms: i64) -> DateTime {
+    wall(instant_ms(wall(ms).start_of_day()))
 }
 
 /// Local start of the current calendar year.
 pub fn start_of_year_sec(now_ms: i64) -> i64 {
-    let at = day_start(now_ms);
-    on_date(
-        at,
-        NaiveDate::from_ymd_opt(at.year(), 1, 1).expect("1 January exists"),
-    )
+    instant_sec(day_start(now_ms).first_of_year())
 }
 
 /// The uptime calendar's first day: the Sunday of the week a year back.
 pub fn uptime_calendar_start_sec(now_ms: i64) -> i64 {
     let at = day_start(now_ms);
-    let back = 364 + u64::from(at.weekday().num_days_from_sunday());
-    on_date(at, at.date() - Days::new(back))
+    let back = 364 + i64::from(at.weekday().to_sunday_zero_offset());
+    instant_sec(at.saturating_sub(back.days()))
 }
 
 /// The oldest minute kept at full detail: the start of the month the uptime
 /// calendar begins in.
 pub fn minute_retention_start_sec(now_ms: i64) -> i64 {
-    first_of_month(wall(uptime_calendar_start_sec(now_ms) * 1000))
+    instant_sec(wall(uptime_calendar_start_sec(now_ms) * 1000).first_of_month())
 }
 
 /// Local start of the calendar month a minute falls in.
 pub fn month_key_of(minute_sec: i64) -> i64 {
-    first_of_month(day_start(minute_sec * 1000))
+    instant_sec(day_start(minute_sec * 1000).first_of_month())
 }
