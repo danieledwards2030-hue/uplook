@@ -17,16 +17,16 @@ desktop monitor. Early work: the logic is ported, and the app is still a prototy
 ## Running it
 
 Needs a current stable [Rust](https://rustup.rs). On Linux, also the development
-packages for GTK 3, WebKitGTK 4.1, xkbcommon, libxdo and Ayatana AppIndicator.
+packages for GTK 3, WebKitGTK 4.1 and xkbcommon.
 
 ```bash
 cargo run --release -p dishy-app
 ```
 
 That shows bundled samples until you sign in to Starlink, then your own dish as your
-account sees it: the last 15 minutes, the obstruction map and data use. It works from
-anywhere, refreshes every minute while its window is showing, and forgets the login
-when it closes. The sign-in button needs `cargo build --release` first, which builds
+account sees it: live readings, outages, alignment, your plan and its data use. It works
+from anywhere, reads the dish every five seconds while its window is showing, and
+forgets the login when it closes. The sign-in button needs `cargo build --release` first, which builds
 its helper beside the app.
 
 Add `-- --dish` to read your own dish over your home network every five seconds, with
@@ -37,8 +37,9 @@ reached and you are signed in, the account's readings show instead.
 cargo run --release -p dishy-app -- --self-test .
 ```
 
-That checks closing to the tray, recording while hidden and the 3D view on your own
-system, and saves two screenshots.
+That checks recording and the 3D view on your own system, and saves a screenshot.
+
+What is done and what is next: [ROADMAP.md](ROADMAP.md).
 
 ## Checking it
 

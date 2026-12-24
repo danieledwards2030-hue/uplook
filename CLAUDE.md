@@ -7,7 +7,8 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
   project's trials it was followed by watchdog reboots. `dishy-device` refuses it;
   keep it that way.
 - Never add a poll against the dish or router. Reuse replies already fetched. One is
-  approved: through the account, every minute, only while the window is showing.
+  approved: through the account, only while the window is showing, the dish's history
+  every five seconds and its status every minute.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account

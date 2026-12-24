@@ -1,4 +1,4 @@
-//! Walks the running app through the phase 0 risks, the same way on every system.
+//! Walks the running app through its riskiest parts, the same way on every system.
 
 use crate::app::App;
 use eframe::egui::{self, ViewportCommand};
@@ -28,7 +28,6 @@ pub struct SelfTest {
     step: usize,
     due: Instant,
     recorded: usize,
-    painted: usize,
 }
 
 impl SelfTest {
@@ -40,7 +39,6 @@ impl SelfTest {
             step: 0,
             due,
             recorded: 0,
-            painted: 0,
         }
     }
 
@@ -63,50 +61,24 @@ impl SelfTest {
         )));
     }
 
-    /// Called from the app's logic, which also runs while the window is hidden.
-    pub fn advance(&mut self, app: &mut App, ctx: &egui::Context) {
+    pub fn advance(&mut self, app: &App, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(200));
         if Instant::now() < self.due {
             return;
         }
         let check = |name: &str, passed: bool| self.failures.check(name, passed);
         let recorded = app.shared.read().recorded;
-        let mut wait = 2;
         match self.step {
             0 => {
                 check("recording started", recorded > 0);
                 check("3D view compiled and has a dome", app.sky_ready());
-                check("tray icon created", app.tray.present);
+                self.recorded = recorded;
                 self.screenshot(ctx, "main.png");
             }
-            1 => {
-                // A tray-less desktop would quit here, so stand in for the icon.
-                app.tray.present = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
-            2 => {
-                check("closing hid the window and kept the app", app.hidden);
-                (self.recorded, self.painted) = (recorded, app.painted);
-                wait = 5;
-            }
-            3 => {
-                check(
-                    "recording went on while hidden",
-                    recorded >= self.recorded + 3,
-                );
-                check(
-                    "the dashboard was not drawn while hidden",
-                    app.painted == self.painted,
-                );
-                app.open(ctx);
-            }
-            4 => {
-                check("the window came back", app.painted > self.painted);
-                self.screenshot(ctx, "reopened.png");
-            }
-            _ => app.quit(ctx),
+            1 => check("recording goes on", recorded > self.recorded),
+            _ => ctx.send_viewport_cmd(ViewportCommand::Close),
         }
         self.step += 1;
-        self.due = Instant::now() + Duration::from_secs(wait);
+        self.due = Instant::now() + Duration::from_secs(3);
     }
 }

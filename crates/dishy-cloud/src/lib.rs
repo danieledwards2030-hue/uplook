@@ -5,5 +5,7 @@ mod account;
 mod session;
 pub mod signin;
 
-pub use account::{Account, CloudError, Device, DeviceKind, Read, main_router, number};
+pub use account::{
+    Account, CloudError, Device, DeviceKind, Read, ServiceLine, main_router, number,
+};
 pub use session::Session;

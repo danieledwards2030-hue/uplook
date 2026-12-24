@@ -1,37 +1,48 @@
 use crate::account::AccountFeed;
-use crate::feed::{self, Shared, Source, now_ms};
+use crate::feed::{self, Shared, Source};
+use crate::look::{AMBER, CRITICAL, GOOD, MUTED, RAISED, SURFACE, dot, duration, time_since};
+use crate::overview::Overview;
+use crate::plan::Plan;
 use crate::selftest::{Failures, SelfTest};
 use crate::sky::Sky;
-use crate::tray::{self, Command, Tray};
+use crate::{dish, events};
 use dishy_cloud::signin::{self, Outcome};
-use dishy_core::telemetry::TelemetrySample;
-use eframe::egui::{self, Color32, RichText, ViewportCommand};
-use egui_plot::{Line, Plot, PlotPoints};
+use dishy_core::telemetry::{OutageEvent, TelemetrySample};
+use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-const SURFACE: Color32 = Color32::from_rgb(12, 12, 12);
-const RAISED: Color32 = Color32::from_rgb(30, 30, 30);
-const MUTED: Color32 = Color32::from_rgb(124, 124, 124);
-const DOWN: Color32 = Color32::from_rgb(91, 155, 255);
-const UP: Color32 = Color32::from_rgb(74, 222, 128);
-const AMBER: Color32 = Color32::from_rgb(224, 164, 34);
-const CRITICAL: Color32 = Color32::from_rgb(244, 63, 94);
-const CHART_MINUTES: f64 = 15.0;
+/// Readings newer than this are as good as live.
+const LIVE_WITHIN_MS: f64 = 20_000.0;
+
+/// What a page draws from: one moment's readings, from whichever feed is on show.
+pub struct Shown {
+    pub samples: Arc<Vec<TelemetrySample>>,
+    pub events: Arc<Vec<OutageEvent>>,
+    pub status: Value,
+    pub map: Option<Arc<Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Events,
+    Dish,
+    Plan,
+}
 
 pub struct App {
     pub shared: Shared,
-    pub tray: Tray,
-    pub hidden: bool,
-    /// Frames drawn, so the self-test can tell hidden from merely unseen.
-    pub painted: usize,
     sky: Result<Sky, String>,
+    page: Page,
+    overview: Overview,
+    plan: Plan,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
     account_error: Option<String>,
     source: Source,
-    quitting: bool,
     test: Option<SelfTest>,
 }
 
@@ -52,33 +63,21 @@ impl App {
         let wake = move || ctx.request_repaint();
         let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
         Ok(Self {
-            shared: feed::start(source, wake.clone()),
-            tray: tray::start(wake),
-            hidden: false,
-            painted: 0,
+            shared: feed::start(source, wake),
             sky: Sky::new(gl),
+            page: Page::Overview,
+            overview: Overview::default(),
+            plan: Plan::default(),
             signing_in: None,
             account: None,
             account_error: None,
             source,
-            quitting: false,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
         })
     }
 
     pub fn sky_ready(&self) -> bool {
         self.sky.as_ref().is_ok_and(Sky::has_points)
-    }
-
-    pub fn open(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
-    }
-
-    pub fn quit(&mut self, ctx: &egui::Context) {
-        self.quitting = true;
-        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
     /// The account's readings stand in for the samples, and for a dish that cannot be
@@ -95,9 +94,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("Dishylink");
             let (color, text) = match self.source {
-                _ if through_starlink => (UP, "Your dish, through Starlink"),
+                _ if through_starlink => (GOOD, "Your dish, through Starlink"),
                 Source::Demo => (AMBER, "Sample data. Sign in to see your own dish"),
-                Source::Dish if error.is_none() => (UP, "Recording"),
+                Source::Dish if error.is_none() => (GOOD, "Recording"),
                 Source::Dish if self.account.is_some() => {
                     (AMBER, "Your dish stopped answering on this network")
                 }
@@ -131,13 +130,27 @@ impl App {
     }
 }
 
-fn time_since(at_ms: f64) -> String {
-    let seconds = ((now_ms() - at_ms) / 1000.0).max(0.0);
-    match seconds {
-        ..60.0 => "just now".into(),
-        ..7200.0 => format!("{:.0} min ago", (seconds / 60.0).floor()),
-        ..172_800.0 => format!("{:.0} h ago", (seconds / 3600.0).floor()),
-        _ => format!("{:.0} days ago", (seconds / 86_400.0).floor()),
+impl App {
+    fn plan_page(&mut self, ui: &mut egui::Ui) {
+        let Some(account) = &self.account else {
+            ui.label(
+                RichText::new("Sign in to Starlink to see your plan and data use.").color(MUTED),
+            );
+            return;
+        };
+        let (plan, loading) = {
+            let overview = account.overview();
+            (overview.plan.clone(), overview.loading)
+        };
+        match plan {
+            Some(line) => self.plan.show(ui, &line),
+            None if loading => {
+                ui.spinner();
+            }
+            None => {
+                ui.label(RichText::new("Starlink named no plan for this dish.").color(MUTED));
+            }
+        }
     }
 }
 
@@ -182,19 +195,21 @@ fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
                 ui.label(value);
             }
         };
-        fact(
-            "Up",
-            overview.uptime_s.map(|s| format!("{:.1} h", s / 3600.0)),
-        );
+        fact("Up", overview.uptime_s.map(duration));
         fact(
             "Signal quality",
             overview.signal_quality.map(|q| format!("{q:.2}")),
         );
-        fact(
-            "Data this cycle",
-            overview.used_gb.map(|gb| format!("{gb:.1} GB")),
-        );
-        fact("Loaded", overview.loaded_ms.map(time_since));
+        let live = overview
+            .loaded_ms
+            .is_some_and(|at| feed::now_ms() - at < LIVE_WITHIN_MS);
+        if live {
+            dot(ui, GOOD);
+            ui.label(RichText::new("Live").color(GOOD))
+                .on_hover_text("Read from your dish every five seconds while this window shows");
+        } else if let Some(at) = overview.loaded_ms {
+            ui.label(RichText::new(format!("Read {}", time_since(at))).color(AMBER));
+        }
         if overview.loading {
             ui.spinner();
             ui.label(RichText::new("Loading from Starlink").color(MUTED));
@@ -213,98 +228,8 @@ fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
     ui.ctx().request_repaint_after_secs(20.0);
 }
 
-/// The bundled fonts have no filled circle, so it is drawn.
-fn dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.5, color);
-}
-
-fn tile(ui: &mut egui::Ui, label: &str, value: Option<f64>, digits: usize, unit: &str) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .corner_radius(8)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(label).color(MUTED));
-            let text = value.map_or("—".into(), |value| format!("{value:.digits$}"));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(text)
-                        .size(26.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.label(RichText::new(unit).color(MUTED));
-            });
-        });
-}
-
-type Series<'a> = (&'a str, Color32, fn(&TelemetrySample) -> Option<f64>);
-
-fn chart(
-    ui: &mut egui::Ui,
-    title: &str,
-    height: f32,
-    samples: &[TelemetrySample],
-    lines: &[Series],
-) {
-    let now = samples.last().map_or(0.0, |s| s.timestamp_ms);
-    let from = now - CHART_MINUTES * 60_000.0;
-    let shown = &samples[samples.partition_point(|s| s.timestamp_ms < from)..];
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).color(MUTED));
-        for (name, color, _) in lines {
-            dot(ui, *color);
-            ui.label(RichText::new(*name).color(*color).small());
-        }
-    });
-    Plot::new(title.to_owned())
-        .height(height)
-        .allow_drag(false)
-        .allow_zoom(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
-        .include_x(-CHART_MINUTES)
-        .include_x(0.0)
-        .include_y(0.0)
-        .show_background(false)
-        .x_axis_formatter(|mark, _| match mark.value {
-            v if v > -0.01 => "now".into(),
-            v => format!("{:.0} min", v),
-        })
-        .show(ui, |plot| {
-            for (name, color, value) in lines {
-                let points: PlotPoints = shown
-                    .iter()
-                    // A reading that is missing breaks the line rather than reading zero.
-                    .map(|s| {
-                        [
-                            (s.timestamp_ms - now) / 60_000.0,
-                            value(s).unwrap_or(f64::NAN),
-                        ]
-                    })
-                    .collect();
-                plot.line(Line::new(*name, points).color(*color).width(1.4));
-            }
-        });
-}
-
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        while let Ok(command) = self.tray.commands.try_recv() {
-            match command {
-                Command::Open => self.open(ctx),
-                Command::Quit => self.quit(ctx),
-            }
-        }
-        // Without a tray icon there would be no way back, so closing quits.
-        let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && !self.quitting && self.tray.present && !self.hidden {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.hidden = true;
-        }
         if let Some(outcome) = self.signing_in.as_ref().and_then(|o| o.try_recv().ok()) {
             self.signing_in = None;
             match outcome {
@@ -326,11 +251,8 @@ impl eframe::App for App {
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
-        if !self.hidden
-            && !minimized
-            && let Some(account) = self.account_shown()
-        {
-            ctx.request_repaint_after(account.keep_fresh());
+        if !minimized && let Some(account) = self.account_shown() {
+            ctx.request_repaint_after(account.keep_live());
         }
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
@@ -343,97 +265,37 @@ impl eframe::App for App {
             .account_shown()
             .map_or(&self.shared, |account| &account.live)
             .clone();
-        // Some systems keep asking for frames from a hidden window.
-        if self.hidden {
-            return;
-        }
-        self.painted += 1;
-        let (samples, status, map) = {
+        let shown = {
             let live = shared.read();
-            // A chart's worth, so a six-hour buffer is not copied every frame.
-            let from = live
-                .samples
-                .len()
-                .saturating_sub((CHART_MINUTES * 60.0) as usize + 1);
-            let samples = live.samples[from..].to_vec();
-            (samples, live.status.clone(), live.obstruction.clone())
+            Shown {
+                samples: live.samples.clone(),
+                events: live.events.clone(),
+                status: live.status.clone(),
+                map: live.obstruction.clone(),
+            }
         };
         egui::CentralPanel::default().show(ui, |ui| {
             self.header(ui);
             if let Some(account) = &self.account {
                 account_bar(ui, account);
             }
-            ui.add_space(8.0);
-            let newest = samples.last();
-            ui.columns(5, |columns| {
-                let mbps = |bps: f64| bps / 1e6;
-                tile(
-                    &mut columns[0],
-                    "Download",
-                    newest.map(|s| mbps(s.downlink_bps)),
-                    1,
-                    "Mbps",
-                );
-                tile(
-                    &mut columns[1],
-                    "Upload",
-                    newest.map(|s| mbps(s.uplink_bps)),
-                    1,
-                    "Mbps",
-                );
-                tile(
-                    &mut columns[2],
-                    "Latency",
-                    newest.and_then(|s| s.latency_ms),
-                    0,
-                    "ms",
-                );
-                tile(&mut columns[3], "Power", newest.map(|s| s.power_w), 0, "W");
-                tile(
-                    &mut columns[4],
-                    "Obstructed",
-                    obstructed_percent(&status),
-                    2,
-                    "%",
-                );
-            });
-            ui.add_space(8.0);
-            ui.columns(2, |columns| {
-                let ui = &mut columns[0];
-                let height = ((ui.available_height() - 90.0) / 3.0).max(80.0);
-                chart(
-                    ui,
-                    "Throughput, Mbps",
-                    height,
-                    &samples,
-                    &[
-                        ("Down", DOWN, |s| Some(s.downlink_bps / 1e6)),
-                        ("Up", UP, |s| Some(s.uplink_bps / 1e6)),
-                    ],
-                );
-                chart(
-                    ui,
-                    "Latency, ms",
-                    height,
-                    &samples,
-                    &[("Dish", DOWN, |s| s.latency_ms)],
-                );
-                chart(
-                    ui,
-                    "Power, W",
-                    height,
-                    &samples,
-                    &[("Draw", AMBER, |s| Some(s.power_w))],
-                );
-                let ui = &mut columns[1];
-                ui.label(RichText::new("Sky view. Drag to turn, scroll to zoom").color(MUTED));
-                match &mut self.sky {
-                    Ok(sky) => sky.show(ui, map.as_ref(), &status),
-                    Err(error) => {
-                        ui.label(RichText::new(error.as_str()).color(CRITICAL));
-                    }
+            ui.horizontal(|ui| {
+                for (page, name) in [
+                    (Page::Overview, "Overview"),
+                    (Page::Events, "Events"),
+                    (Page::Dish, "Dish"),
+                    (Page::Plan, "Plan"),
+                ] {
+                    ui.selectable_value(&mut self.page, page, name);
                 }
             });
+            ui.add_space(8.0);
+            match self.page {
+                Page::Overview => self.overview.show(ui, &shown, &mut self.sky),
+                Page::Events => events::show(ui, &shown),
+                Page::Dish => dish::show(ui, &shown),
+                Page::Plan => self.plan_page(ui),
+            }
         });
     }
 
@@ -442,14 +304,4 @@ impl eframe::App for App {
             sky.destroy(gl);
         }
     }
-}
-
-/// proto3 omits a zero, so a status without the field means a clear sky.
-fn obstructed_percent(status: &Value) -> Option<f64> {
-    status.is_object().then(|| {
-        status["obstructionStats"]["fractionObstructed"]
-            .as_f64()
-            .unwrap_or(0.0)
-            * 100.0
-    })
 }

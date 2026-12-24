@@ -94,6 +94,25 @@ impl Device {
     }
 }
 
+/// Holds where the user lives, among other things. Show those only when asked to.
+#[derive(Clone, Default)]
+pub struct ServiceLine {
+    pub plan: Value,
+    pub usage: Value,
+}
+
+impl ServiceLine {
+    /// Whether this is the plan the dish with this id is on.
+    pub fn serves(&self, dish: &str) -> bool {
+        let terminals = self.plan["userTerminals"].as_array();
+        let id = dish.strip_prefix("ut").unwrap_or(dish);
+        terminals
+            .into_iter()
+            .flatten()
+            .any(|terminal| terminal["userTerminalId"] == id)
+    }
+}
+
 type Reply = Response<ureq::Body>;
 
 pub struct Account {
@@ -253,21 +272,35 @@ impl Account {
         })
     }
 
-    /// Data use by billing cycle, one reply per service line, as Starlink sends it.
-    pub fn data_usage(&mut self) -> Result<Vec<Value>, CloudError> {
+    /// Every service line's plan and its data use by billing cycle, as Starlink sends
+    /// them. One that could not be read is null.
+    pub fn service_lines(&mut self) -> Result<Vec<ServiceLine>, CloudError> {
         self.signed_in(|account| {
             let lines = account.lines()?;
             let lines = lines
                 .iter()
                 .filter(|(_, line)| !line.is_empty())
                 .take(MOST_LINES);
-            let usage = lines.map(|(number, line)| {
-                let path = format!(
-                    "/telemetryagg/v1/data-usage/account/{number}/service-line/{line}/annotated"
-                );
-                Ok(account.get("reading data use", &path)?["content"].take())
+            let content = |step, path: &str| match account.get(step, path) {
+                Ok(mut reply) => Ok(reply["content"].take()),
+                Err(CloudError::SignedOut) => Err(CloudError::SignedOut),
+                Err(_) => Ok(Value::Null),
+            };
+            let read = lines.map(|(number, line)| {
+                Ok(ServiceLine {
+                    plan: content(
+                        "reading the plan",
+                        &format!("/webagg/v2/accounts/service-line/{line}"),
+                    )?,
+                    usage: content(
+                        "reading data use",
+                        &format!(
+                            "/telemetryagg/v1/data-usage/account/{number}/service-line/{line}/annotated"
+                        ),
+                    )?,
+                })
             });
-            usage.collect()
+            read.collect()
         })
     }
 

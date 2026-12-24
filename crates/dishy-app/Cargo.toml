@@ -14,7 +14,3 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 egui_plot = "0.39"
 image = { version = "0.25", default-features = false, features = ["png"] }
-tray-icon = "0.29"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"

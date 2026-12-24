@@ -2,31 +2,39 @@
 //! dish through Starlink, so it repeats only while the window is there to be read.
 
 use crate::feed::{RETENTION_MS, Shared, now_ms};
-use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, Session, number};
-use dishy_core::telemetry::{TelemetryAccumulator, decode_history_window};
+use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, ServiceLine, Session, number};
+use dishy_core::telemetry::TelemetryAccumulator;
 use serde_json::Value;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The cadence the user asked for. Do not shorten it.
-const REFRESH_EVERY: Duration = Duration::from_secs(60);
-/// Data use moves slowly, so a timed refresh seldom asks for it.
-const USAGE_EVERY: Duration = Duration::from_secs(15 * 60);
+/// The cadence the user asked for, and the dish's own over a local network. Each asks
+/// only for the history, which holds every second since the last. Do not shorten it.
+const LIVE_EVERY: Duration = Duration::from_secs(5);
+/// Everything that moves slower than that: the dish's status and last report.
+const STATUS_EVERY: Duration = Duration::from_secs(60);
+/// Plans and data use move slowest of all.
+const PLAN_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Sends requests to a stand-in on this machine, to try the app without an account.
 const STAND_IN_PORT: &str = "DISHY_ACCOUNT_PORT";
 
 #[derive(Default)]
 pub struct Overview {
+    /// Someone is waiting on a load they asked for.
     pub loading: bool,
+    /// Any load is under way.
+    busy: bool,
+    /// Timed loads that have failed in a row, which spaces the next ones out.
+    failures: u32,
     /// When each dish last reported to Starlink, latest first.
     pub reported_ms: Vec<f64>,
     pub chosen: usize,
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
-    /// This billing cycle, over every service line on the account.
-    pub used_gb: Option<f64>,
+    /// The plan the chosen dish is on.
+    pub plan: Option<Arc<ServiceLine>>,
     pub loaded_ms: Option<f64>,
     pub error: Option<String>,
     pub signed_out: bool,
@@ -61,7 +69,9 @@ impl AccountFeed {
             held: TelemetryAccumulator::new(RETENTION_MS),
             dishes: Vec::new(),
             showing: None,
-            usage_read: None,
+            status_read: None,
+            plan_read: None,
+            lines: Vec::new(),
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
         feed.load(0);
@@ -74,31 +84,30 @@ impl AccountFeed {
 
     /// Load a dish by its place in the list. Ignored while one is loading.
     pub fn load(&self, dish: usize) {
-        self.send(dish, false);
+        let mut overview = self.overview();
+        if !overview.loading {
+            overview.loading = self.load.send(Load { dish, timed: false }).is_ok();
+            overview.busy |= overview.loading;
+        }
     }
 
     /// Call while the window can be seen. Loads when it is time, and returns how long
     /// to wait before calling again.
-    pub fn keep_fresh(&self) -> Duration {
-        let (age, chosen) = {
-            let overview = self.overview();
-            let Some(finished) = overview.finished else {
-                return REFRESH_EVERY;
-            };
-            (finished.elapsed(), overview.chosen)
-        };
-        if age < REFRESH_EVERY {
-            return REFRESH_EVERY - age;
-        }
-        self.send(chosen, true);
-        REFRESH_EVERY
-    }
-
-    fn send(&self, dish: usize, timed: bool) {
+    pub fn keep_live(&self) -> Duration {
         let mut overview = self.overview();
-        if !overview.loading {
-            overview.loading = self.load.send(Load { dish, timed }).is_ok();
+        let Some(finished) = overview.finished.filter(|_| !overview.busy) else {
+            return LIVE_EVERY;
+        };
+        let every = (LIVE_EVERY * 2u32.pow(overview.failures.min(4))).min(STATUS_EVERY);
+        if let Some(left) = every
+            .checked_sub(finished.elapsed())
+            .filter(|d| !d.is_zero())
+        {
+            return left;
         }
+        let dish = overview.chosen;
+        overview.busy = self.load.send(Load { dish, timed: true }).is_ok();
+        LIVE_EVERY
     }
 }
 
@@ -122,7 +131,13 @@ struct Worker {
     held: TelemetryAccumulator,
     dishes: Vec<Device>,
     showing: Option<String>,
-    usage_read: Option<Instant>,
+    status_read: Option<Instant>,
+    plan_read: Option<Instant>,
+    lines: Vec<Arc<ServiceLine>>,
+}
+
+fn due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|last| last.elapsed() >= every)
 }
 
 impl Worker {
@@ -131,7 +146,13 @@ impl Worker {
         while let Ok(asked) = asked.recv() {
             let outcome = self.load(&asked, wake);
             let mut overview = lock(&self.overview);
-            overview.loading = false;
+            overview.busy = false;
+            overview.loading &= asked.timed;
+            overview.failures = if outcome.is_ok() {
+                0
+            } else {
+                overview.failures + 1
+            };
             overview.finished = Some(Instant::now());
             overview.signed_out = outcome == Err(CloudError::SignedOut);
             overview.error = outcome.err().map(|error| self.describe(&error));
@@ -152,6 +173,12 @@ impl Worker {
     }
 
     fn load(&mut self, asked: &Load, wake: &dyn Fn()) -> Result<(), CloudError> {
+        if asked.timed
+            && !due(self.status_read, STATUS_EVERY)
+            && let Some(id) = self.showing.clone()
+        {
+            return self.read_history(&id, None);
+        }
         // The list can come back in another order, so hold on to the dish itself.
         let wanted = self.dishes.get(asked.dish).map(|dish| dish.id.clone());
         let mut dishes = self.account.devices()?;
@@ -170,7 +197,10 @@ impl Worker {
             self.showing = Some(dish.id.clone());
             self.held = TelemetryAccumulator::new(RETENTION_MS);
             *self.live.read() = Default::default();
-            lock(&self.overview).loaded_ms = None;
+            self.status_read = None;
+            let mut overview = lock(&self.overview);
+            overview.loaded_ms = None;
+            overview.plan = self.plan_of(&dish.id);
         }
         {
             let of = |column: &str| dish.get(column).and_then(number);
@@ -184,31 +214,36 @@ impl Worker {
 
         // The rest still loads when the dish itself does not answer.
         let asked_dish = self.ask_dish(&dish.id, wake);
-        let recent = self
-            .usage_read
-            .is_some_and(|read| read.elapsed() < USAGE_EVERY);
-        let usage = if asked.timed && recent {
-            Ok(())
-        } else {
-            self.read_usage()
-        };
-        asked_dish?;
-        lock(&self.overview).loaded_ms = Some(now_ms());
-        usage
+        if !asked.timed || due(self.plan_read, PLAN_EVERY) {
+            self.lines = self
+                .account
+                .service_lines()?
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            self.plan_read = Some(Instant::now());
+            lock(&self.overview).plan = self.plan_of(&dish.id);
+        }
+        asked_dish
     }
 
-    fn read_usage(&mut self) -> Result<(), CloudError> {
-        let lines = self.account.data_usage()?;
-        lock(&self.overview).used_gb = used_this_cycle(&lines);
-        self.usage_read = Some(Instant::now());
+    fn plan_of(&self, dish: &str) -> Option<Arc<ServiceLine>> {
+        let theirs = self.lines.iter().find(|line| line.serves(dish));
+        let only = self.lines.first().filter(|_| self.lines.len() == 1);
+        theirs.or(only).cloned()
+    }
+
+    fn read_history(&mut self, id: &str, status: Option<Value>) -> Result<(), CloudError> {
+        let history = self.account.read(id, Read::DishHistory)?;
+        self.live.record(&mut self.held, &history, status);
+        lock(&self.overview).loaded_ms = Some(now_ms());
         Ok(())
     }
 
     fn ask_dish(&mut self, id: &str, wake: &dyn Fn()) -> Result<(), CloudError> {
         let status = self.account.read(id, Read::DishStatus)?;
-        let history = self.account.read(id, Read::DishHistory)?;
-        let window = decode_history_window(&history, now_ms());
-        self.live.record(&mut self.held, window, status);
+        self.read_history(id, Some(status))?;
+        self.status_read = Some(Instant::now());
         wake();
         // Once per dish: it changes over hours, and it is the largest reply.
         if self.live.read().obstruction.is_none() {
@@ -217,12 +252,4 @@ impl Worker {
         }
         Ok(())
     }
-}
-
-/// Cycles arrive oldest first, so each line's last is the one running now.
-fn used_this_cycle(lines: &[Value]) -> Option<f64> {
-    let newest = lines.iter().filter_map(|line| {
-        number(&line["billingCyclesAnnotated"].as_array()?.last()?["totalAmountGB"])
-    });
-    newest.reduce(|sum, gb| sum + gb)
 }

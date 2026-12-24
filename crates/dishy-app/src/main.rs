@@ -1,20 +1,25 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Phase 0 prototype: closing to the tray while recording goes on, the 3D view and the
-//! sign-in hand-over.
+//! The desktop app: the dish's readings, its events and its owner's Starlink plan.
 
 mod account;
 mod app;
+mod charts;
+mod dish;
+mod events;
 mod feed;
+mod look;
+mod overview;
+mod plan;
 mod selftest;
 mod sky;
-mod tray;
+mod text;
 
 use eframe::egui;
 
 const USAGE: &str = "dishy-app [--dish] [--self-test <folder>]
 
   --dish                poll your dish; without it, samples show until you sign in
-  --self-test <folder>  check the prototype's risky parts, save screenshots, exit";
+  --self-test <folder>  check the riskiest parts, save a screenshot, exit";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = feed::Source::Demo;

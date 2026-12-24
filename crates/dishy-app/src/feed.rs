@@ -2,7 +2,8 @@
 //! window is showing; the interface only reads what it leaves in `Shared`.
 
 use dishy_core::telemetry::{
-    HistoryWindow, RouterReadings, TelemetryAccumulator, TelemetrySample, decode_history_window,
+    OutageEvent, RouterReadings, TelemetryAccumulator, TelemetrySample, decode_history_window,
+    decode_outage_events,
 };
 use dishy_device::{DISH_HANDLE_URL, DeviceClient, DeviceError, Schema};
 use serde_json::Value;
@@ -27,7 +28,9 @@ pub enum Source {
 
 #[derive(Default)]
 pub struct Live {
-    pub samples: Vec<TelemetrySample>,
+    pub samples: Arc<Vec<TelemetrySample>>,
+    /// The dish's own log of what went wrong and when.
+    pub events: Arc<Vec<OutageEvent>>,
     pub status: Value,
     pub obstruction: Option<Arc<Value>>,
     pub error: Option<String>,
@@ -52,11 +55,19 @@ impl Shared {
         live.error.is_some() && !live.samples.last().is_some_and(recent)
     }
 
-    pub fn record(&self, held: &mut TelemetryAccumulator, window: HistoryWindow, status: Value) {
+    /// Takes the dish's history, and its status where that was asked for too.
+    pub fn record(&self, held: &mut TelemetryAccumulator, history: &Value, status: Option<Value>) {
+        let window = decode_history_window(history, now_ms());
         let fresh = held.ingest(window, RouterReadings::default()).len();
+        let events = decode_outage_events(history);
         let mut live = self.read();
-        live.samples = held.samples().to_vec();
-        live.status = status;
+        live.samples = Arc::new(held.samples().to_vec());
+        if let Ok(events) = events {
+            live.events = Arc::new(events);
+        }
+        if let Some(status) = status {
+            live.status = status;
+        }
         live.recorded += fresh;
         live.error = None;
     }
@@ -86,7 +97,7 @@ fn dish(shared: &Shared, wake: &dyn Fn()) {
         let poll = || -> Result<_, DeviceError> { Ok((client.status()?, client.history()?)) };
         match poll() {
             Ok((status, history)) => {
-                shared.record(&mut held, decode_history_window(&history, now_ms()), status);
+                shared.record(&mut held, &history, Some(status));
                 // Once: the map changes over hours, and it is the largest reply.
                 if shared.read().obstruction.is_none()
                     && let Ok(map) = client.obstruction_map()
@@ -129,11 +140,7 @@ fn demo(shared: &Shared, wake: &dyn Fn()) {
         // Advancing the counter alone walks the ring, as the dish does.
         counter += 1;
         history["current"] = counter.to_string().into();
-        shared.record(
-            &mut held,
-            decode_history_window(&history, now_ms()),
-            status.clone(),
-        );
+        shared.record(&mut held, &history, Some(status.clone()));
         wake();
         std::thread::sleep(DEMO_EVERY);
     }
