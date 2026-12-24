@@ -1,18 +1,20 @@
-# dishylink-rs
+<img src="assets/icon.svg" width="96" alt="">
 
-A Rust and [egui](https://github.com/emilk/egui) rewrite of
+# Uplook
+
+Watches over your Starlink: a Rust and [egui](https://github.com/emilk/egui) rewrite of
 [Dishylink](https://github.com/DaveyHert/dishylink), the open-source Starlink
 desktop monitor. Early work: the logic is ported, and the app is still a prototype.
 
 | Path | What it is |
 | :-- | :-- |
-| `crates/dishy-core` | Pure logic: decoding, buckets, rules. No I/O |
-| `crates/dishy-device` | Protobuf and gRPC-web client for the dish and router |
-| `crates/dishy-app` | The desktop app |
-| `crates/dishy-recorder` | The history kept in the background |
-| `crates/dishy-cloud` | The user's own Starlink account |
-| `crates/dishy-signin` | The Starlink sign-in window, a separate short-lived process |
-| `crates/dishy-probe` | Answers the validator's questions ([PROTOCOL.md](PROTOCOL.md)) |
+| `crates/uplook-core` | Pure logic: decoding, buckets, rules. No I/O |
+| `crates/uplook-device` | Protobuf and gRPC-web client for the dish and router |
+| `crates/uplook` | The desktop app |
+| `crates/uplook-recorder` | The history kept in the background |
+| `crates/uplook-cloud` | The user's own Starlink account |
+| `crates/uplook-signin` | The Starlink sign-in window, a separate short-lived process |
+| `crates/uplook-probe` | Answers the validator's questions ([PROTOCOL.md](PROTOCOL.md)) |
 | `validator/` | Compares this code with the original app, input by input |
 
 ## Running it
@@ -21,7 +23,7 @@ Needs a current stable [Rust](https://rustup.rs). On Linux, also the development
 packages for GTK 3, WebKitGTK 4.1 and xkbcommon.
 
 ```bash
-cargo run --release -p dishy-app
+cargo run --release -p uplook
 ```
 
 That shows bundled samples until you sign in to Starlink, then your own dish as your
@@ -34,7 +36,7 @@ the original Dishylink closed. It never contacts the router. Where the dish cann
 reached and you are signed in, the account's readings show instead.
 
 ```bash
-cargo run --release -p dishy-app -- --self-test .
+cargo run --release -p uplook -- --self-test .
 ```
 
 That checks recording and the 3D view on your own system, and saves a screenshot.
@@ -53,7 +55,10 @@ doing and turns it off. macOS and Linux only for now.
 
 Your login is kept encrypted, with its key in the system's keychain. Signing out deletes
 it, stops the recorder and keeps the history. Both live in `~/Library/Application
-Support/dishylink-rs` on macOS and `~/.local/share/dishylink-rs` on Linux.
+Support/uplook` on macOS and `~/.local/share/uplook` on Linux.
+
+This app was called dishylink-rs until December 2026. Opening it once carries over what
+that version kept: its history, login and settings.
 
 What is done and what is next: [ROADMAP.md](ROADMAP.md).
 

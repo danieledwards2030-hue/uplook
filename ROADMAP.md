@@ -1,7 +1,7 @@
 # Roadmap
 
 Everything the app is meant to do, and where each part stands. "Logic ported" means the
-rules exist in `dishy-core` and pass the validator, but no screen uses them yet.
+rules exist in `uplook-core` and pass the validator, but no screen uses them yet.
 
 ## Monitoring
 

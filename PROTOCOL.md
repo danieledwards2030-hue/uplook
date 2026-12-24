@@ -1,6 +1,6 @@
 # Probe protocol
 
-`dishy-probe` is a long-running process the validator drives over stdio. One JSON
+`uplook-probe` is a long-running process the validator drives over stdio. One JSON
 object per line each way, UTF-8, replies in request order.
 
     → {"id":1,"op":"telemetry.canonicalCause","args":["No pings"]}

@@ -1,10 +1,11 @@
 # CLAUDE.md
 
-Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
+Uplook: a Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
+Called dishylink-rs before; that name stays only where old data is carried over.
 
 ## Hardware safety
 - NEVER send the router `get_ping` (field 1009), at any cadence: in the original
-  project's trials it was followed by watchdog reboots. `dishy-device` refuses it;
+  project's trials it was followed by watchdog reboots. `uplook-device` refuses it;
   keep it that way.
 - Never add a poll against the dish or router. Reuse replies already fetched. These are
   approved, all through the account. While the window is showing: the dish's history
@@ -17,18 +18,18 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
 
 ## The Starlink account
 - The session is a live login: never print, log or commit it, and send it only to
-  Starlink. `dishy-cloud` follows no redirects for that reason.
-- On disk it lives only in `dishy-cloud`'s `Vault`, encrypted. Every process refreshes it
+  Starlink. `uplook-cloud` follows no redirects for that reason.
+- On disk it lives only in `uplook-cloud`'s `Vault`, encrypted. Every process refreshes it
   through there, one at a time, because Starlink may replace it on any refresh.
-- `dishy-cloud` can send a device only the reads in `Read`, plus one speed test the
+- `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for. Do not add a general "send any request".
 
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the
-  original app through `dishy-probe`; see PROTOCOL.md.
+  original app through `uplook-probe`; see PROTOCOL.md.
 - Whoever writes or changes `validator/` must never read the Rust code: no opening
   `crates/`, its diffs or its history. They work from the original app and
-  PROTOCOL.md, and meet the Rust only as a built `dishy-probe` they send inputs to.
+  PROTOCOL.md, and meet the Rust only as a built `uplook-probe` they send inputs to.
 - So validator work goes to a separate agent, never to one that has seen `crates/`.
 - When the two disagree, fix the Rust. If the validator seems to misread the
   original, report the input and the original's behaviour to the validator's agent,
