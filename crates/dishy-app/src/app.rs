@@ -81,24 +81,36 @@ impl App {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
-    /// The account's readings stand in for the samples, never for a dish being polled.
+    /// The account's readings stand in for the samples, and for a dish that cannot be
+    /// reached from here. Otherwise the dish's own are better.
     fn account_shown(&self) -> Option<&AccountFeed> {
         self.account
             .as_ref()
-            .filter(|_| self.source == Source::Demo)
+            .filter(|_| self.source == Source::Demo || self.shared.is_silent())
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, error: Option<&str>) {
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let error = self.shared.read().error.clone();
+        let through_starlink = self.account_shown().is_some();
         ui.horizontal(|ui| {
             ui.heading("Dishylink");
-            let (color, text) = match (error, self.source) {
-                (Some(error), _) => (CRITICAL, error),
-                (None, Source::Dish) => (UP, "Recording"),
-                (None, Source::Demo) if self.account.is_some() => (UP, "Your dish"),
-                (None, Source::Demo) => (AMBER, "Sample data. Sign in to see your own dish"),
+            let (color, text) = match self.source {
+                _ if through_starlink => (UP, "Your dish, through Starlink"),
+                Source::Demo => (AMBER, "Sample data. Sign in to see your own dish"),
+                Source::Dish if error.is_none() => (UP, "Recording"),
+                Source::Dish if self.account.is_some() => {
+                    (AMBER, "Your dish stopped answering on this network")
+                }
+                Source::Dish => (
+                    CRITICAL,
+                    "Your dish can't be reached on this network. Sign in to see it anyway",
+                ),
             };
             dot(ui, color);
-            ui.label(RichText::new(text).color(color));
+            let label = ui.label(RichText::new(text).color(color));
+            if let Some(error) = error {
+                label.on_hover_text(error);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.signing_in.is_some() {
                     ui.spinner();
@@ -313,6 +325,13 @@ impl eframe::App for App {
             self.account = None;
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
+        let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
+        if !self.hidden
+            && !minimized
+            && let Some(account) = self.account_shown()
+        {
+            ctx.request_repaint_after(account.keep_fresh());
+        }
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
             self.test = Some(test);
@@ -329,7 +348,7 @@ impl eframe::App for App {
             return;
         }
         self.painted += 1;
-        let (samples, status, map, error) = {
+        let (samples, status, map) = {
             let live = shared.read();
             // A chart's worth, so a six-hour buffer is not copied every frame.
             let from = live
@@ -337,15 +356,10 @@ impl eframe::App for App {
                 .len()
                 .saturating_sub((CHART_MINUTES * 60.0) as usize + 1);
             let samples = live.samples[from..].to_vec();
-            (
-                samples,
-                live.status.clone(),
-                live.obstruction.clone(),
-                live.error.clone(),
-            )
+            (samples, live.status.clone(), live.obstruction.clone())
         };
         egui::CentralPanel::default().show(ui, |ui| {
-            self.header(ui, error.as_deref());
+            self.header(ui);
             if let Some(account) = &self.account {
                 account_bar(ui, account);
             }

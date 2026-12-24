@@ -25,12 +25,13 @@ cargo run --release -p dishy-app
 
 That shows bundled samples until you sign in to Starlink, then your own dish as your
 account sees it: the last 15 minutes, the obstruction map and data use. It works from
-anywhere, loads when you sign in and when you press Refresh, and forgets the login
+anywhere, refreshes every minute while its window is showing, and forgets the login
 when it closes. The sign-in button needs `cargo build --release` first, which builds
 its helper beside the app.
 
 Add `-- --dish` to read your own dish over your home network every five seconds, with
-the original Dishylink closed. It never contacts the router.
+the original Dishylink closed. It never contacts the router. Where the dish cannot be
+reached and you are signed in, the account's readings show instead.
 
 ```bash
 cargo run --release -p dishy-app -- --self-test .

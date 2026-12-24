@@ -13,6 +13,8 @@ use std::time::Duration;
 const POLL_EVERY: Duration = Duration::from_secs(5);
 const DEMO_EVERY: Duration = Duration::from_secs(1);
 pub const RETENTION_MS: f64 = 6.0 * 3_600_000.0;
+/// A few missed polls, so one failure does not swap what is on screen.
+const SILENT_AFTER_MS: f64 = 30_000.0;
 const TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,13 @@ impl Shared {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads are failing and the last good one is too old to go on showing as current.
+    pub fn is_silent(&self) -> bool {
+        let live = self.read();
+        let recent = |sample: &TelemetrySample| now_ms() - sample.timestamp_ms < SILENT_AFTER_MS;
+        live.error.is_some() && !live.samples.last().is_some_and(recent)
     }
 
     pub fn record(&self, held: &mut TelemetryAccumulator, window: HistoryWindow, status: Value) {

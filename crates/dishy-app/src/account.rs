@@ -1,5 +1,5 @@
-//! What the signed-in Starlink account says about the user's dish. Loads once when
-//! told to and never on a timer, because each load asks the dish through Starlink.
+//! What the signed-in Starlink account says about the user's dish. Each load asks the
+//! dish through Starlink, so it repeats only while the window is there to be read.
 
 use crate::feed::{RETENTION_MS, Shared, now_ms};
 use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, Session, number};
@@ -7,6 +7,12 @@ use dishy_core::telemetry::{TelemetryAccumulator, decode_history_window};
 use serde_json::Value;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The cadence the user asked for. Do not shorten it.
+const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// Data use moves slowly, so a timed refresh seldom asks for it.
+const USAGE_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Sends requests to a stand-in on this machine, to try the app without an account.
 const STAND_IN_PORT: &str = "DISHY_ACCOUNT_PORT";
@@ -24,13 +30,20 @@ pub struct Overview {
     pub loaded_ms: Option<f64>,
     pub error: Option<String>,
     pub signed_out: bool,
+    /// When the last load ended, however it went.
+    finished: Option<Instant>,
+}
+
+struct Load {
+    dish: usize,
+    timed: bool,
 }
 
 pub struct AccountFeed {
     /// The chosen dish's readings, in the form the dashboard draws.
     pub live: Shared,
     overview: Arc<Mutex<Overview>>,
-    load: Sender<usize>,
+    load: Sender<Load>,
 }
 
 impl AccountFeed {
@@ -48,6 +61,7 @@ impl AccountFeed {
             held: TelemetryAccumulator::new(RETENTION_MS),
             dishes: Vec::new(),
             showing: None,
+            usage_read: None,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
         feed.load(0);
@@ -60,9 +74,30 @@ impl AccountFeed {
 
     /// Load a dish by its place in the list. Ignored while one is loading.
     pub fn load(&self, dish: usize) {
+        self.send(dish, false);
+    }
+
+    /// Call while the window can be seen. Loads when it is time, and returns how long
+    /// to wait before calling again.
+    pub fn keep_fresh(&self) -> Duration {
+        let (age, chosen) = {
+            let overview = self.overview();
+            let Some(finished) = overview.finished else {
+                return REFRESH_EVERY;
+            };
+            (finished.elapsed(), overview.chosen)
+        };
+        if age < REFRESH_EVERY {
+            return REFRESH_EVERY - age;
+        }
+        self.send(chosen, true);
+        REFRESH_EVERY
+    }
+
+    fn send(&self, dish: usize, timed: bool) {
         let mut overview = self.overview();
         if !overview.loading {
-            overview.loading = self.load.send(dish).is_ok();
+            overview.loading = self.load.send(Load { dish, timed }).is_ok();
         }
     }
 }
@@ -87,15 +122,17 @@ struct Worker {
     held: TelemetryAccumulator,
     dishes: Vec<Device>,
     showing: Option<String>,
+    usage_read: Option<Instant>,
 }
 
 impl Worker {
     /// Ends when the app lets go of the feed.
-    fn run(mut self, asked: &Receiver<usize>, wake: &dyn Fn()) {
-        while let Ok(dish) = asked.recv() {
-            let outcome = self.load(dish, wake);
+    fn run(mut self, asked: &Receiver<Load>, wake: &dyn Fn()) {
+        while let Ok(asked) = asked.recv() {
+            let outcome = self.load(&asked, wake);
             let mut overview = lock(&self.overview);
             overview.loading = false;
+            overview.finished = Some(Instant::now());
             overview.signed_out = outcome == Err(CloudError::SignedOut);
             overview.error = outcome.err().map(|error| self.describe(&error));
             drop(overview);
@@ -114,9 +151,9 @@ impl Worker {
         }
     }
 
-    fn load(&mut self, asked: usize, wake: &dyn Fn()) -> Result<(), CloudError> {
+    fn load(&mut self, asked: &Load, wake: &dyn Fn()) -> Result<(), CloudError> {
         // The list can come back in another order, so hold on to the dish itself.
-        let wanted = self.dishes.get(asked).map(|dish| dish.id.clone());
+        let wanted = self.dishes.get(asked.dish).map(|dish| dish.id.clone());
         let mut dishes = self.account.devices()?;
         dishes.retain(|device| device.kind == DeviceKind::Dish);
         dishes.sort_by(|a, b| b.reported_ms.total_cmp(&a.reported_ms));
@@ -147,13 +184,24 @@ impl Worker {
 
         // The rest still loads when the dish itself does not answer.
         let asked_dish = self.ask_dish(&dish.id, wake);
-        let usage = self.account.data_usage();
-        if let Ok(lines) = &usage {
-            lock(&self.overview).used_gb = used_this_cycle(lines);
-        }
+        let recent = self
+            .usage_read
+            .is_some_and(|read| read.elapsed() < USAGE_EVERY);
+        let usage = if asked.timed && recent {
+            Ok(())
+        } else {
+            self.read_usage()
+        };
         asked_dish?;
         lock(&self.overview).loaded_ms = Some(now_ms());
-        usage.map(drop)
+        usage
+    }
+
+    fn read_usage(&mut self) -> Result<(), CloudError> {
+        let lines = self.account.data_usage()?;
+        lock(&self.overview).used_gb = used_this_cycle(&lines);
+        self.usage_read = Some(Instant::now());
+        Ok(())
     }
 
     fn ask_dish(&mut self, id: &str, wake: &dyn Fn()) -> Result<(), CloudError> {
