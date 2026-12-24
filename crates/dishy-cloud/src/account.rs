@@ -56,6 +56,10 @@ pub enum Read {
     DishHistory,
     ObstructionMap,
     SpeedTestStatus,
+    RouterStatus,
+    RouterClients,
+    RouterRadios,
+    RouterHistory,
 }
 
 impl Read {
@@ -66,6 +70,10 @@ impl Read {
             Self::DishHistory => ("getHistory", "dishGetHistory"),
             Self::ObstructionMap => ("dishGetObstructionMap", "dishGetObstructionMap"),
             Self::SpeedTestStatus => ("getSpeedtestStatus", "getSpeedtestStatus"),
+            Self::RouterStatus => ("getStatus", "wifiGetStatus"),
+            Self::RouterClients => ("wifiGetClients", "wifiGetClients"),
+            Self::RouterRadios => ("getRadioStats", "getRadioStats"),
+            Self::RouterHistory => ("getHistory", "wifiGetHistory"),
         }
     }
 }
@@ -464,11 +472,11 @@ pub fn main_router(status: &Value) -> Result<String, &'static str> {
     });
     let fresh: Vec<_> = fresh.collect();
     if fresh.iter().any(|(_, entry)| entry["role"] == "BYPASSED") {
-        return Err("This dish's Starlink router is bypassed, so it cannot run one.");
+        return Err("This dish's Starlink router is in bypass mode.");
     }
     let main = fresh
         .iter()
         .find(|(_, entry)| entry["role"] == "CONTROLLER");
-    let main = main.ok_or("The dish named no main router of its own, so none can be run.")?;
+    let main = main.ok_or("This dish has named no main router of its own.")?;
     Ok(main.0.clone())
 }

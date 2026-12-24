@@ -3,6 +3,7 @@ use crate::feed::{self, Shared, Source};
 use crate::history::History;
 use crate::login::{self, Outcome};
 use crate::look::{AMBER, CRITICAL, GOOD, MUTED, RAISED, SURFACE, dot, duration, time_since};
+use crate::network::Network;
 use crate::overview::Overview;
 use crate::plan::Plan;
 use crate::selftest::{Failures, SelfTest};
@@ -35,6 +36,7 @@ enum Page {
     History,
     Events,
     Dish,
+    Network,
     Plan,
 }
 
@@ -44,6 +46,7 @@ pub struct App {
     page: Page,
     overview: Overview,
     history: History,
+    network: Network,
     plan: Plan,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
@@ -74,6 +77,7 @@ impl App {
             page: Page::Overview,
             overview: Overview::default(),
             history: History::default(),
+            network: Network::default(),
             plan: Plan::default(),
             // Neither the samples nor the self-test should wait on a login.
             signing_in: if test_folder.is_none() {
@@ -144,6 +148,16 @@ impl App {
 }
 
 impl App {
+    fn network_page(&mut self, ui: &mut egui::Ui) {
+        let Some(account) = &self.account else {
+            let text = "Sign in to Starlink to see your router and the devices on it.";
+            ui.label(RichText::new(text).color(MUTED));
+            return;
+        };
+        let router = account.overview().router.clone();
+        self.network.show(ui, &router);
+    }
+
     fn plan_page(&mut self, ui: &mut egui::Ui) {
         let Some(account) = &self.account else {
             ui.label(
@@ -281,8 +295,13 @@ impl eframe::App for App {
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
-        if !minimized && let Some(account) = self.account_shown() {
-            ctx.request_repaint_after(account.keep_live());
+        // The router is only ever read through the account, and only to be looked at.
+        let network = self.page == Page::Network;
+        let account = self
+            .account_shown()
+            .or(self.account.as_ref().filter(|_| network));
+        if !minimized && let Some(account) = account {
+            ctx.request_repaint_after(account.keep_live(network));
         }
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
@@ -321,6 +340,7 @@ impl eframe::App for App {
                     (Page::History, "History"),
                     (Page::Events, "Events"),
                     (Page::Dish, "Dish"),
+                    (Page::Network, "Network"),
                     (Page::Plan, "Plan"),
                 ] {
                     ui.selectable_value(&mut self.page, page, name);
@@ -335,6 +355,7 @@ impl eframe::App for App {
                 }
                 Page::Events => events::show(ui, &shown),
                 Page::Dish => dish::show(ui, &shown),
+                Page::Network => self.network_page(ui),
                 Page::Plan => self.plan_page(ui),
             }
         });

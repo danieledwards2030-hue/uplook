@@ -3,10 +3,16 @@
 
 use crate::feed::{RETENTION_MS, Shared, now_ms};
 use crate::login::Login;
-use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, ServiceLine, number};
-use dishy_core::telemetry::{OutageEvent, TelemetryAccumulator};
-use dishy_recorder::{SkySnapshot, Store};
+use crate::network;
+use dishy_cloud::{
+    Account, CloudError, Device, DeviceKind, Read, ServiceLine, main_router, number,
+};
+use dishy_core::telemetry::{
+    OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
+};
+use dishy_recorder::{SkySnapshot, Store, Usage};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -18,7 +24,30 @@ const LIVE_EVERY: Duration = Duration::from_secs(5);
 const STATUS_EVERY: Duration = Duration::from_secs(60);
 /// Plans and data use move slowest of all.
 const PLAN_EVERY: Duration = Duration::from_secs(15 * 60);
+/// The router is asked only while its page shows. Its speeds are averages over fifteen
+/// seconds, so asking more often would tell nothing new. Do not shorten these.
+const DEVICES_EVERY: Duration = Duration::from_secs(15);
+const ROUTER_EVERY: Duration = Duration::from_secs(60);
+const ROUTER_LOG_EVERY: Duration = Duration::from_secs(5 * 60);
+/// As far back as a device's chart goes.
+const SPEEDS_KEPT_MS: f64 = 15.0 * 60_000.0;
 const DISH_REMEMBERS_MS: f64 = 14.0 * 60_000.0;
+
+/// The chosen dish's router, as it last answered.
+#[derive(Clone, Default)]
+pub struct Router {
+    pub status: Value,
+    pub radios: Value,
+    /// Devices, mesh nodes and the router itself.
+    pub clients: Vec<Value>,
+    pub events: Vec<OutageEvent>,
+    /// What the recorder has counted.
+    pub usage: Usage,
+    /// Each device's readings since the page was opened.
+    pub speeds: HashMap<String, Vec<TelemetrySample>>,
+    pub read_ms: Option<f64>,
+    pub problem: Option<String>,
+}
 
 #[derive(Default)]
 pub struct Overview {
@@ -38,6 +67,7 @@ pub struct Overview {
     pub skies: Arc<Vec<SkySnapshot>>,
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
+    pub router: Arc<Router>,
     /// The plan the chosen dish is on.
     pub plan: Option<Arc<ServiceLine>>,
     pub loaded_ms: Option<f64>,
@@ -50,6 +80,8 @@ pub struct Overview {
 struct Load {
     dish: usize,
     timed: bool,
+    /// The router's page is showing.
+    network: bool,
 }
 
 pub struct AccountFeed {
@@ -77,6 +109,11 @@ impl AccountFeed {
             status_read: None,
             plan_read: None,
             lines: Vec::new(),
+            router: Router::default(),
+            main_router: Err("Your dish has not named its router yet."),
+            devices_read: None,
+            router_read: None,
+            router_log_read: None,
             store: dishy_recorder::folder()
                 .ok()
                 .and_then(|folder| Store::open(&folder).ok()),
@@ -99,14 +136,21 @@ impl AccountFeed {
     pub fn load(&self, dish: usize) {
         let mut overview = self.overview();
         if !overview.loading {
-            overview.loading = self.load.send(Load { dish, timed: false }).is_ok();
+            overview.loading = self
+                .load
+                .send(Load {
+                    dish,
+                    timed: false,
+                    network: false,
+                })
+                .is_ok();
             overview.busy |= overview.loading;
         }
     }
 
     /// Call while the window can be seen. Loads when it is time, and returns how long
     /// to wait before calling again.
-    pub fn keep_live(&self) -> Duration {
+    pub fn keep_live(&self, network: bool) -> Duration {
         let mut overview = self.overview();
         let Some(finished) = overview.finished.filter(|_| !overview.busy) else {
             return LIVE_EVERY;
@@ -119,7 +163,14 @@ impl AccountFeed {
             return left;
         }
         let dish = overview.chosen;
-        overview.busy = self.load.send(Load { dish, timed: true }).is_ok();
+        overview.busy = self
+            .load
+            .send(Load {
+                dish,
+                timed: true,
+                network,
+            })
+            .is_ok();
         LIVE_EVERY
     }
 }
@@ -140,6 +191,12 @@ struct Worker {
     status_read: Option<Instant>,
     plan_read: Option<Instant>,
     lines: Vec<Arc<ServiceLine>>,
+    router: Router,
+    /// Its id, or why there is none.
+    main_router: Result<String, &'static str>,
+    devices_read: Option<Instant>,
+    router_read: Option<Instant>,
+    router_log_read: Option<Instant>,
     /// What the background recorder keeps. Only read here.
     store: Option<Store>,
 }
@@ -152,7 +209,14 @@ impl Worker {
     /// Ends when the app lets go of the feed.
     fn run(mut self, asked: &Receiver<Load>, wake: &dyn Fn()) {
         while let Ok(asked) = asked.recv() {
-            let outcome = self.load(&asked, wake);
+            let mut outcome = self.load(&asked, wake);
+            if asked.network
+                && outcome != Err(CloudError::SignedOut)
+                && due(self.devices_read, DEVICES_EVERY)
+                && self.read_router() == Err(CloudError::SignedOut)
+            {
+                outcome = Err(CloudError::SignedOut);
+            }
             let mut overview = lock(&self.overview);
             overview.busy = false;
             overview.loading &= asked.timed;
@@ -206,11 +270,17 @@ impl Worker {
             self.held = TelemetryAccumulator::new(RETENTION_MS);
             *self.live.read() = Default::default();
             self.status_read = None;
+            self.router = Router::default();
+            self.main_router = Err("Your dish has not named its router yet.");
+            self.devices_read = None;
+            self.router_read = None;
+            self.router_log_read = None;
             let mut overview = lock(&self.overview);
             overview.loaded_ms = None;
             overview.dish = Some(dish.id.clone());
             overview.past_events = Arc::default();
             overview.skies = Arc::default();
+            overview.router = Arc::default();
             overview.plan = self.plan_of(&dish.id);
         }
         {
@@ -265,6 +335,8 @@ impl Worker {
 
     fn ask_dish(&mut self, id: &str, wake: &dyn Fn()) -> Result<(), CloudError> {
         let status = self.account.read(id, Read::DishStatus)?;
+        // Now, while the times it gives its routers are fresh.
+        self.main_router = main_router(&status);
         self.read_history(id, Some(status))?;
         self.status_read = Some(Instant::now());
         if let Some(store) = &self.store {
@@ -278,6 +350,74 @@ impl Worker {
         if self.live.read().obstruction.is_none() {
             let map = self.account.read(id, Read::ObstructionMap)?;
             self.live.read().obstruction = Some(Arc::new(map));
+        }
+        Ok(())
+    }
+
+    /// Only a refused login is an error here. A router that does not answer says so on
+    /// its own page, and the dish carries on.
+    fn read_router(&mut self) -> Result<(), CloudError> {
+        self.devices_read = Some(Instant::now());
+        let outcome = match self.main_router.clone() {
+            Ok(id) => self.ask_router(&id),
+            Err(why) => {
+                self.router.problem = Some(why.into());
+                Ok(())
+            }
+        };
+        match &outcome {
+            Err(CloudError::SignedOut) => return outcome,
+            // The reason can quote its id.
+            Err(CloudError::Device(_)) => {
+                self.router.problem = Some("Your router did not answer.".into());
+            }
+            Err(error) => self.router.problem = Some(error.to_string()),
+            Ok(()) => {}
+        }
+        lock(&self.overview).router = Arc::new(self.router.clone());
+        Ok(())
+    }
+
+    fn ask_router(&mut self, id: &str) -> Result<(), CloudError> {
+        let mut reply = self.account.read(id, Read::RouterClients)?;
+        let now = now_ms();
+        let router = &mut self.router;
+        router.problem = None;
+        router.read_ms = Some(now);
+        router.clients = match reply["clients"].take() {
+            Value::Array(clients) => clients,
+            _ => Vec::new(),
+        };
+        for client in &router.clients {
+            let (down, up) = network::rates(client);
+            let speeds = router.speeds.entry(network::key(client)).or_default();
+            speeds.push(TelemetrySample {
+                timestamp_ms: now,
+                latency_ms: None,
+                drop_rate: f64::NAN,
+                downlink_bps: down * 1e6,
+                uplink_bps: up * 1e6,
+                power_w: 0.0,
+                router_latency_ms: None,
+                router_ping_success_percent: None,
+            });
+        }
+        router.speeds.retain(|_, speeds| {
+            speeds.retain(|speed| now - speed.timestamp_ms <= SPEEDS_KEPT_MS);
+            !speeds.is_empty()
+        });
+        if let (Some(store), Some(dish)) = (&self.store, &self.showing) {
+            router.usage = Usage::read(store, dish);
+        }
+        if due(self.router_read, ROUTER_EVERY) {
+            self.router_read = Some(Instant::now());
+            self.router.status = self.account.read(id, Read::RouterStatus)?;
+            self.router.radios = self.account.read(id, Read::RouterRadios)?;
+        }
+        if due(self.router_log_read, ROUTER_LOG_EVERY) {
+            self.router_log_read = Some(Instant::now());
+            let history = self.account.read(id, Read::RouterHistory)?;
+            self.router.events = decode_wifi_history_events(&history).unwrap_or_default();
         }
         Ok(())
     }

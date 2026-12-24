@@ -1,7 +1,7 @@
 //! The dashboard: what the dish is doing now and over the last few hours.
 
 use crate::app::Shown;
-use crate::charts::{Chart, Range, Reduce};
+use crate::charts::{Chart, GAP_MS, Range, Reduce};
 use crate::events::local;
 use crate::look::{AMBER, CRITICAL, DOWN, GOOD, MUTED, Metric, UP, tile};
 use crate::sky::Sky;
@@ -11,14 +11,14 @@ use eframe::egui::{self, RichText};
 use serde_json::Value;
 use std::sync::Arc;
 
-const DOWNLOAD: Metric = Metric {
+pub const DOWNLOAD: Metric = Metric {
     name: "Download",
     unit: "Mbps",
     digits: 1,
     color: DOWN,
     of: |s| Some(s.downlink_bps / 1e6),
 };
-const UPLOAD: Metric = Metric {
+pub const UPLOAD: Metric = Metric {
     name: "Upload",
     unit: "Mbps",
     digits: 1,
@@ -104,6 +104,8 @@ impl Overview {
                 reduce: Reduce::Mean,
                 lines: &[DOWNLOAD, UPLOAD],
                 events: &[],
+                gap_ms: GAP_MS,
+                at_least: 0.0,
             };
             chart.show(ui, samples);
             let latency = Chart {
@@ -198,6 +200,8 @@ impl Overview {
                 },
                 lines: &[*metric],
                 events: &shown.events,
+                gap_ms: GAP_MS,
+                at_least: 0.0,
             };
             chart.show(ui, &shown.samples);
             let mut values: Vec<f64> = self

@@ -4,9 +4,11 @@
 pub mod autostart;
 mod record;
 mod store;
+mod usage;
 
 pub use record::{Report, account, is_running, run};
 pub use store::{SkySnapshot, Store};
+pub use usage::{Usage, is_device};
 
 use std::path::PathBuf;
 

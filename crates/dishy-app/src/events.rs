@@ -7,34 +7,41 @@ use chrono::{DateTime, Local};
 use dishy_core::alert_definitions::{AlertFlags, AlertSource, resolve_alerts, sort_by_severity};
 use dishy_core::telemetry::{EventKind, OutageEvent, Severity, canonical_cause, outage_event_kind};
 use eframe::egui::{self, RichText};
+use serde_json::Value;
 
 pub fn show(ui: &mut egui::Ui, shown: &Shown) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        card(ui, "Alerts", |ui| alerts(ui, shown));
+        card(ui, "Alerts", |ui| {
+            alerts(ui, &shown.status, AlertSource::Dish)
+        });
         ui.add_space(8.0);
         card(ui, "Events and outages", |ui| log(ui, &shown.events));
     });
 }
 
-fn alerts(ui: &mut egui::Ui, shown: &Shown) {
-    if !shown.status.is_object() {
-        ui.label(RichText::new("Your dish has not reported yet.").color(MUTED));
+pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
+    let whose = match source {
+        AlertSource::Dish => "Your dish",
+        AlertSource::Router => "Your router",
+        AlertSource::System => "This computer",
+    };
+    if !status.is_object() {
+        ui.label(RichText::new(format!("{whose} has not reported yet.")).color(MUTED));
         return;
     }
-    let flags = shown.status["alerts"].as_object().map(|flags| {
+    let flags = status["alerts"].as_object().map(|flags| {
         flags
             .iter()
             .map(|(name, on)| (name.clone(), on == true))
             .collect::<AlertFlags>()
     });
-    let source = AlertSource::Dish;
     let mut firing = resolve_alerts(source.specs(), flags.as_ref(), source);
     firing.retain(|alert| alert.active);
     sort_by_severity(&mut firing);
     if firing.is_empty() {
         ui.horizontal(|ui| {
             dot(ui, GOOD);
-            ui.label("Your dish reports no problems.");
+            ui.label(format!("{whose} reports no problems."));
         });
     }
     for alert in &firing {
@@ -100,7 +107,7 @@ pub fn local(at_ms: f64) -> DateTime<Local> {
         .into()
 }
 
-fn row(ui: &mut egui::Ui, event: &OutageEvent) {
+pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
     let cause = canonical_cause(&event.cause);
     let label = text(&format!("events.{cause}.label"))
         .map_or_else(|| cause.replace('_', " ").to_lowercase(), ToOwned::to_owned);

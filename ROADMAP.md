@@ -22,7 +22,7 @@ rules exist in `dishy-core` and pass the validator, but no screen uses them yet.
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done |
 | Dish alerts, graded by severity | Done |
-| Alert bell, router alerts and system notifications | To do |
+| Alert bell and system notifications | To do |
 | Speed test on demand | Request ready; needs a screen |
 | Light, dark and system themes | To do; dark only |
 
@@ -38,11 +38,13 @@ rules exist in `dishy-core` and pass the validator, but no screen uses them yet.
 
 | Feature | State |
 | :-- | :-- |
-| Devices, their speeds, vendor, type, names and last seen | Logic ported; needs router reads |
-| Data use by device | Logic ported; needs router reads |
-| Router temperatures, mesh nodes and event log | To do |
+| Devices, their speeds, vendor, type and last seen | Done, through the account |
+| Speeds by device over hours, not only while the page is open | To do |
+| Naming devices, and joining two records of one device | To do; naming needs an account write |
+| Data use by device this month | Done, counted by the recorder |
+| Router status, alerts, temperatures, mesh nodes and event log | Done |
 | Pausing a device, never the one the app runs on | Logic ported; needs an account write |
-| Network rules: allowance, schedule or countdown, for a device or a group | Logic ported; needs router reads and pausing |
+| Network rules: allowance, schedule or countdown, for a device or a group | Logic ported; needs pausing |
 
 ## Settings
 
@@ -61,12 +63,11 @@ confirmation where it interrupts service.
 
 ## Order
 
-1. Router and devices, which usage by device and rules wait on
-2. Pausing and network rules
-3. Speed test, alert bell
-4. Settings and maintenance
-5. Satellites, themes
-6. Installers and updates for macOS and Windows
+1. Pausing and network rules
+2. Speed test, alert bell
+3. Settings and maintenance
+4. Satellites, themes
+5. Installers and updates for macOS and Windows
 
 ## Left out on purpose
 

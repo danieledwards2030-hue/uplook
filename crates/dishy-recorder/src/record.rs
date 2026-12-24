@@ -1,6 +1,6 @@
 use crate::store::Store;
-use crate::{autostart, now_ms};
-use dishy_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, vault};
+use crate::{autostart, now_ms, usage};
+use dishy_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, main_router, vault};
 use dishy_core::telemetry::{
     RouterReadings, TelemetryAccumulator, decode_history_window, decode_outage_events,
 };
@@ -17,6 +17,8 @@ const RETRY_AFTER_MS: f64 = 60_000.0;
 /// Usually final, but one stray refusal must not end the recording for good.
 const SIGNED_OUT_RETRY_MS: f64 = 30.0 * 60_000.0;
 const SKY_EVERY_MS: f64 = 3_600_000.0;
+/// Which router is a dish's own hardly ever changes.
+const ROUTER_KNOWN_MS: f64 = 3_600_000.0;
 /// A dish that has been quiet for longer is not asked.
 const REPORTED_WITHIN_MS: f64 = 3_600_000.0;
 const HELD_MS: f64 = 30.0 * 60_000.0;
@@ -85,6 +87,13 @@ impl From<rusqlite::Error> for Problem {
     fn from(error: rusqlite::Error) -> Self {
         Self::Other(format!("History could not be saved: {error}"))
     }
+}
+
+/// What is held in memory of one dish.
+struct Kit {
+    samples: TelemetryAccumulator,
+    /// Its main router, and when the dish named it.
+    router: Option<(String, f64)>,
 }
 
 fn claim(folder: &Path) -> Option<File> {
@@ -179,7 +188,7 @@ pub fn run() -> Result<u8, String> {
 fn read(
     account: &mut Account,
     store: &mut Store,
-    held: &mut HashMap<String, TelemetryAccumulator>,
+    held: &mut HashMap<String, Kit>,
 ) -> Result<(), Problem> {
     let now = now_ms();
     let mut dishes = account.devices()?;
@@ -202,7 +211,7 @@ fn read(
 fn read_dish(
     account: &mut Account,
     store: &mut Store,
-    held: &mut HashMap<String, TelemetryAccumulator>,
+    held: &mut HashMap<String, Kit>,
     dish: &str,
 ) -> Result<(), Problem> {
     let history = account.read(dish, Read::DishHistory)?;
@@ -211,10 +220,14 @@ fn read_dish(
         // What was kept before a restart, so that a minute cut in two is still whole.
         let mut before = TelemetryAccumulator::new(HELD_MS);
         before.seed(&store.samples(dish, now - HELD_MS)?);
-        held.insert(dish.to_owned(), before);
+        let kit = Kit {
+            samples: before,
+            router: None,
+        };
+        held.insert(dish.to_owned(), kit);
     }
-    let held = held.get_mut(dish).expect("it was just put there");
-    let fresh = held.ingest(
+    let kit = held.get_mut(dish).expect("it was just put there");
+    let fresh = kit.samples.ingest(
         decode_history_window(&history, now),
         RouterReadings::default(),
     );
@@ -223,7 +236,7 @@ fn read_dish(
     let from = fresh.first().map_or(f64::MAX, |first| {
         (first.timestamp_ms / 60_000.0).floor() * 60_000.0
     });
-    let all = held.samples();
+    let all = kit.samples.samples();
     let touched = &all[all.partition_point(|sample| sample.timestamp_ms < from)..];
     let energy = energy_buckets::fold_samples_to_minutes(touched);
     let latency = latency_buckets::fold_samples_to_minutes(touched);
@@ -235,5 +248,31 @@ fn read_dish(
     {
         store.add_sky(dish, &map)?;
     }
+    // The dish is recorded by now, whatever its router says.
+    count_devices(account, store, kit, dish);
     Ok(())
+}
+
+/// One light read of the router, at the same pace as the dish. Its counters hold
+/// everything since a device connected, so nothing needs asking more often.
+fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str) {
+    let now = now_ms();
+    let known = kit.router.take();
+    let router = known
+        .filter(|(_, named_ms)| now - named_ms < ROUTER_KNOWN_MS)
+        .or_else(|| {
+            let status = account.read(dish, Read::DishStatus).ok()?;
+            Some((main_router(&status).ok()?, now))
+        });
+    // Left unknown after a failure, so that the dish is asked again.
+    let Some(router) = router else { return };
+    let Ok(reply) = account.read(&router.0, Read::RouterClients) else {
+        return;
+    };
+    kit.router = Some(router);
+    if let Some(clients) = reply["clients"].as_array()
+        && let Err(error) = usage::count(store, dish, clients, now_ms())
+    {
+        let _ = store.note("device totals problem", &error);
+    }
 }

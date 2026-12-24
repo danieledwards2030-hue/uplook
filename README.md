@@ -39,12 +39,16 @@ cargo run --release -p dishy-app -- --self-test .
 
 That checks recording and the 3D view on your own system, and saves a screenshot.
 
+The Network page adds your router and the devices on it, read every fifteen seconds and
+only while that page is showing.
+
 ### History
 
 Once you are signed in, a second copy of the app keeps history in the background, with
 no window or icon. The system starts it when you log in to your computer. It reads your
 dish through your account every five minutes, which loses nothing because the dish
-remembers fifteen, and its obstruction map every hour. The History page shows how it is
+remembers fifteen, and its obstruction map every hour. It also reads your router's device
+list every five minutes, to count what each device uses in a month. The History page shows how it is
 doing and turns it off. macOS and Linux only for now.
 
 Your login is kept encrypted, with its key in the system's keychain. Signing out deletes

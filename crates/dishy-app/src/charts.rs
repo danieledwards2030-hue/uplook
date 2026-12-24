@@ -8,7 +8,7 @@ use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_
 /// About as many as a chart is wide. More would only overlap.
 const MOST_POINTS: f64 = 720.0;
 /// Seconds without a reading that make a gap, not jitter.
-const GAP_MS: f64 = 5_000.0;
+pub const GAP_MS: f64 = 5_000.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Range {
@@ -66,6 +66,7 @@ fn reduced(
     metric: &Metric,
     bucket_ms: f64,
     reduce: Reduce,
+    gap_ms: f64,
 ) -> Vec<(f64, f64)> {
     // Cut on the clock, so points hold still as time goes on.
     let groups = samples.chunk_by(|a, b| {
@@ -76,7 +77,7 @@ fn reduced(
     for group in groups {
         let at = group[group.len() / 2].timestamp_ms;
         // Nothing recorded, or no reading, breaks the line.
-        if group[0].timestamp_ms - last_ms > GAP_MS {
+        if group[0].timestamp_ms - last_ms > gap_ms {
             points.push((at, f64::NAN));
         }
         last_ms = group[group.len() - 1].timestamp_ms;
@@ -102,6 +103,10 @@ pub struct Chart<'a> {
     pub lines: &'a [Metric],
     /// Drawn as red bands where given.
     pub events: &'a [OutageEvent],
+    /// Longer than this between readings breaks the line.
+    pub gap_ms: f64,
+    /// The axis reaches this high even when no reading does.
+    pub at_least: f64,
 }
 
 impl Chart<'_> {
@@ -127,6 +132,7 @@ impl Chart<'_> {
             .include_x(-across)
             .include_x(0.0)
             .include_y(0.0)
+            .include_y(self.at_least)
             .show_background(false)
             .x_axis_formatter(move |mark, _| match mark.value {
                 v if v > -0.01 => "now".into(),
@@ -150,10 +156,11 @@ impl Chart<'_> {
                     );
                 }
                 for line in self.lines {
-                    let points: PlotPoints = reduced(shown, line, bucket_ms, self.reduce)
-                        .into_iter()
-                        .map(|(at, value)| [x(at), value])
-                        .collect();
+                    let points: PlotPoints =
+                        reduced(shown, line, bucket_ms, self.reduce, self.gap_ms)
+                            .into_iter()
+                            .map(|(at, value)| [x(at), value])
+                            .collect();
                     plot.line(Line::new(line.name, points).color(line.color).width(1.4));
                 }
             });

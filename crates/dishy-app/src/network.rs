@@ -1,0 +1,502 @@
+//! The router, what is connected to it, and how much each device uses.
+
+use crate::account::Router;
+use crate::charts::{Chart, Range, Reduce};
+use crate::devices::{band, first, kind, maker, name};
+use crate::events::{alerts, local, row as event_row};
+use crate::look::{
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, RAISED, TEXT, card, dot, duration, fact, time_since,
+};
+use crate::overview::{DOWNLOAD, UPLOAD};
+use dishy_cloud::number;
+use dishy_core::alert_definitions::AlertSource;
+use dishy_core::client_rates::{throughput_mbps, usage_key};
+use dishy_core::client_totals::ClientTotal;
+use dishy_recorder::is_device;
+use eframe::egui::{self, Color32, RichText, Sense, Stroke};
+use serde_json::Value;
+
+/// Devices are read about every fifteen seconds. Longer than two misses is a gap.
+const GAP_MS: f64 = 50_000.0;
+/// Background chatter makes a device look idle for a few seconds at a time.
+const IDLE_AFTER_S: f64 = 30.0;
+/// Where each column of the list starts, as a share of its width.
+const COLUMNS: [f32; 6] = [0.0, 0.42, 0.61, 0.72, 0.83, 1.0];
+
+#[derive(Default)]
+pub struct Network {
+    /// The device opened, by the key its use is kept under.
+    opened: Option<String>,
+}
+
+pub fn key(client: &Value) -> String {
+    usage_key(client["clientId"].as_u64(), client["macAddress"].as_str())
+}
+
+/// Download and upload, by the router's own average of the last fifteen seconds.
+pub fn rates(client: &Value) -> (f64, f64) {
+    (
+        throughput_mbps(&client["rxStats"]),
+        throughput_mbps(&client["txStats"]),
+    )
+}
+
+fn bytes(count: f64) -> String {
+    match count {
+        ..1e6 => format!("{:.0} KB", count / 1e3),
+        ..1e9 => format!("{:.0} MB", count / 1e6),
+        ..1e12 => format!("{:.2} GB", count / 1e9),
+        _ => format!("{:.2} TB", count / 1e12),
+    }
+}
+
+fn signal(client: &Value) -> Option<(String, Color32)> {
+    if client["iface"] == "ETH" {
+        return Some(("wired".into(), GOOD));
+    }
+    let dbm = number(&client["signalStrength"]).filter(|dbm| *dbm != 0.0)?;
+    let (word, color) = match dbm {
+        _ if dbm > -55.0 => ("excellent", GOOD),
+        _ if dbm > -67.0 => ("good", GOOD),
+        _ if dbm > -75.0 => ("fair", AMBER),
+        _ => ("weak", CRITICAL),
+    };
+    Some((format!("{word}, {dbm:.0} dBm"), color))
+}
+
+fn about(client: &Value) -> String {
+    let made_by = client["macAddress"].as_str().and_then(maker);
+    let parts: Vec<_> = [kind(name(client)), made_by]
+        .into_iter()
+        .flatten()
+        .collect();
+    if parts.is_empty() {
+        "Unknown device".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+impl Network {
+    pub fn show(&mut self, ui: &mut egui::Ui, router: &Router) {
+        if let Some(problem) = &router.problem {
+            ui.label(RichText::new(problem).color(CRITICAL));
+        }
+        let Some(read_ms) = router.read_ms else {
+            if router.problem.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Asking your router").color(MUTED));
+                });
+            }
+            return;
+        };
+        let opened = self
+            .opened
+            .as_ref()
+            .and_then(|opened| router.clients.iter().find(|client| key(client) == *opened));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(client) = opened {
+                if ui.button("Back to all devices").clicked() {
+                    self.opened = None;
+                }
+                ui.add_space(6.0);
+                device(ui, router, client);
+                return;
+            }
+            // It has left the network.
+            self.opened = None;
+            card(ui, "Router", |ui| about_router(ui, router));
+            ui.add_space(8.0);
+            let devices: Vec<_> = router.clients.iter().filter(|c| is_device(c)).collect();
+            card(ui, &format!("Connected devices, {}", devices.len()), |ui| {
+                let read = format!(
+                    "Read {}. Speeds are 15-second averages.",
+                    time_since(read_ms)
+                );
+                ui.label(RichText::new(read).color(MUTED));
+                self.list(ui, router, devices);
+            });
+            away(ui, router);
+            nodes(ui, router);
+            ui.add_space(8.0);
+            card(ui, "Router log", |ui| log(ui, router));
+        });
+    }
+
+    fn list(&mut self, ui: &mut egui::Ui, router: &Router, mut devices: Vec<&Value>) {
+        let busy = |client: &Value| {
+            let (down, up) = rates(client);
+            down + up
+        };
+        devices.sort_by(|a, b| {
+            let busier = busy(b).total_cmp(&busy(a));
+            busier.then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
+        });
+        cells(ui, 20.0, |at, ui| {
+            let title = [
+                "Device",
+                "Connection",
+                "Down, Mbps",
+                "Up, Mbps",
+                "This month",
+            ][at];
+            ui.label(RichText::new(title).color(MUTED).size(12.0));
+        });
+        for client in devices {
+            let (down, up) = rates(client);
+            let month = router.use_of(&key(client));
+            let paused = client["blocked"] == true;
+            let shown = cells(ui, 40.0, |at, ui| {
+                let words = |ui: &mut egui::Ui, text: String, color: Color32| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).color(color))
+                            .truncate()
+                            .selectable(false),
+                    );
+                };
+                match at {
+                    0 => {
+                        words(ui, name(client).into(), Color32::WHITE);
+                        words(ui, about(client), MUTED);
+                    }
+                    1 => {
+                        words(
+                            ui,
+                            band(client["iface"].as_str().unwrap_or("")).into(),
+                            TEXT,
+                        );
+                        if paused {
+                            words(ui, "Paused".into(), AMBER);
+                        } else if client["iface"] != "ETH"
+                            && let Some((signal, color)) = signal(client)
+                        {
+                            words(ui, signal, color);
+                        }
+                    }
+                    2 => words(ui, format!("{down:.1}"), DOWNLOAD.color),
+                    3 => words(ui, format!("{up:.1}"), UPLOAD.color),
+                    _ => words(
+                        ui,
+                        month.map_or("—".into(), |month| bytes(month.rx_bytes + month.tx_bytes)),
+                        TEXT,
+                    ),
+                }
+            });
+            let id = ui.scope_id().with(("device", key(client)));
+            let response = ui
+                .interact(shown, id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name(client)));
+            if response.hovered() || response.has_focus() {
+                let edge = Stroke::new(1.0, DOWN.gamma_multiply(0.6));
+                ui.painter()
+                    .rect_stroke(shown.expand(2.0), 6, edge, egui::StrokeKind::Inside);
+            }
+            if response.clicked() {
+                self.opened = Some(key(client));
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(router.counted_since())
+                .color(MUTED)
+                .size(12.0),
+        );
+    }
+}
+
+/// One row of the list, cell by cell. Returns where it is.
+fn cells(ui: &mut egui::Ui, height: f32, mut cell: impl FnMut(usize, &mut egui::Ui)) -> egui::Rect {
+    let size = egui::vec2(ui.available_width(), height);
+    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let edge = |share: f32| row.left() + row.width() * share;
+    for (at, pair) in COLUMNS.windows(2).enumerate() {
+        let place =
+            egui::Rect::from_x_y_ranges(edge(pair[0]) + 4.0..=edge(pair[1]) - 8.0, row.y_range());
+        // Not a scope, which would move the next row up under this one.
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
+        ui.spacing_mut().item_spacing.y = 1.0;
+        cell(at, &mut ui);
+    }
+    ui.painter()
+        .hline(row.x_range(), row.bottom() + 1.0, Stroke::new(1.0, RAISED));
+    row
+}
+
+fn about_router(ui: &mut egui::Ui, router: &Router) {
+    let status = &router.status;
+    if !status.is_object() {
+        ui.label(RichText::new("Your router has not reported its status yet.").color(MUTED));
+        return;
+    }
+    alerts(ui, status, AlertSource::Router);
+    ui.add_space(6.0);
+    let info = &status["deviceInfo"];
+    let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
+    let mut facts = vec![
+        ("Hardware".to_owned(), owned(&info["hardwareVersion"]), TEXT),
+        ("Firmware".into(), owned(&info["softwareVersion"]), TEXT),
+        ("Country".into(), owned(&info["countryCode"]), TEXT),
+    ];
+    if let Some(up) = number(&status["deviceState"]["uptimeS"]) {
+        facts.push(("Uptime".into(), duration(up), TEXT));
+    }
+    if let Some(ms) = number(&status["popPingLatencyMs"]).filter(|ms| *ms > 0.0) {
+        facts.push(("Latency to Starlink".into(), format!("{ms:.0} ms"), TEXT));
+        // Left out of the reply means none were lost.
+        let lost = number(&status["popPingDropRate5m"]).unwrap_or(0.0) * 100.0;
+        let color = if lost < 1.0 { GOOD } else { AMBER };
+        facts.push((
+            "Pings lost, last 5 min".into(),
+            format!("{lost:.1}%"),
+            color,
+        ));
+    }
+    for radio in router.radios["radioStats"].as_array().into_iter().flatten() {
+        let heat = &radio["thermalStatus"];
+        let Some(temp) = number(&heat["temp2"]).or_else(|| number(&heat["temp"])) else {
+            continue;
+        };
+        // How much a hot radio may still transmit. All of it is the healthy state.
+        let allowed = number(&heat["dutyCycle"]).unwrap_or(100.0);
+        let (text, color) = if allowed < 100.0 {
+            (format!("{temp:.0} °C, slowed to {allowed:.0}%"), CRITICAL)
+        } else {
+            (format!("{temp:.0} °C"), TEXT)
+        };
+        let radio = band(radio["band"].as_str().unwrap_or(""));
+        facts.push((format!("{radio} radio"), text, color));
+    }
+    in_columns(ui, &facts);
+}
+
+fn in_columns(ui: &mut egui::Ui, facts: &[(String, String, Color32)]) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 32.0;
+        ui.columns(2, |columns| {
+            for (at, (label, value, color)) in facts.iter().enumerate() {
+                fact(&mut columns[at % 2], label, value, *color);
+            }
+        });
+    });
+}
+
+/// Devices counted this month that are not connected now.
+fn away(ui: &mut egui::Ui, router: &Router) {
+    let here: Vec<_> = router.clients.iter().map(key).collect();
+    let away: Vec<_> = router
+        .usage
+        .devices
+        .iter()
+        .filter(|device| !here.contains(&key_of(device)))
+        .collect();
+    if away.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    card(ui, &format!("Not connected now, {}", away.len()), |ui| {
+        for device in away {
+            let used = bytes(device.rx_bytes + device.tx_bytes);
+            let seen = time_since(device.last_seen_ms);
+            let label = device.name.as_deref().unwrap_or(&device.mac_address);
+            fact(
+                ui,
+                label,
+                &format!("{used} this month, last seen {seen}"),
+                TEXT,
+            );
+        }
+    });
+}
+
+fn key_of(device: &ClientTotal) -> String {
+    usage_key(device.client_id, Some(&device.mac_address))
+}
+
+fn nodes(ui: &mut egui::Ui, router: &Router) {
+    let configured = router.status["config"]["meshConfigs"].as_object();
+    let live: Vec<_> = router
+        .clients
+        .iter()
+        .filter(|client| !is_device(client) && client["role"] != "CONTROLLER")
+        .collect();
+    let gone: Vec<_> = configured
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| !live.iter().any(|node| node["deviceId"] == id.as_str()))
+        .collect();
+    if live.is_empty() && gone.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    card(ui, "Mesh nodes", |ui| {
+        for node in live {
+            let label = router.node_name(node);
+            let served = router
+                .clients
+                .iter()
+                .filter(|c| is_device(c) && c["upstreamMacAddress"].is_string())
+                .filter(|c| c["upstreamMacAddress"] == node["macAddress"])
+                .count();
+            let noun = if served == 1 { "device" } else { "devices" };
+            fact(ui, label, &format!("Connected, {served} {noun}"), GOOD);
+        }
+        for (id, _) in gone {
+            fact(
+                ui,
+                router.node_called(id).unwrap_or("Mesh node"),
+                "Not connected",
+                MUTED,
+            );
+        }
+    });
+}
+
+fn log(ui: &mut egui::Ui, router: &Router) {
+    if router.events.is_empty() {
+        ui.label(RichText::new("Your router has nothing in its log.").color(MUTED));
+        return;
+    }
+    let mut newest_first: Vec<_> = router.events.iter().collect();
+    newest_first.sort_by(|a, b| b.start_ms.total_cmp(&a.start_ms));
+    for event in newest_first {
+        event_row(ui, event);
+        ui.separator();
+    }
+}
+
+fn device(ui: &mut egui::Ui, router: &Router, client: &Value) {
+    let key = key(client);
+    card(ui, name(client), |ui| {
+        let idle = number(&client["noDataIdleS"]).unwrap_or(0.0);
+        let (color, state) = if client["blocked"] == true {
+            (AMBER, "Paused".to_owned())
+        } else if idle < IDLE_AFTER_S {
+            (GOOD, "Active".into())
+        } else {
+            (MUTED, format!("Idle for {}", duration(idle)))
+        };
+        ui.horizontal(|ui| {
+            dot(ui, color);
+            ui.label(RichText::new(state).color(color));
+            ui.label(RichText::new(about(client)).color(MUTED));
+        });
+        ui.add_space(6.0);
+        let text = |field: &str| first(client, &[field]).map(str::to_owned);
+        let rate = |stats: &str| {
+            let mbps = number(&client[stats]["rateMbps"]).filter(|mbps| *mbps > 0.0)?;
+            Some(format!("{mbps:.0} Mbps"))
+        };
+        let through = router.clients.iter().find(|node| {
+            !is_device(node)
+                && node["macAddress"].is_string()
+                && node["macAddress"] == client["upstreamMacAddress"]
+        });
+        let through = through.map(|node| match node["role"].as_str() {
+            Some("CONTROLLER") => "Main router".to_owned(),
+            _ => router.node_name(node).into(),
+        });
+        let measured = |field: &str, unit: &str| {
+            let value = number(&client[field]).filter(|value| *value > 0.0)?;
+            Some(format!("{value:.0} {unit}"))
+        };
+        let connected = number(&client["associatedTimeS"]).filter(|s| *s > 0.0);
+        let both = |down: f64, up: f64| format!("{} down, {} up", bytes(down), bytes(up));
+        let since_connected = || {
+            let of = |stats: &str| number(&client[stats]["bytes"]);
+            Some(both(of("rxStats")?, of("txStats")?))
+        };
+        let month = router.use_of(&key);
+        let mut facts = Vec::new();
+        let mut add = |label: &str, value: Option<String>, color| {
+            facts.extend(value.map(|value| (label.to_owned(), value, color)));
+        };
+        add(
+            "Name it reports",
+            text("name").filter(|n| n != name(client)),
+            TEXT,
+        );
+        add("Connected through", through, TEXT);
+        add(
+            "Connection",
+            Some(band(client["iface"].as_str().unwrap_or("")).into()),
+            TEXT,
+        );
+        if client["iface"] != "ETH"
+            && let Some((signal, color)) = signal(client)
+        {
+            add("Signal", Some(signal), color);
+        }
+        add("Signal above noise", measured("snr", "dB"), TEXT);
+        add("Channel width", measured("channelWidth", "MHz"), TEXT);
+        add("Link speed, receiving", rate("rxStats"), TEXT);
+        add("Link speed, sending", rate("txStats"), TEXT);
+        add("IP address", text("ipAddress"), TEXT);
+        add("Hardware address", text("macAddress"), TEXT);
+        add("Connected for", connected.map(duration), TEXT);
+        add("Used since it connected", since_connected(), TEXT);
+        add(
+            "Used this month",
+            month.map(|month| both(month.rx_bytes, month.tx_bytes)),
+            TEXT,
+        );
+        in_columns(ui, &facts);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(router.counted_since())
+                .color(MUTED)
+                .size(12.0),
+        );
+        ui.add_space(10.0);
+        let speeds = router.speeds.get(&key).map_or(&[][..], Vec::as_slice);
+        Chart {
+            title: "Throughput while this page is open, Mbps",
+            height: 200.0,
+            range: Range::Quarter,
+            reduce: Reduce::Mean,
+            lines: &[DOWNLOAD, UPLOAD],
+            events: &[],
+            gap_ms: GAP_MS,
+            at_least: 1.0,
+        }
+        .show(ui, speeds);
+    });
+}
+
+impl Router {
+    /// What the user named a mesh node, by its id.
+    fn node_called(&self, id: &str) -> Option<&str> {
+        let named = self.status["config"]["meshConfigs"].get(id)?;
+        first(named, &["displayName"])
+    }
+
+    fn node_name<'a>(&'a self, node: &'a Value) -> &'a str {
+        let id = node["deviceId"].as_str();
+        id.and_then(|id| self.node_called(id))
+            .or_else(|| first(node, &["givenName", "name"]))
+            .unwrap_or("Mesh node")
+    }
+
+    fn use_of(&self, key: &str) -> Option<&ClientTotal> {
+        self.usage
+            .devices
+            .iter()
+            .find(|device| key_of(device) == key)
+    }
+
+    /// Where the month's figures come from, and what they miss.
+    fn counted_since(&self) -> String {
+        match self.usage.since_ms {
+            None => "Monthly use is counted by the background recorder, which has not read your \
+                     router yet."
+                .into(),
+            Some(since) => format!(
+                "Monthly use covers all traffic over your router, counted every five minutes \
+                 since {}. A device that leaves and rejoins can lose a few minutes of it.",
+                local(since).format("%b %-d, %H:%M")
+            ),
+        }
+    }
+}

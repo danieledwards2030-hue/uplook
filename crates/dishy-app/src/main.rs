@@ -4,12 +4,14 @@
 mod account;
 mod app;
 mod charts;
+mod devices;
 mod dish;
 mod events;
 mod feed;
 mod history;
 mod login;
 mod look;
+mod network;
 mod overview;
 mod plan;
 mod selftest;
