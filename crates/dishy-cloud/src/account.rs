@@ -3,6 +3,7 @@ use dishy_device::{GrpcWebError, Schema, grpc_web};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use ureq::http::Response;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const AUTH_URL: &str = "https://api.starlink.com/auth-rp/auth/user";
 const API_URL: &str = "https://starlink.com/api";
@@ -119,7 +120,13 @@ impl Account {
     }
 
     fn at(session: Session, auth_url: String, api_url: String) -> Self {
+        // The operating system's own TLS and trusted certificates.
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let http = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
             // Following one could carry the login to another host.
