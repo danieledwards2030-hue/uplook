@@ -10,7 +10,7 @@ use dishy_cloud::{
 use dishy_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
 };
-use dishy_recorder::{SkySnapshot, Store, Usage};
+use dishy_recorder::{SkySnapshot, Store, Usage, is_device};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -38,9 +38,12 @@ const DISH_REMEMBERS_MS: f64 = 14.0 * 60_000.0;
 pub struct Router {
     pub status: Value,
     pub radios: Value,
+    /// Why there are no temperatures.
+    pub radios_problem: Option<String>,
     /// Devices, mesh nodes and the router itself.
     pub clients: Vec<Value>,
-    pub events: Vec<OutageEvent>,
+    /// None until its log has been read.
+    pub events: Option<Vec<OutageEvent>>,
     /// What the recorder has counted.
     pub usage: Usage,
     /// Each device's readings since the page was opened.
@@ -388,6 +391,32 @@ impl Worker {
             Value::Array(clients) => clients,
             _ => Vec::new(),
         };
+        if let (Some(store), Some(dish)) = (&self.store, &self.showing) {
+            router.usage = Usage::read(store, dish);
+        }
+        if due(self.router_read, ROUTER_EVERY) {
+            self.router_read = Some(Instant::now());
+            self.router.status = self.account.read(id, Read::RouterStatus)?;
+            // Some firmware refuses this one through the account. The rest still counts.
+            if self.router.radios_problem.is_none() {
+                match self.account.read(id, Read::RouterRadios) {
+                    Ok(radios) => self.router.radios = radios,
+                    Err(CloudError::Device(error)) => {
+                        let why = format!("code {}, {}", error.grpc_status, error.message);
+                        self.router.radios_problem = Some(why.replace(id, "the router"));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        // The status carries a list too, which stands in when the first names no device.
+        let router = &mut self.router;
+        if !router.clients.iter().any(is_device)
+            && let Some(listed) = router.status["clients"].as_array()
+            && listed.iter().any(is_device)
+        {
+            router.clients = listed.clone();
+        }
         for client in &router.clients {
             let (down, up) = network::rates(client);
             let speeds = router.speeds.entry(network::key(client)).or_default();
@@ -406,18 +435,10 @@ impl Worker {
             speeds.retain(|speed| now - speed.timestamp_ms <= SPEEDS_KEPT_MS);
             !speeds.is_empty()
         });
-        if let (Some(store), Some(dish)) = (&self.store, &self.showing) {
-            router.usage = Usage::read(store, dish);
-        }
-        if due(self.router_read, ROUTER_EVERY) {
-            self.router_read = Some(Instant::now());
-            self.router.status = self.account.read(id, Read::RouterStatus)?;
-            self.router.radios = self.account.read(id, Read::RouterRadios)?;
-        }
         if due(self.router_log_read, ROUTER_LOG_EVERY) {
             self.router_log_read = Some(Instant::now());
             let history = self.account.read(id, Read::RouterHistory)?;
-            self.router.events = decode_wifi_history_events(&history).unwrap_or_default();
+            self.router.events = decode_wifi_history_events(&history).ok();
         }
         Ok(())
     }

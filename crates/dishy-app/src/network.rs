@@ -115,6 +115,15 @@ impl Network {
                     time_since(read_ms)
                 );
                 ui.label(RichText::new(read).color(MUTED));
+                if devices.is_empty() {
+                    let others = router.clients.len();
+                    let text = format!(
+                        "Your router lists no devices, only {others} of its own mesh entries. \
+                         That is right if nothing is using this Starlink's WiFi or cable now."
+                    );
+                    ui.label(RichText::new(text).color(AMBER));
+                    return;
+                }
                 self.list(ui, router, devices);
             });
             away(ui, router);
@@ -270,6 +279,11 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
         facts.push((format!("{radio} radio"), text, color));
     }
     in_columns(ui, &facts);
+    if let Some(why) = &router.radios_problem {
+        let text = "Radio temperatures are not available through your account.";
+        ui.label(RichText::new(text).color(MUTED).size(12.0))
+            .on_hover_text(format!("The router refused: {why}"));
+    }
 }
 
 fn in_columns(ui: &mut egui::Ui, facts: &[(String, String, Color32)]) {
@@ -355,11 +369,15 @@ fn nodes(ui: &mut egui::Ui, router: &Router) {
 }
 
 fn log(ui: &mut egui::Ui, router: &Router) {
-    if router.events.is_empty() {
+    let Some(events) = &router.events else {
+        ui.label(RichText::new("Your router's log has not been read yet.").color(MUTED));
+        return;
+    };
+    if events.is_empty() {
         ui.label(RichText::new("Your router has nothing in its log.").color(MUTED));
         return;
     }
-    let mut newest_first: Vec<_> = router.events.iter().collect();
+    let mut newest_first: Vec<_> = events.iter().collect();
     newest_first.sort_by(|a, b| b.start_ms.total_cmp(&a.start_ms));
     for event in newest_first {
         event_row(ui, event);
