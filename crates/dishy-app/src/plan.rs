@@ -1,5 +1,6 @@
 //! The Starlink plan the chosen dish is on, and its data use by billing cycle.
 
+use crate::charts::{plain, round_steps};
 use crate::look::{DOWN, MUTED, TEXT, card, fact};
 use chrono::{DateTime, Days, NaiveDate};
 use dishy_cloud::{ServiceLine, number};
@@ -31,7 +32,7 @@ fn shown(date: Option<NaiveDate>, format: &str) -> String {
     date.map_or("—".into(), |date| date.format(format).to_string())
 }
 
-fn gb(amount: f64) -> String {
+pub fn gb(amount: f64) -> String {
     if amount >= 1000.0 {
         format!("{:.2} TB", amount / 1000.0)
     } else {
@@ -152,15 +153,8 @@ fn days(ui: &mut egui::Ui, start: Option<NaiveDate>, daily: &Value) {
         }));
     Plot::new("days")
         .y_axis_label("GB")
-        .y_grid_spacer(egui_plot::uniform_grid_spacer(|input| {
-            // Whole, round steps, about four to the chart.
-            let rough = (input.bounds.1 - input.bounds.0).max(0.1) / 4.0;
-            let power = 10f64.powf(rough.log10().floor());
-            let steps = [1.0, 2.0, 5.0, 10.0].map(|n| n * power);
-            let step = steps.into_iter().find(|s| *s >= rough).unwrap_or(rough);
-            [step, step * 10.0, step * 100.0]
-        }))
-        .y_axis_formatter(|mark, _| format!("{}", (mark.value * 100.0).round() / 100.0))
+        .y_grid_spacer(round_steps())
+        .y_axis_formatter(|mark, _| plain(mark.value))
         .height(190.0)
         .allow_drag(false)
         .allow_zoom(false)

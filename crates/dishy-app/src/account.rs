@@ -2,8 +2,10 @@
 //! dish through Starlink, so it repeats only while the window is there to be read.
 
 use crate::feed::{RETENTION_MS, Shared, now_ms};
-use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, ServiceLine, Session, number};
-use dishy_core::telemetry::TelemetryAccumulator;
+use crate::login::Login;
+use dishy_cloud::{Account, CloudError, Device, DeviceKind, Read, ServiceLine, number};
+use dishy_core::telemetry::{OutageEvent, TelemetryAccumulator};
+use dishy_recorder::{SkySnapshot, Store};
 use serde_json::Value;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,9 +18,7 @@ const LIVE_EVERY: Duration = Duration::from_secs(5);
 const STATUS_EVERY: Duration = Duration::from_secs(60);
 /// Plans and data use move slowest of all.
 const PLAN_EVERY: Duration = Duration::from_secs(15 * 60);
-
-/// Sends requests to a stand-in on this machine, to try the app without an account.
-const STAND_IN_PORT: &str = "DISHY_ACCOUNT_PORT";
+const DISH_REMEMBERS_MS: f64 = 14.0 * 60_000.0;
 
 #[derive(Default)]
 pub struct Overview {
@@ -31,6 +31,11 @@ pub struct Overview {
     /// When each dish last reported to Starlink, latest first.
     pub reported_ms: Vec<f64>,
     pub chosen: usize,
+    pub dish: Option<String>,
+    /// What the recorder kept of its log.
+    pub past_events: Arc<Vec<OutageEvent>>,
+    /// Hourly copies of its map, oldest first.
+    pub skies: Arc<Vec<SkySnapshot>>,
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
     /// The plan the chosen dish is on.
@@ -55,7 +60,7 @@ pub struct AccountFeed {
 }
 
 impl AccountFeed {
-    pub fn start(session: Session, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn start(login: Login, wake: impl Fn() + Send + 'static) -> Self {
         let (load, asked) = channel();
         let feed = Self {
             live: Shared::default(),
@@ -63,7 +68,7 @@ impl AccountFeed {
             load,
         };
         let worker = Worker {
-            account: connect(session),
+            account: dishy_recorder::account(login.session, login.vault),
             live: feed.live.clone(),
             overview: feed.overview.clone(),
             held: TelemetryAccumulator::new(RETENTION_MS),
@@ -72,10 +77,18 @@ impl AccountFeed {
             status_read: None,
             plan_read: None,
             lines: Vec::new(),
+            store: dishy_recorder::folder()
+                .ok()
+                .and_then(|folder| Store::open(&folder).ok()),
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
         feed.load(0);
         feed
+    }
+
+    /// The dish on show, as Starlink names it.
+    pub fn dish(&self) -> Option<String> {
+        self.overview().dish.clone()
     }
 
     pub fn overview(&self) -> MutexGuard<'_, Overview> {
@@ -117,13 +130,6 @@ fn lock(overview: &Mutex<Overview>) -> MutexGuard<'_, Overview> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn connect(session: Session) -> Account {
-    match std::env::var(STAND_IN_PORT).map(|port| port.parse()) {
-        Ok(Ok(port)) => Account::against_local(session, port),
-        _ => Account::new(session),
-    }
-}
-
 struct Worker {
     account: Account,
     live: Shared,
@@ -134,6 +140,8 @@ struct Worker {
     status_read: Option<Instant>,
     plan_read: Option<Instant>,
     lines: Vec<Arc<ServiceLine>>,
+    /// What the background recorder keeps. Only read here.
+    store: Option<Store>,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -200,6 +208,9 @@ impl Worker {
             self.status_read = None;
             let mut overview = lock(&self.overview);
             overview.loaded_ms = None;
+            overview.dish = Some(dish.id.clone());
+            overview.past_events = Arc::default();
+            overview.skies = Arc::default();
             overview.plan = self.plan_of(&dish.id);
         }
         {
@@ -235,6 +246,18 @@ impl Worker {
 
     fn read_history(&mut self, id: &str, status: Option<Value>) -> Result<(), CloudError> {
         let history = self.account.read(id, Read::DishHistory)?;
+        // Longer ago than the dish remembers: the recorder may have what is between.
+        let newest = self.held.samples().last().map_or(0.0, |s| s.timestamp_ms);
+        if now_ms() - newest > DISH_REMEMBERS_MS
+            && let Some(store) = &self.store
+            && let Ok(kept) = store.samples(id, now_ms() - RETENTION_MS)
+            && kept
+                .last()
+                .is_some_and(|sample| sample.timestamp_ms > newest)
+        {
+            self.held = TelemetryAccumulator::new(RETENTION_MS);
+            self.held.seed(&kept);
+        }
         self.live.record(&mut self.held, &history, status);
         lock(&self.overview).loaded_ms = Some(now_ms());
         Ok(())
@@ -244,6 +267,12 @@ impl Worker {
         let status = self.account.read(id, Read::DishStatus)?;
         self.read_history(id, Some(status))?;
         self.status_read = Some(Instant::now());
+        if let Some(store) = &self.store {
+            let (events, skies) = (store.events(id), store.skies(id));
+            let mut overview = lock(&self.overview);
+            overview.past_events = Arc::new(events.unwrap_or_default());
+            overview.skies = Arc::new(skies.unwrap_or_default());
+        }
         wake();
         // Once per dish: it changes over hours, and it is the largest reply.
         if self.live.read().obstruction.is_none() {

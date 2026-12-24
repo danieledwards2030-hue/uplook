@@ -2,11 +2,14 @@
 
 use crate::app::Shown;
 use crate::charts::{Chart, Range, Reduce};
+use crate::events::local;
 use crate::look::{AMBER, CRITICAL, DOWN, GOOD, MUTED, Metric, UP, tile};
 use crate::sky::Sky;
 use dishy_core::telemetry::TelemetrySample;
+use dishy_recorder::SkySnapshot;
 use eframe::egui::{self, RichText};
 use serde_json::Value;
+use std::sync::Arc;
 
 const DOWNLOAD: Metric = Metric {
     name: "Download",
@@ -56,6 +59,8 @@ const PING_WINDOW_MS: f64 = 60_000.0;
 pub struct Overview {
     range: Range,
     detail: Option<Metric>,
+    /// Hours back in the time-lapse, and the map drawn for them. None is live.
+    past_sky: Option<(f64, Arc<Value>)>,
 }
 
 impl Default for Overview {
@@ -63,6 +68,7 @@ impl Default for Overview {
         Self {
             range: Range::Quarter,
             detail: None,
+            past_sky: None,
         }
     }
 }
@@ -116,8 +122,10 @@ impl Overview {
             power.show(ui, samples);
             let ui = &mut columns[1];
             ui.label(RichText::new("Sky view. Drag to turn, scroll to zoom").color(MUTED));
+            self.time_lapse(ui, &shown.skies);
+            let past = self.past_sky.as_ref().map(|(_, map)| map);
             match sky {
-                Ok(sky) => sky.show(ui, shown.map.as_ref(), &shown.status),
+                Ok(sky) => sky.show(ui, past.or(shown.map.as_ref()), &shown.status),
                 Err(error) => {
                     ui.label(RichText::new(error.as_str()).color(CRITICAL));
                 }
@@ -127,6 +135,38 @@ impl Overview {
             && self.show_detail(ui.ctx(), &metric, shown)
         {
             self.detail = None;
+        }
+    }
+
+    /// Steps back through the hourly copies of the map. The last stop is live.
+    fn time_lapse(&mut self, ui: &mut egui::Ui, skies: &[SkySnapshot]) {
+        if skies.is_empty() {
+            self.past_sky = None;
+            return;
+        }
+        let live = skies.len();
+        let shown = self
+            .past_sky
+            .as_ref()
+            .and_then(|(at, _)| skies.iter().position(|sky| sky.taken_ms == *at));
+        let mut stop = shown.unwrap_or(live);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 130.0).max(100.0);
+            ui.add(egui::Slider::new(&mut stop, 0..=live).show_value(false));
+            match skies.get(stop) {
+                Some(sky) => {
+                    let at = local(sky.taken_ms).format("%a %b %-d, %H:%M");
+                    ui.label(RichText::new(at.to_string()).color(AMBER));
+                }
+                None => {
+                    ui.label(RichText::new("Live").color(GOOD));
+                }
+            }
+        });
+        if Some(stop) != shown {
+            self.past_sky = skies
+                .get(stop)
+                .map(|sky| (sky.taken_ms, Arc::new(sky.map())));
         }
     }
 

@@ -9,6 +9,7 @@ desktop monitor. Early work: the logic is ported, and the app is still a prototy
 | `crates/dishy-core` | Pure logic: decoding, buckets, rules. No I/O |
 | `crates/dishy-device` | Protobuf and gRPC-web client for the dish and router |
 | `crates/dishy-app` | The desktop app |
+| `crates/dishy-recorder` | The history kept in the background |
 | `crates/dishy-cloud` | The user's own Starlink account |
 | `crates/dishy-signin` | The Starlink sign-in window, a separate short-lived process |
 | `crates/dishy-probe` | Answers the validator's questions ([PROTOCOL.md](PROTOCOL.md)) |
@@ -25,8 +26,7 @@ cargo run --release -p dishy-app
 
 That shows bundled samples until you sign in to Starlink, then your own dish as your
 account sees it: live readings, outages, alignment, your plan and its data use. It works
-from anywhere, reads the dish every five seconds while its window is showing, and
-forgets the login when it closes. The sign-in button needs `cargo build --release` first, which builds
+from anywhere and reads the dish every five seconds while its window is showing. The sign-in button needs `cargo build --release` first, which builds
 its helper beside the app.
 
 Add `-- --dish` to read your own dish over your home network every five seconds, with
@@ -38,6 +38,18 @@ cargo run --release -p dishy-app -- --self-test .
 ```
 
 That checks recording and the 3D view on your own system, and saves a screenshot.
+
+### History
+
+Once you are signed in, a second copy of the app keeps history in the background, with
+no window or icon. The system starts it when you log in to your computer. It reads your
+dish through your account every five minutes, which loses nothing because the dish
+remembers fifteen, and its obstruction map every hour. The History page shows how it is
+doing and turns it off. macOS and Linux only for now.
+
+Your login is kept encrypted, with its key in the system's keychain. Signing out deletes
+it, stops the recorder and keeps the history. Both live in `~/Library/Application
+Support/dishylink-rs` on macOS and `~/.local/share/dishylink-rs` on Linux.
 
 What is done and what is next: [ROADMAP.md](ROADMAP.md).
 

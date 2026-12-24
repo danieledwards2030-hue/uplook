@@ -1,4 +1,4 @@
-use crate::Session;
+use crate::{Session, Vault};
 use dishy_device::{GrpcWebError, Schema, grpc_web};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -117,6 +117,8 @@ type Reply = Response<ureq::Body>;
 
 pub struct Account {
     session: Session,
+    /// Where the login is kept, for every process that uses it.
+    vault: Option<Vault>,
     minted: Option<Instant>,
     schema: Schema,
     http: ureq::Agent,
@@ -158,6 +160,7 @@ impl Account {
             .into();
         Self {
             session,
+            vault: None,
             minted: None,
             schema: Schema::bundled(),
             http,
@@ -166,15 +169,34 @@ impl Account {
         }
     }
 
-    /// The session as Starlink last issued it, for a host that stores it.
-    pub fn session(&self) -> &Session {
-        &self.session
+    /// Share the login with other processes through the vault. Starlink may replace it
+    /// on any refresh, so only one may refresh at a time and the rest take the result.
+    pub fn sharing(mut self, vault: Option<Vault>) -> Self {
+        self.vault = vault;
+        self
     }
 
     fn mint(&mut self, force: bool) -> Result<(), CloudError> {
         if !force && self.minted.is_some_and(|at| at.elapsed() < TOKEN_FOR) {
             return Ok(());
         }
+        // Held to the end, so that nobody else refreshes meanwhile.
+        let _turn = match &self.vault {
+            None => None,
+            Some(vault) => {
+                let turn = vault.take_turn().map_err(CloudError::Unreachable)?;
+                // Gone means signed out, here or by another process.
+                let kept = vault.load().ok_or(CloudError::SignedOut)?;
+                if kept != self.session {
+                    self.session = kept;
+                    if vault.age().is_some_and(|age| age < TOKEN_FOR) {
+                        self.minted = Some(Instant::now());
+                        return Ok(());
+                    }
+                }
+                Some(turn)
+            }
+        };
         let request = || {
             self.http
                 .get(&self.auth_url)
@@ -189,6 +211,10 @@ impl Account {
         self.session
             .merge(lines.iter().map(String::as_str), chrono::Utc::now());
         self.minted = Some(Instant::now());
+        // Not kept is not lost: this process still holds it.
+        if let Some(vault) = &self.vault {
+            let _ = vault.save(&self.session);
+        }
         Ok(())
     }
 

@@ -1,13 +1,15 @@
 use crate::account::AccountFeed;
 use crate::feed::{self, Shared, Source};
+use crate::history::History;
+use crate::login::{self, Outcome};
 use crate::look::{AMBER, CRITICAL, GOOD, MUTED, RAISED, SURFACE, dot, duration, time_since};
 use crate::overview::Overview;
 use crate::plan::Plan;
 use crate::selftest::{Failures, SelfTest};
 use crate::sky::Sky;
 use crate::{dish, events};
-use dishy_cloud::signin::{self, Outcome};
-use dishy_core::telemetry::{OutageEvent, TelemetrySample};
+use dishy_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
+use dishy_recorder::SkySnapshot;
 use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -23,11 +25,14 @@ pub struct Shown {
     pub events: Arc<Vec<OutageEvent>>,
     pub status: Value,
     pub map: Option<Arc<Value>>,
+    /// Hourly copies of the map, oldest first.
+    pub skies: Arc<Vec<SkySnapshot>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    History,
     Events,
     Dish,
     Plan,
@@ -38,6 +43,7 @@ pub struct App {
     sky: Result<Sky, String>,
     page: Page,
     overview: Overview,
+    history: History,
     plan: Plan,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
@@ -63,12 +69,18 @@ impl App {
         let wake = move || ctx.request_repaint();
         let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
         Ok(Self {
-            shared: feed::start(source, wake),
+            shared: feed::start(source, wake.clone()),
             sky: Sky::new(gl),
             page: Page::Overview,
             overview: Overview::default(),
+            history: History::default(),
             plan: Plan::default(),
-            signing_in: None,
+            // Neither the samples nor the self-test should wait on a login.
+            signing_in: if test_folder.is_none() {
+                login::resume(wake.clone())
+            } else {
+                None
+            },
             account: None,
             account_error: None,
             source,
@@ -116,11 +128,12 @@ impl App {
                 } else if self.account.is_some() {
                     if ui.button("Sign out").clicked() {
                         self.account = None;
+                        login::sign_out();
                     }
                 } else if ui.button("Sign in to Starlink").clicked() {
                     self.account_error = None;
                     let ctx = ui.ctx().clone();
-                    self.signing_in = Some(signin::start(move || ctx.request_repaint()));
+                    self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
                 }
             });
         });
@@ -228,14 +241,30 @@ fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
     ui.ctx().request_repaint_after_secs(20.0);
 }
 
+/// The recorder's events, with the dish's own fresher word on any it still lists.
+fn with_past(past: &[OutageEvent], live: &Arc<Vec<OutageEvent>>) -> Arc<Vec<OutageEvent>> {
+    let listed = |event: &OutageEvent| {
+        live.iter().any(|now| {
+            now.start_ms as i64 == event.start_ms as i64
+                && canonical_cause(&now.cause) == canonical_cause(&event.cause)
+        })
+    };
+    let mut gone = past.iter().filter(|event| !listed(event)).peekable();
+    if gone.peek().is_none() {
+        return live.clone();
+    }
+    Arc::new(gone.chain(live.iter()).cloned().collect())
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(outcome) = self.signing_in.as_ref().and_then(|o| o.try_recv().ok()) {
             self.signing_in = None;
             match outcome {
-                Ok(Some(session)) => {
+                Ok(Some(mut login)) => {
+                    self.account_error = login.problem.take();
                     let ctx = ctx.clone();
-                    self.account = Some(AccountFeed::start(session, move || ctx.request_repaint()));
+                    self.account = Some(AccountFeed::start(login, move || ctx.request_repaint()));
                 }
                 // The window was closed.
                 Ok(None) => {}
@@ -248,6 +277,7 @@ impl eframe::App for App {
             .is_some_and(|account| account.overview().signed_out)
         {
             self.account = None;
+            login::sign_out();
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
@@ -265,15 +295,21 @@ impl eframe::App for App {
             .account_shown()
             .map_or(&self.shared, |account| &account.live)
             .clone();
-        let shown = {
+        let mut shown = {
             let live = shared.read();
             Shown {
                 samples: live.samples.clone(),
                 events: live.events.clone(),
                 status: live.status.clone(),
                 map: live.obstruction.clone(),
+                skies: Arc::default(),
             }
         };
+        if let Some(account) = self.account_shown() {
+            let overview = account.overview();
+            shown.skies = overview.skies.clone();
+            shown.events = with_past(&overview.past_events, &shown.events);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             self.header(ui);
             if let Some(account) = &self.account {
@@ -282,6 +318,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 for (page, name) in [
                     (Page::Overview, "Overview"),
+                    (Page::History, "History"),
                     (Page::Events, "Events"),
                     (Page::Dish, "Dish"),
                     (Page::Plan, "Plan"),
@@ -292,6 +329,10 @@ impl eframe::App for App {
             ui.add_space(8.0);
             match self.page {
                 Page::Overview => self.overview.show(ui, &shown, &mut self.sky),
+                Page::History => {
+                    let dish = self.account.as_ref().and_then(AccountFeed::dish);
+                    self.history.show(ui, dish.as_deref());
+                }
                 Page::Events => events::show(ui, &shown),
                 Page::Dish => dish::show(ui, &shown),
                 Page::Plan => self.plan_page(ui),

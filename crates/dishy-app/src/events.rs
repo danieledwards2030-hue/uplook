@@ -77,8 +77,8 @@ fn log(ui: &mut egui::Ui, events: &[OutageEvent]) {
     };
     ui.label(
         RichText::new(format!(
-            "{} {noun} lasting {} in all, since {}. The dish keeps this log itself and \
-             drops old entries.",
+            "{} {noun} lasting {} in all, since {}. Older ones are missing where nothing was \
+             recording.",
             outages.len(),
             duration(lost),
             local(since).format("%b %-d, %H:%M")
@@ -94,7 +94,7 @@ fn log(ui: &mut egui::Ui, events: &[OutageEvent]) {
     }
 }
 
-fn local(at_ms: f64) -> DateTime<Local> {
+pub fn local(at_ms: f64) -> DateTime<Local> {
     DateTime::from_timestamp_millis(at_ms as i64)
         .unwrap_or_default()
         .into()

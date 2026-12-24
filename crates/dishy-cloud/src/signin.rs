@@ -3,7 +3,6 @@
 use crate::Session;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
 
 /// `Ok(None)` when the user closed the window.
 pub type Outcome = Result<Option<Session>, String>;
@@ -30,13 +29,4 @@ pub fn run() -> Outcome {
         Some(1) => Ok(None),
         _ => Err("the sign-in window stopped unexpectedly".into()),
     }
-}
-
-pub fn start(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
-    let (send, outcome) = channel();
-    std::thread::spawn(move || {
-        let _ = send.send(run());
-        wake();
-    });
-    outcome
 }

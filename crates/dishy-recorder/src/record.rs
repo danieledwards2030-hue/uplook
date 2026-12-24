@@ -1,0 +1,239 @@
+use crate::store::Store;
+use crate::{autostart, now_ms};
+use dishy_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, vault};
+use dishy_core::telemetry::{
+    RouterReadings, TelemetryAccumulator, decode_history_window, decode_outage_events,
+};
+use dishy_core::{energy_buckets, latency_buckets};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+/// The dish holds fifteen minutes, so this loses nothing and leaves room for two
+/// failures. Do not shorten it.
+const READ_EVERY_MS: f64 = 5.0 * 60_000.0;
+const RETRY_AFTER_MS: f64 = 60_000.0;
+/// Usually final, but one stray refusal must not end the recording for good.
+const SIGNED_OUT_RETRY_MS: f64 = 30.0 * 60_000.0;
+const SKY_EVERY_MS: f64 = 3_600_000.0;
+/// A dish that has been quiet for longer is not asked.
+const REPORTED_WITHIN_MS: f64 = 3_600_000.0;
+const HELD_MS: f64 = 30.0 * 60_000.0;
+/// Short, and measured against the clock, so that waking from sleep is noticed.
+const LOOK_EVERY: Duration = Duration::from_secs(15);
+
+/// Tells the system to start the recorder again.
+const RESTART: u8 = 3;
+const LAST_READ: &str = "last read";
+const PROBLEM: &str = "problem";
+
+/// Points the app at a stand-in for Starlink on this machine.
+const STAND_IN_PORT: &str = "DISHY_ACCOUNT_PORT";
+
+pub fn account(session: Session, vault: Option<Vault>) -> Account {
+    let account = match std::env::var(STAND_IN_PORT).map(|port| port.parse()) {
+        Ok(Ok(port)) => Account::against_local(session, port),
+        _ => Account::new(session),
+    };
+    account.sharing(vault)
+}
+
+/// How the recorder is doing, as it last wrote it down.
+#[derive(Clone, Default)]
+pub struct Report {
+    pub last_read_ms: Option<f64>,
+    pub problem: Option<String>,
+}
+
+impl Report {
+    pub fn read(store: &Store) -> Self {
+        let noted = |name| store.noted(name).ok().flatten();
+        Self {
+            last_read_ms: noted(LAST_READ).and_then(|text| text.parse().ok()),
+            problem: noted(PROBLEM).filter(|text| !text.is_empty()),
+        }
+    }
+}
+
+enum Problem {
+    SignedOut,
+    Other(String),
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignedOut => CloudError::SignedOut.fmt(f),
+            Self::Other(what) => f.write_str(what),
+        }
+    }
+}
+
+impl From<CloudError> for Problem {
+    fn from(error: CloudError) -> Self {
+        match error {
+            CloudError::SignedOut => Self::SignedOut,
+            // A device's refusal can quote its id.
+            CloudError::Device(_) => Self::Other("Your dish did not answer".into()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Problem {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Other(format!("History could not be saved: {error}"))
+    }
+}
+
+fn claim(folder: &Path) -> Option<File> {
+    let lock = File::create(folder.join("recorder.lock")).ok()?;
+    lock.try_lock().ok().map(|()| lock)
+}
+
+/// The app holds the claim for an instant whenever it looks whether this runs.
+fn claim_patiently(folder: &Path) -> Option<File> {
+    (0..5).find_map(|_| {
+        claim(folder).or_else(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            None
+        })
+    })
+}
+
+pub fn is_running(folder: &Path) -> bool {
+    claim(folder).is_none()
+}
+
+fn built_at(app: &Path) -> Option<SystemTime> {
+    fs::metadata(app).ok()?.modified().ok()
+}
+
+/// Records until told to stop. Returns the exit code.
+pub fn run() -> Result<u8, String> {
+    let folder = crate::folder()?;
+    // Two would only ask twice.
+    let Some(_claim) = claim_patiently(&folder) else {
+        return Ok(0);
+    };
+    let app = std::env::current_exe().map_err(|error| error.to_string())?;
+    let started_as = built_at(&app);
+    let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
+    let mut recorder = None;
+    let mut held = HashMap::new();
+    let mut next_ms = Report::read(&store)
+        .last_read_ms
+        .map_or(0.0, |last| last + READ_EVERY_MS);
+    loop {
+        if autostart::is_off(&folder) || !vault::holds_login(&folder) {
+            return Ok(0);
+        }
+        let built = built_at(&app);
+        let settled = built
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > LOOK_EVERY);
+        if built != started_as && settled {
+            return Ok(RESTART);
+        }
+        let now = now_ms();
+        // A clock set back must not stop recording.
+        if now >= next_ms || next_ms - now > READ_EVERY_MS {
+            let account = match &mut recorder {
+                Some(account) => account,
+                None => {
+                    // Refused or not there: asking again would nag. The app will.
+                    let opened = Vault::open(&folder).and_then(|vault| {
+                        let session = vault.load().ok_or("the saved login could not be read")?;
+                        Ok((session, vault))
+                    });
+                    match opened {
+                        Ok((session, vault)) => recorder.insert(account(session, Some(vault))),
+                        Err(error) => {
+                            let _ = store.note(PROBLEM, &error);
+                            return Ok(0);
+                        }
+                    }
+                }
+            };
+            let outcome = read(account, &mut store, &mut held);
+            let problem = outcome
+                .as_ref()
+                .err()
+                .map_or(String::new(), Problem::to_string);
+            let _ = store.note(PROBLEM, &problem);
+            if outcome.is_ok() {
+                let _ = store.note(LAST_READ, &now.to_string());
+            }
+            next_ms = now
+                + match outcome {
+                    Ok(()) => READ_EVERY_MS,
+                    Err(Problem::SignedOut) => SIGNED_OUT_RETRY_MS,
+                    Err(Problem::Other(_)) => RETRY_AFTER_MS,
+                };
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
+}
+
+fn read(
+    account: &mut Account,
+    store: &mut Store,
+    held: &mut HashMap<String, TelemetryAccumulator>,
+) -> Result<(), Problem> {
+    let now = now_ms();
+    let mut dishes = account.devices()?;
+    dishes.retain(|device| {
+        device.kind == DeviceKind::Dish && now - device.reported_ms < REPORTED_WITHIN_MS
+    });
+    let mut outcome = Err(Problem::Other(
+        "No dish on your account has reported in the last hour".into(),
+    ));
+    for dish in &dishes {
+        let read = read_dish(account, store, held, &dish.id);
+        // One dish answering is recording. Another's trouble must not hide it.
+        if read.is_ok() || outcome.is_err() {
+            outcome = read;
+        }
+    }
+    outcome
+}
+
+fn read_dish(
+    account: &mut Account,
+    store: &mut Store,
+    held: &mut HashMap<String, TelemetryAccumulator>,
+    dish: &str,
+) -> Result<(), Problem> {
+    let history = account.read(dish, Read::DishHistory)?;
+    let now = now_ms();
+    if !held.contains_key(dish) {
+        // What was kept before a restart, so that a minute cut in two is still whole.
+        let mut before = TelemetryAccumulator::new(HELD_MS);
+        before.seed(&store.samples(dish, now - HELD_MS)?);
+        held.insert(dish.to_owned(), before);
+    }
+    let held = held.get_mut(dish).expect("it was just put there");
+    let fresh = held.ingest(
+        decode_history_window(&history, now),
+        RouterReadings::default(),
+    );
+    let events = decode_outage_events(&history).unwrap_or_default();
+    // Every minute that gained a sample, counted whole.
+    let from = fresh.first().map_or(f64::MAX, |first| {
+        (first.timestamp_ms / 60_000.0).floor() * 60_000.0
+    });
+    let all = held.samples();
+    let touched = &all[all.partition_point(|sample| sample.timestamp_ms < from)..];
+    let energy = energy_buckets::fold_samples_to_minutes(touched);
+    let latency = latency_buckets::fold_samples_to_minutes(touched);
+    store.record(dish, &fresh, &energy, &latency, &events)?;
+
+    let newest = store.newest_sky_ms(dish)?;
+    if newest.is_none_or(|taken| now - taken >= SKY_EVERY_MS)
+        && let Ok(map) = account.read(dish, Read::ObstructionMap)
+    {
+        store.add_sky(dish, &map)?;
+    }
+    Ok(())
+}

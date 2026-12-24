@@ -7,6 +7,8 @@ mod charts;
 mod dish;
 mod events;
 mod feed;
+mod history;
+mod login;
 mod look;
 mod overview;
 mod plan;
@@ -14,20 +16,25 @@ mod selftest;
 mod sky;
 mod text;
 
+use dishy_recorder::autostart;
 use eframe::egui;
+use std::process::ExitCode;
 
-const USAGE: &str = "dishy-app [--dish] [--self-test <folder>]
+const USAGE: &str = "dishy-app [--dish] [--record] [--self-test <folder>]
 
   --dish                poll your dish; without it, samples show until you sign in
+  --record              no window: keep history through your account, as the system
+                        does in the background once you have signed in
   --self-test <folder>  check the riskiest parts, save a screenshot, exit";
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut source = feed::Source::Demo;
     let mut test_folder = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dish" => source = feed::Source::Dish,
+            autostart::ARGUMENT => return Ok(dishy_recorder::run()?.into()),
             "--self-test" => test_folder = Some(args.next().ok_or(USAGE)?.into()),
             _ => return Err(USAGE.into()),
         }
@@ -53,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, source, test_folder, seen)?))),
     )?;
     match failures.count() {
-        0 => Ok(()),
+        0 => Ok(ExitCode::SUCCESS),
         count => Err(format!("{count} self-test checks failed").into()),
     }
 }

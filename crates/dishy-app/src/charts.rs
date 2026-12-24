@@ -3,7 +3,7 @@
 use crate::look::{CRITICAL, MUTED, Metric, dot};
 use dishy_core::telemetry::{EventKind, OutageEvent, TelemetrySample, outage_event_kind};
 use eframe::egui::{self, RichText};
-use egui_plot::{Line, Plot, PlotPoints, Span};
+use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_spacer};
 
 /// About as many as a chart is wide. More would only overlap.
 const MOST_POINTS: f64 = 720.0;
@@ -158,4 +158,20 @@ impl Chart<'_> {
                 }
             });
     }
+}
+
+/// Round steps, about four to the chart, so that every line is worth a label.
+pub fn round_steps() -> impl Fn(GridInput) -> Vec<GridMark> {
+    uniform_grid_spacer(|input| {
+        let rough = (input.bounds.1 - input.bounds.0).max(1e-6) / 4.0;
+        let power = 10f64.powf(rough.log10().floor());
+        let steps = [1.0, 2.0, 5.0, 10.0].map(|n| n * power);
+        let step = steps.into_iter().find(|s| *s >= rough).unwrap_or(rough);
+        [step, step * 10.0, step * 100.0]
+    })
+}
+
+/// Without the noise of binary fractions.
+pub fn plain(value: f64) -> String {
+    format!("{}", (value * 1e4).round() / 1e4)
 }

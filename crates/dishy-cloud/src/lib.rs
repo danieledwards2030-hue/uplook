@@ -4,8 +4,10 @@
 mod account;
 mod session;
 pub mod signin;
+pub mod vault;
 
 pub use account::{
     Account, CloudError, Device, DeviceKind, Read, ServiceLine, main_router, number,
 };
 pub use session::Session;
+pub use vault::Vault;

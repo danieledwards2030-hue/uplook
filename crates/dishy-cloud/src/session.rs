@@ -17,6 +17,10 @@ impl Session {
         session
     }
 
+    pub(crate) fn pairs(&self) -> &[(String, String)] {
+        &self.0
+    }
+
     pub fn cookie_count(&self) -> usize {
         self.0.len()
     }

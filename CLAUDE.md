@@ -6,14 +6,17 @@ Rust/egui rewrite of Dishylink. The original TypeScript app is the reference.
 - NEVER send the router `get_ping` (field 1009), at any cadence: in the original
   project's trials it was followed by watchdog reboots. `dishy-device` refuses it;
   keep it that way.
-- Never add a poll against the dish or router. Reuse replies already fetched. One is
-  approved: through the account, only while the window is showing, the dish's history
-  every five seconds and its status every minute.
+- Never add a poll against the dish or router. Reuse replies already fetched. Two are
+  approved, both through the account and of the dish only. While the window is showing:
+  its history every five seconds and its status every minute. In the background: its
+  history every five minutes and its obstruction map every hour.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account
 - The session is a live login: never print, log or commit it, and send it only to
   Starlink. `dishy-cloud` follows no redirects for that reason.
+- On disk it lives only in `dishy-cloud`'s `Vault`, encrypted. Every process refreshes it
+  through there, one at a time, because Starlink may replace it on any refresh.
 - `dishy-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for. Do not add a general "send any request".
 
