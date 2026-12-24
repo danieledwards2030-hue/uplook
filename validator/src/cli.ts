@@ -6,10 +6,10 @@ import { UNCOVERED } from "./ops.ts";
 import { referencePath, VALIDATOR_DIR } from "./paths.ts";
 import { run, unaccountedExports, type RunResult } from "./run.ts";
 
-const USAGE = `Compares dishy-probe with the original app. See README.md.
+const USAGE = `Compares uplook-probe with the original app. See README.md.
 
   npm start -- [options]
-  --probe <command>      the probe to check (default ../target/release/dishy-probe; also DISHY_PROBE)
+  --probe <command>      the probe to check (default ../target/release/uplook-probe; also UPLOOK_PROBE)
   --reference <path>     the original app (default .reference; also DISHYLINK_REFERENCE)
   --only <op,...>        only ops starting with these, such as telemetry. or live.getStatus
   --seed <text>          repeat the random cases of an earlier run
@@ -43,12 +43,12 @@ const cannotRun = (why: string): never => {
 export const splitCommand = (text: string): string[] =>
   (text.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((part) => part.replace(/^(["'])(.*)\1$/, "$2"));
 
-const probe = splitCommand(values.probe ?? process.env.DISHY_PROBE ?? "../target/release/dishy-probe");
+const probe = splitCommand(values.probe ?? process.env.UPLOOK_PROBE ?? "../target/release/uplook-probe");
 if (probe.length === 0) cannotRun("--probe is empty");
 if (probe[0].includes("/")) {
   probe[0] = resolve(VALIDATOR_DIR, probe[0]);
   if (!existsSync(probe[0]))
-    cannotRun(`No probe at ${probe[0]}. Build it with "cargo build --release -p dishy-probe", or pass --probe.`);
+    cannotRun(`No probe at ${probe[0]}. Build it with "cargo build --release -p uplook-probe", or pass --probe.`);
 }
 const reference = referencePath(values.reference);
 const seed = values.seed ?? Date.now().toString(36);

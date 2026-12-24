@@ -11,7 +11,7 @@ not a branch that contains it, and not to understand a difference either. That
 holds for people and for agents, in any checkout. The validator is worth something
 only while it is an independent reading of the original: work from the original app,
 [PROTOCOL.md](../PROTOCOL.md) and the recorded fixtures. The Rust side is a built
-`dishy-probe` that takes inputs and gives answers, and nothing more.
+`uplook-probe` that takes inputs and gives answers, and nothing more.
 
 - Someone who has read `crates/` does not change this directory.
 - A difference is settled by running the original. If the validator misreads the
@@ -24,12 +24,12 @@ only while it is an independent reading of the original: work from the original 
 ```sh
 npm install
 npm run reference      # once: fetches the original at the pinned commit
-npm start              # checks ../target/release/dishy-probe
+npm start              # checks ../target/release/uplook-probe
 ```
 
 | Option | |
 | :-- | :-- |
-| `--probe "<command>"` | another probe; also `DISHY_PROBE`. Paths are relative to `validator/` |
+| `--probe "<command>"` | another probe; also `UPLOOK_PROBE`. Paths are relative to `validator/` |
 | `--reference <path>` | another checkout of the original; also `DISHYLINK_REFERENCE` |
 | `--only telemetry.,live.getStatus` | ops starting with any of these; end with `$` for an exact name |
 | `--seed <text>` | repeat a run's random cases. Every run prints its seed |

@@ -1,5 +1,5 @@
 {
-  "name": "dishylink-validator",
+  "name": "uplook-validator",
   "private": true,
   "type": "module",
   "description": "Compares the Rust rewrite with the original Dishylink, input by input.",
