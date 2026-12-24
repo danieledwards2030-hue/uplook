@@ -12,7 +12,7 @@ import {
   type JsonValue,
   type Registry,
 } from "@bufbuild/protobuf";
-import { FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
+import { FeatureSet_FieldPresence, FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
 import type { Wire } from "./codec.ts";
 import { FORBIDDEN_FIELD } from "./ops.ts";
 import type { Rng } from "./rng.ts";
@@ -37,13 +37,18 @@ export class Schema {
     return toBinary(type, fromJson(type, json as JsonValue, { registry: this.registry }));
   }
 
-  /** What an encoded request says, for comparing two whose fields may be in
-   *  different orders. The size after re-encoding also gives away anything the
-   *  JSON leaves out: unknown fields, or defaults that were written explicitly. */
+  /** What an encoded request says, for comparing two that may have used the
+   *  freedom protobuf leaves an encoder. `size` is that of the original library's
+   *  own encoding of it; `odd` lists what the JSON leaves out. */
   describeRequest(body: Uint8Array): Wire {
     const message = fromBinary(this.request, body);
     const json = toJson(this.request, message, { registry: this.registry });
-    return { json: json as Wire, length: body.length, size: toBinary(this.request, message).length };
+    return { json: json as Wire, size: toBinary(this.request, message).length, odd: oddities(this.request, body) };
+  }
+
+  /** The same request, encoded in another way protobuf allows. */
+  reworded(body: Uint8Array): Uint8Array {
+    return reworded(this.request, body);
   }
 
   /** Random proto3 JSON for a message, touching every kind of field it has. */
@@ -134,18 +139,118 @@ function scalarJson(type: number, rng: Rng): unknown {
   }
 }
 
+interface WireField {
+  number: number;
+  wireType: number;
+  /** The value: without the length in front, where it has one. */
+  value: Uint8Array;
+}
+
+function varintAt(body: Uint8Array, start: number): { value: number; end: number } {
+  let value = 0;
+  for (let at = start, scale = 1; at < body.length && at < start + 10; at++, scale *= 128) {
+    value += (body[at] & 0x7f) * scale;
+    if (body[at] < 0x80) return { value, end: at + 1 };
+  }
+  throw new Error("ends inside a number");
+}
+
+function fieldsOf(body: Uint8Array): WireField[] {
+  const fields: WireField[] = [];
+  for (let at = 0; at < body.length; ) {
+    const tag = varintAt(body, at);
+    const [number, wireType] = [Math.floor(tag.value / 8), tag.value % 8];
+    let [from, to] = [tag.end, tag.end];
+    if (wireType === 0) to = varintAt(body, from).end;
+    else if (wireType === 1) to += 8;
+    else if (wireType === 5) to += 4;
+    else if (wireType === 2) {
+      const length = varintAt(body, from);
+      [from, to] = [length.end, length.end + length.value];
+    } else throw new Error(`wire type ${wireType}`);
+    if (to > body.length) throw new Error("ends inside a field");
+    fields.push({ number, wireType, value: body.subarray(from, to) });
+    at = to;
+  }
+  return fields;
+}
+
+function varintBytes(value: number): number[] {
+  const out: number[] = [];
+  for (; value > 0x7f; value = Math.floor(value / 128)) out.push((value % 128) | 0x80);
+  return [...out, value];
+}
+
+const written = ({ number, wireType, value }: WireField): Uint8Array =>
+  Buffer.concat([Uint8Array.from([...varintBytes(number * 8 + wireType), ...(wireType === 2 ? varintBytes(value.length) : [])]), value]);
+
+/** Zero in any scalar type, or empty. Minus zero is neither. */
+const isDefault = ({ wireType, value }: WireField): boolean => value.every((byte) => (wireType === 0 ? byte & 0x7f : byte) === 0) && (wireType !== 2 || value.length === 0);
+
+/**
+ * What an encoder should not have written, though decoding hides it: fields the
+ * schema lacks, one value given twice, and defaults written out where only
+ * leaving them out is allowed.
+ *
+ * Not listed, because a reader must accept either: the order of fields, whether a
+ * map entry spells out a default key or value, and whether numbers are packed.
+ */
+function oddities(type: DescMessage, body: Uint8Array, path = "", out: string[] = []): string[] {
+  const seen = new Set<string>();
+  const once = (name: string, where: string) => {
+    if (seen.has(name)) out.push(`${where}: given twice`);
+    seen.add(name);
+  };
+  for (const wire of fieldsOf(body)) {
+    const field = type.fields.find((candidate) => candidate.number === wire.number);
+    if (!field) {
+      out.push(`${path}#${wire.number}: not in the schema`);
+      continue;
+    }
+    const where = `${path}${field.jsonName}`;
+    if (field.fieldKind === "map") {
+      const parts = fieldsOf(wire.value);
+      for (const part of parts) if (part.number > 2) out.push(`${where} entry #${part.number}: not in the schema`);
+      for (const number of [1, 2]) if (parts.filter((part) => part.number === number).length > 1) out.push(`${where} entry #${number}: given twice`);
+      const key = parts.find((part) => part.number === 1);
+      once(`${field.number} ${key && !isDefault(key) ? Buffer.from(key.value).toString("hex") : ""}`, `${where} key`);
+      if (field.mapKind === "message") for (const part of parts) if (part.number === 2) oddities(field.message, part.value, `${where}{}.`, out);
+    } else if (field.fieldKind === "list") {
+      if (field.listKind === "message") oddities(field.message, wire.value, `${where}[].`, out);
+      else if (wire.wireType === 2 && wire.value.length === 0 && field.packed) out.push(`${where}: empty list written out`);
+    } else {
+      once(field.oneof ? `oneof ${field.oneof.name}` : String(field.number), where);
+      if (field.fieldKind === "message") oddities(field.message, wire.value, `${where}.`, out);
+      else if (field.presence === FeatureSet_FieldPresence.IMPLICIT && isDefault(wire)) out.push(`${where}: default written out`);
+    }
+  }
+  // Fields may come in any order, and so may these.
+  return path === "" ? out.sort() : out;
+}
+
+function reworded(type: DescMessage, body: Uint8Array): Uint8Array {
+  const fields = fieldsOf(body).map((wire): WireField => {
+    const field = type.fields.find((candidate) => candidate.number === wire.number);
+    if (field?.fieldKind === "map") {
+      const parts = fieldsOf(wire.value)
+        .map((part) => (part.number === 2 && field.mapKind === "message" ? { ...part, value: reworded(field.message, part.value) } : part))
+        .filter((part) => !isDefault(part));
+      return { ...wire, value: Buffer.concat(parts.reverse().map(written)) };
+    }
+    const message = field?.fieldKind === "message" || (field?.fieldKind === "list" && field.listKind === "message") ? field.message : null;
+    return message ? { ...wire, value: reworded(message, wire.value) } : wire;
+  });
+  // Last field first; repeated ones keep their order among themselves.
+  return new Uint8Array(Buffer.concat(fields.sort((a, b) => b.number - a.number).map(written)));
+}
+
 /** Fields of every wire type that no version of the schema has, as a newer
  *  device's reply might carry. */
 export function unknownFields(): Uint8Array {
-  const varint = (value: number): number[] => {
-    const out: number[] = [];
-    for (; value > 0x7f; value = Math.floor(value / 128)) out.push((value % 128) | 0x80);
-    return [...out, value];
-  };
-  const tag = (field: number, wireType: number) => varint(field * 8 + wireType);
+  const tag = (field: number, wireType: number) => varintBytes(field * 8 + wireType);
   return Uint8Array.from([
     ...tag(19_001, 2), 3, 1, 2, 3,
-    ...tag(19_002, 0), ...varint(300),
+    ...tag(19_002, 0), ...varintBytes(300),
     ...tag(19_003, 5), 1, 2, 3, 4,
     ...tag(19_004, 1), 1, 2, 3, 4, 5, 6, 7, 8,
   ]);

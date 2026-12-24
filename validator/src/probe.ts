@@ -7,13 +7,14 @@ import type { Outcome, Request } from "./codec.ts";
 import { ANSWER_MUTATIONS, Mutator } from "./mutations.ts";
 import { loadOracle } from "./oracle.ts";
 import { referencePath } from "./paths.ts";
+import { Schema } from "./schema.ts";
 
 const { values } = parseArgs({
   options: { reference: { type: "string" }, mutate: { type: "string" }, log: { type: "string" } },
 });
 if (values.mutate && !(values.mutate in ANSWER_MUTATIONS)) throw new Error(`no mutation called ${values.mutate}`);
-const mutator = values.mutate ? new Mutator(values.mutate, values.log) : null;
 const oracle = await loadOracle(referencePath(values.reference));
+const mutator = values.mutate ? new Mutator(values.mutate, values.log, new Schema(oracle.protoset)) : null;
 
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, op, args } = JSON.parse(line) as Request;

@@ -4,7 +4,7 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { ANSWER_MUTATIONS, BEHAVIOUR_MUTATIONS, SOURCE_MUTATIONS } from "./mutations.ts";
+import { ANSWER_MUTATIONS, BEHAVIOUR_MUTATIONS, HARMLESS_MUTATIONS, SOURCE_MUTATIONS } from "./mutations.ts";
 import { referencePath, VALIDATOR_DIR } from "./paths.ts";
 import { run, tsxArguments, type RunOptions, type RunResult } from "./run.ts";
 
@@ -57,6 +57,10 @@ for (const [index, name] of Object.keys(ANSWER_MUTATIONS).entries()) {
   else if (BEHAVIOUR_MUTATIONS.has(name)) say(sum(result, "fail") > 400, name, `${sum(result, "fail")} fail`);
   else {
     const spoiled = Map.groupBy(readFileSync(log, "utf8").split("\n").filter(Boolean), (op) => op);
+    if (HARMLESS_MUTATIONS.has(name)) {
+      say(spoiled.size > 0 && sum(result, "fail") === 0, name, `${sum(result, "fail")} of ${[...spoiled.values()].flat().length} reported, as it should be`);
+      continue;
+    }
     const missed = [...spoiled].filter(([op, times]) => result.ops[op].fail !== times.length).map(([op, times]) => `${op} ${result.ops[op].fail}/${times.length}`);
     const count = [...spoiled.values()].reduce((total, times) => total + times.length, 0);
     say(count > 0 && missed.length === 0 && sum(result, "fail") === count, name, `${sum(result, "fail")} of ${count} found, over ${spoiled.size} ops${missed.length ? `; short: ${missed.slice(0, 4).join(", ")}` : ""}`);

@@ -92,7 +92,7 @@ The narrowest reading was taken each time:
 | Errors | `grpcStatus` is compared as `err.grpcStatus`; one side having it and the other not is a difference. A failure whose text lacks the original's catalog key is only counted |
 | `httpStatus` | The original also sets it on replies that are not gRPC. The protocol has no place for it, so it is not compared |
 | `core/i18n/locale.ts` | Module name `locale` |
-| `encodeRequest` | Both are decoded and compared as JSON, with the size after re-encoding, which shows unknown fields and explicitly written defaults. `getPing` is never asked for |
+| `encodeRequest` | Both are decoded with the original's schema and compared as JSON, with the size after re-encoding. Choices a reader must accept are ignored: field order, a map entry that leaves out its default key or value, packed numbers. What decoding hides but an encoder should not write is a difference: unknown fields, a value given twice, a default written out in an ordinary field. The requests of `live.*` are compared the same way. `getPing` is never asked for |
 | `live.rawField` | Only 1009 is asked. It must fail and send nothing |
 
 ## Left out on purpose

@@ -6,6 +6,7 @@
 
 import { appendFileSync } from "node:fs";
 import type { Outcome, Wire } from "./codec.ts";
+import { topLevelFields, unknownFields, type Schema } from "./schema.ts";
 import { assertLoopback } from "./oracle.ts";
 import { FORBIDDEN_FIELD } from "./ops.ts";
 
@@ -40,8 +41,21 @@ const onValue =
     return result && { ok: result.changed };
   };
 
+/** Request.target_id, a plain string. */
+const TARGET_ID = 13;
+const TARGET_ID_TAG = [TARGET_ID * 8 + 2];
+
+const onRequest =
+  (change: (body: Uint8Array, schema: Schema) => Uint8Array | null) =>
+  (outcome: Outcome, op: string, schema: Schema): Outcome | null => {
+    if (op !== "device.encodeRequest" || "err" in outcome || !isTag(outcome.ok, "bytes")) return null;
+    const body = new Uint8Array(Buffer.from(outcome.ok.v as string, "base64"));
+    const next = change(body, schema);
+    return next && !Buffer.from(next).equals(body) ? { ok: { $: "bytes", v: Buffer.from(next).toString("base64") } } : null;
+  };
+
 /** Each returns the spoiled answer, or null where there is nothing to spoil. */
-export const ANSWER_MUTATIONS: Record<string, (outcome: Outcome) => Outcome | null> = {
+export const ANSWER_MUTATIONS: Record<string, (outcome: Outcome, op: string, schema: Schema) => Outcome | null> = {
   "whole number off by one": onValue((value, replace) => {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || !Number.isSafeInteger(value + 1)) return false;
     replace(value + 1);
@@ -107,6 +121,16 @@ export const ANSWER_MUTATIONS: Record<string, (outcome: Outcome) => Outcome | nu
     replace({ $: "bytes", v: Buffer.from(value.v as string, "base64").subarray(0, -1).toString("base64") });
     return true;
   }),
+  "request with fields nobody knows": onRequest((body) => Buffer.concat([body, unknownFields()])),
+  "request field sent twice": onRequest((body, schema) => {
+    // Only the last of the two counts, so what the request says stays the same.
+    const targetId = schema.encode(schema.request, { targetId: "x" });
+    const said = topLevelFields(body) ?? [];
+    return said.includes(TARGET_ID) ? Buffer.concat([targetId, body]) : null;
+  }),
+  "request with a default written out": onRequest((body) => (topLevelFields(body)?.includes(TARGET_ID) ? null : Buffer.concat([body, Uint8Array.from([...TARGET_ID_TAG, 0])]))),
+  // The one change that is not a fault: it must go unreported.
+  "request put another legal way": onRequest((body, schema) => schema.reworded(body)),
   "error swallowed": (outcome) => ("err" in outcome ? { ok: { $: "undefined" } } : null),
   "answer turned into an error": (outcome) => ("ok" in outcome ? { err: { kind: "error", message: "made up" } } : null),
   "gRPC status off by one": (outcome) =>
@@ -125,6 +149,9 @@ export const ANSWER_MUTATIONS: Record<string, (outcome: Outcome) => Outcome | nu
   "nothing ported": () => null,
 };
 
+/** Answers that differ and are still right. */
+export const HARMLESS_MUTATIONS = new Set(["request put another legal way"]);
+
 /** Those that are judged by something other than a count per op. */
 export const BEHAVIOUR_MUTATIONS = new Set([
   "every call sent twice",
@@ -141,6 +168,7 @@ export class Mutator {
     private readonly name: string,
     /** Where to note the op of each answer that was spoiled. */
     private readonly log: string | undefined,
+    private readonly schema: Schema,
   ) {}
 
   async apply(op: string, args: Wire[], outcome: Outcome | null): Promise<Outcome | null> {
@@ -162,7 +190,7 @@ export class Mutator {
         return outcome;
     }
     if (!outcome) return null;
-    const spoiled = ANSWER_MUTATIONS[this.name](outcome);
+    const spoiled = ANSWER_MUTATIONS[this.name](outcome, op, this.schema);
     if (spoiled && this.log) appendFileSync(this.log, `${op}\n`);
     return spoiled ?? outcome;
   }

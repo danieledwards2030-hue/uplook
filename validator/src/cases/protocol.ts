@@ -204,6 +204,9 @@ export function codecCases(c: Collector, schema: Schema, fixtures: Fixtures): vo
     [{ targetId: "Router-1", wifiSetConfig: { wifiConfig: { networks: [{ ipv4: "192.168.1.1/24", domain: "lan", basicServiceSets: [{ ssid: "Home", band: "RF_5GHZ", authWpa2: { password: "correct horse" } }] }], applyNetworks: true } } }],
     [{ targetId: "Router-1", wifiSetConfig: { wifiConfig: { meshConfigs: { "Router-2": { displayName: "Attic", auth: "MESH_AUTH_TRUSTED" } }, applyMeshConfigs: true } } }],
     [{ dishStow: { unstow: true } }],
+    // Map entries whose key, value or both are the default.
+    [{ wifiSetConfig: { wifiConfig: { boot: { countByReasonDelta: { "0": 0, "-1": 0, "5": 0, "7": -1, "2147483647": 1 } } } } }],
+    [{ wifiSetConfig: { wifiConfig: { meshConfigs: { "": {}, "Router-2": {} } } } }],
     // Refused by proto3 JSON.
     [{ noSuchField: 1 }],
     [{ dishStow: { unstow: "yes" } }],
