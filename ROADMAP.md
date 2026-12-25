@@ -40,10 +40,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | :-- | :-- |
 | Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; confirm on real hardware) |
 | Speeds by device over hours, not only while the page is open | To do |
-| Naming devices, and joining two records of one device | Done (narrow router rename with pre-read + single read-back, reversible per-dish join/undo; try on real hardware) |
+| Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + completeness guard + read-back check of other entries, reversible per-dish join/undo; verified against fake Starlink, try on real hardware) |
 | Data use by device this month | In progress (recorder reads main client list only; confirm on real hardware when devices are connected) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
-| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + read-back confirm, host-device lock, per-dish PC picker, confirmation modal, one-click Unpause; try on real hardware) |
+| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + missing/empty/shortened list guard + post-write other-entry check + lost-reply read-back without retry, protects all matching/picked/joined "This Mac" entries with fresh address check right before send, confirmation modal for internet access, one-click Unpause; verified against fake Starlink, try on real hardware) |
 | Network rules: allowance, schedule or countdown, for a device or a group | Logic ported; needs pausing |
 
 ## Settings

@@ -5,14 +5,16 @@ use crate::feed::{RETENTION_MS, Shared, now_ms};
 use crate::login::Login;
 use crate::network;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uplook_cloud::{
-    Account, CloudError, Device, DeviceKind, Read, ServiceLine, Session, main_router, number,
-    router_config_is_complete,
+    Account, CloudError, Device, DeviceKind, MAX_DEVICE_NAME_CHARS, Read, ServiceLine, Session,
+    main_router, number, router_config_is_complete,
 };
+use uplook_core::client_rates::usage_key;
+use uplook_core::host_identity::client_is_host;
 use uplook_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
 };
@@ -157,8 +159,18 @@ pub struct SpeedTestReply {
 #[derive(Debug, Clone)]
 pub enum DeviceWriteOutcome {
     Confirmed {
+        message: String,
+    },
+    ConfirmedWithWarning {
+        message: String,
+    },
+    NeedsConfirmMissing {
+        message: String,
+        missing: Vec<String>,
+        client_id: u64,
         paused: Option<bool>,
-        name: Option<String>,
+        new_name: Option<String>,
+        live: Value,
     },
     NoEffect {
         message: String,
@@ -168,6 +180,14 @@ pub enum DeviceWriteOutcome {
         detail: Option<String>,
     },
     SignedOut,
+}
+
+#[derive(Default)]
+pub struct PauseSafety {
+    pub protected_keys: HashSet<String>,
+    pub chosen_host: Option<String>,
+    pub joined: Vec<(String, String)>,
+    pub allow_missing: bool,
 }
 
 enum WorkerMsg {
@@ -190,6 +210,7 @@ enum WorkerMsg {
         client_id: u64,
         paused: bool,
         live: Value,
+        safety: PauseSafety,
         reply: Sender<DeviceWriteOutcome>,
     },
     RenameDevice {
@@ -198,6 +219,7 @@ enum WorkerMsg {
         client_id: u64,
         new_name: String,
         live: Value,
+        allow_missing: bool,
         reply: Sender<DeviceWriteOutcome>,
     },
 }
@@ -259,6 +281,7 @@ impl AccountFeed {
             devices_read: None,
             router_read: None,
             router_log_read: None,
+            last_saved_clients: HashMap::new(),
             store,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
@@ -324,6 +347,7 @@ impl AccountFeed {
     }
 
     /// Pause or unpause one device on the selected dish's main router (read -> write once -> read-back).
+    #[allow(clippy::too_many_arguments)]
     pub fn set_device_paused(
         &self,
         dish_id: String,
@@ -331,6 +355,7 @@ impl AccountFeed {
         client_id: u64,
         paused: bool,
         live: Value,
+        safety: PauseSafety,
         reply: Sender<DeviceWriteOutcome>,
     ) {
         let _ = self.load.send(WorkerMsg::SetDevicePaused {
@@ -339,11 +364,13 @@ impl AccountFeed {
             client_id,
             paused,
             live,
+            safety,
             reply,
         });
     }
 
     /// Rename one device on the selected dish's main router (read -> write once -> read-back).
+    #[allow(clippy::too_many_arguments)]
     pub fn rename_device(
         &self,
         dish_id: String,
@@ -351,6 +378,7 @@ impl AccountFeed {
         client_id: u64,
         new_name: String,
         live: Value,
+        allow_missing: bool,
         reply: Sender<DeviceWriteOutcome>,
     ) {
         let _ = self.load.send(WorkerMsg::RenameDevice {
@@ -359,6 +387,7 @@ impl AccountFeed {
             client_id,
             new_name,
             live,
+            allow_missing,
             reply,
         });
     }
@@ -447,6 +476,101 @@ fn format_client_diag(clients: &[Value], index_info: &str) -> String {
     out
 }
 
+fn config_entry_label(entry: &Value) -> String {
+    entry["givenName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry["name"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| entry["macAddress"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            entry["clientId"]
+                .as_u64()
+                .map_or("device".to_owned(), |id| format!("device #{id}"))
+        })
+}
+
+fn entry_matches_id(a: &Value, id: Option<u64>, mac: Option<&str>) -> bool {
+    if let Some(cid) = id
+        && a["clientId"].as_u64() == Some(cid)
+    {
+        return true;
+    }
+    if let Some(m) = mac.filter(|s| !s.is_empty())
+        && a["macAddress"]
+            .as_str()
+            .is_some_and(|am| am.eq_ignore_ascii_case(m))
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks whether any device known to have saved settings or paused state is missing
+/// from `current` (comparing against live clients and any earlier `wifiGetConfig` read).
+fn find_missing_configs(current: &[Value], live: &[Value], previous: &[Value]) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for c in live {
+        let has_name = c["givenName"].as_str().is_some_and(|s| !s.is_empty());
+        let is_paused = c["blocked"] == true;
+        if !has_name && !is_paused {
+            continue;
+        }
+        let cid = c["clientId"].as_u64();
+        let mac = c["macAddress"].as_str();
+        if !current.iter().any(|cur| entry_matches_id(cur, cid, mac)) {
+            let lbl = config_entry_label(c);
+            if seen_ids.insert(lbl.clone()) {
+                missing.push(lbl);
+            }
+        }
+    }
+    for prev in previous {
+        let cid = prev["clientId"].as_u64();
+        let mac = prev["macAddress"].as_str();
+        if !current.iter().any(|cur| entry_matches_id(cur, cid, mac)) {
+            let lbl = config_entry_label(prev);
+            if seen_ids.insert(lbl.clone()) {
+                missing.push(lbl);
+            }
+        }
+    }
+    missing
+}
+
+fn normalized_entry(entry: &Value) -> (String, String, Vec<Value>, String) {
+    let mac = entry["macAddress"].as_str().unwrap_or("").to_lowercase();
+    let name = entry["givenName"].as_str().unwrap_or("").to_owned();
+    let group = entry["groupId"].as_str().unwrap_or("").to_owned();
+    let scheds = entry["weeklyBlockSchedules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    (mac, name, scheds, group)
+}
+
+/// Verifies every device other than `target_id` stayed identical between `before` and `after`.
+fn find_changed_other_entries(before: &[Value], after: &[Value], target_id: u64) -> Vec<String> {
+    let mut changed = Vec::new();
+    for old in before {
+        let Some(cid) = old["clientId"].as_u64() else {
+            continue;
+        };
+        if cid == target_id {
+            continue;
+        }
+        match after.iter().find(|n| n["clientId"].as_u64() == Some(cid)) {
+            None => changed.push(format!("{} (missing)", config_entry_label(old))),
+            Some(new) if normalized_entry(old) != normalized_entry(new) => {
+                changed.push(format!("{} (changed)", config_entry_label(old)))
+            }
+            Some(_) => {}
+        }
+    }
+    changed
+}
+
 fn lock(overview: &Mutex<Overview>) -> MutexGuard<'_, Overview> {
     overview
         .lock()
@@ -469,6 +593,8 @@ struct Worker {
     devices_read: Option<Instant>,
     router_read: Option<Instant>,
     router_log_read: Option<Instant>,
+    /// Last non-empty `clientConfigs` seen per router id, to catch missing/shortened replies.
+    last_saved_clients: HashMap<String, Vec<Value>>,
     /// What the background recorder keeps. Only read here.
     store: Option<Store>,
 }
@@ -580,6 +706,7 @@ impl Worker {
                     client_id,
                     paused,
                     live,
+                    safety,
                     reply,
                 } => {
                     let out = self.run_device_write(
@@ -589,6 +716,7 @@ impl Worker {
                         Some(paused),
                         None,
                         &live,
+                        &safety,
                     );
                     let _ = reply.send(out);
                     wake();
@@ -599,8 +727,13 @@ impl Worker {
                     client_id,
                     new_name,
                     live,
+                    allow_missing,
                     reply,
                 } => {
+                    let safety = PauseSafety {
+                        allow_missing,
+                        ..PauseSafety::default()
+                    };
                     let out = self.run_device_write(
                         &dish_id,
                         &router_id,
@@ -608,6 +741,7 @@ impl Worker {
                         None,
                         Some(&new_name),
                         &live,
+                        &safety,
                     );
                     let _ = reply.send(out);
                     wake();
@@ -616,8 +750,9 @@ impl Worker {
         }
     }
 
-    /// Safe read -> write once -> single read-back confirm for pause/unpause or rename.
+    /// Safe read -> verify completeness & host -> write once -> single read-back confirm.
     /// Never retries a write and never queues changes while unreachable.
+    #[allow(clippy::too_many_arguments)]
     fn run_device_write(
         &mut self,
         dish_id: &str,
@@ -626,7 +761,20 @@ impl Worker {
         paused: Option<bool>,
         new_name: Option<&str>,
         live: &Value,
+        safety: &PauseSafety,
     ) -> DeviceWriteOutcome {
+        let trimmed_name = new_name.map(str::trim);
+        if let Some(name) = trimmed_name
+            && name.chars().count() > MAX_DEVICE_NAME_CHARS
+        {
+            return DeviceWriteOutcome::Failed {
+                message: format!(
+                    "Device names must be {MAX_DEVICE_NAME_CHARS} characters or fewer."
+                ),
+                detail: None,
+            };
+        }
+
         let offline = {
             let ov = lock(&self.overview);
             ov.dish_unreachable || ov.dish_quiet || ov.internet_unreachable
@@ -681,11 +829,79 @@ impl Worker {
             };
         }
 
-        // 2. Single narrow write (never retried automatically).
+        // Re-check dish switch after pre-read so a switch mid-write never sends to the wrong dish.
+        if self.showing.as_deref() != Some(dish_id) || self.main_router.as_deref() != Ok(router_id)
+        {
+            return DeviceWriteOutcome::Failed {
+                message: "Cancelled because you switched dishes.".into(),
+                detail: None,
+            };
+        }
+
+        // 2. Compare `before["clientConfigs"]` against live devices and earlier reads.
+        let before_entries: Vec<Value> = before["clientConfigs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let previous = self
+            .last_saved_clients
+            .get(router_id)
+            .map_or(&[][..], Vec::as_slice);
+        let missing = find_missing_configs(&before_entries, &self.router.clients, previous);
+        if !missing.is_empty() && !safety.allow_missing {
+            let noun = if missing.len() == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            let msg = format!(
+                "The router's saved device list is missing {} {noun} that Uplook expected ({}). Saving now could erase their names or schedules if the list was cut short.",
+                missing.len(),
+                missing.join(", ")
+            );
+            return DeviceWriteOutcome::NeedsConfirmMissing {
+                message: msg,
+                missing,
+                client_id,
+                paused,
+                new_name: trimmed_name.map(str::to_owned),
+                live: live.clone(),
+            };
+        }
+
+        // 3. Re-detect this computer's addresses RIGHT before sending a pause.
+        if paused == Some(true) {
+            let fresh_host = crate::device_prefs::detect_host_identity();
+            let all_protected = crate::device_prefs::host_key_set(
+                &self.router.clients,
+                &fresh_host,
+                safety.chosen_host.as_deref(),
+                &safety.joined,
+            );
+            let target_key = usage_key(Some(client_id), live["macAddress"].as_str());
+            let config_entry = before_entries
+                .iter()
+                .find(|c| c["clientId"].as_u64() == Some(client_id));
+            let is_self = safety.protected_keys.contains(&target_key)
+                || all_protected.contains(&target_key)
+                || client_is_host(live, &fresh_host)
+                || config_entry.is_some_and(|c| client_is_host(c, &fresh_host));
+            if is_self {
+                return DeviceWriteOutcome::Failed {
+                    message: format!(
+                        "Refused to pause {} — pausing yourself would disconnect Uplook.",
+                        crate::device_prefs::HOST_LONG_LABEL
+                    ),
+                    detail: None,
+                };
+            }
+        }
+
+        // 4. Single narrow write (NEVER retried automatically).
         let write_res = if let Some(want_paused) = paused {
             self.account
                 .set_device_paused(router_id, &before, client_id, want_paused, live)
-        } else if let Some(name) = new_name {
+        } else if let Some(name) = trimmed_name {
             self.account
                 .rename_device(router_id, &before, client_id, name, live)
         } else {
@@ -694,53 +910,80 @@ impl Worker {
                 detail: None,
             };
         };
+
+        let mut ambiguous_kind: Option<&'static str> = None;
+        let mut expired_after_send = false;
         if let Err(err) = write_res {
-            return match err {
+            match err {
+                CloudError::Unreachable(_) => {
+                    ambiguous_kind = Some("connection");
+                }
+                CloudError::Device(dev) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
+                    ambiguous_kind = Some("timeout");
+                }
                 CloudError::SignedOut => {
-                    lock(&self.overview).signed_out = true;
-                    DeviceWriteOutcome::SignedOut
+                    ambiguous_kind = Some("expired");
+                    expired_after_send = true;
                 }
                 CloudError::Device(dev) => {
                     let msg = if dev.grpc_status == 10.0 {
                         "The router's device list changed while saving, so the change wasn't applied. Try again."
-                    } else if dev.grpc_status == 14.0 {
-                        "Can't make this change right now — your dish or router didn't answer. Nothing was saved to send later."
                     } else {
                         "Your router refused this change."
                     };
-                    DeviceWriteOutcome::Failed {
+                    return DeviceWriteOutcome::Failed {
                         message: msg.into(),
                         detail: Some(redact(dev.to_string())),
-                    }
+                    };
                 }
-                other => DeviceWriteOutcome::Failed {
-                    message:
-                        "Couldn't apply the change right now. Nothing was saved to send later."
-                            .into(),
-                    detail: Some(redact(other.to_string())),
-                },
-            };
+                other => {
+                    return DeviceWriteOutcome::Failed {
+                        message:
+                            "Couldn't apply the change right now. Nothing was saved to send later."
+                                .into(),
+                        detail: Some(redact(other.to_string())),
+                    };
+                }
+            }
         }
 
-        // 3. Single read-back to confirm the change actually took effect.
+        // 5. Single approved read-back (also runs on lost reply / timeout / status 14 / expired login).
         let after = match self.account.router_config(router_id) {
             Ok(cfg) => cfg,
             Err(CloudError::SignedOut) => {
                 lock(&self.overview).signed_out = true;
-                return DeviceWriteOutcome::SignedOut;
+                return DeviceWriteOutcome::Failed {
+                    message: "Uplook couldn't confirm whether this changed because your login expired. Sign in again and check Network.".into(),
+                    detail: None,
+                };
             }
             Err(err) => {
+                if expired_after_send {
+                    lock(&self.overview).signed_out = true;
+                }
+                let msg = if ambiguous_kind.is_some() {
+                    "Uplook couldn't confirm whether this changed. Check Network before trying again."
+                } else {
+                    "The change was sent, but Uplook couldn't confirm it with your router. Check Network before trying again."
+                };
                 return DeviceWriteOutcome::Failed {
-                    message: "The change was sent, but Uplook couldn't confirm it with your router. Refresh Network to check.".into(),
+                    message: msg.into(),
                     detail: Some(redact(err.to_string())),
                 };
             }
         };
-        let entry = after["clientConfigs"].as_array().and_then(|arr| {
-            arr.iter()
-                .find(|c| c["clientId"].as_u64() == Some(client_id))
-        });
-        let confirmed = match (paused, new_name, entry) {
+
+        let after_entries: Vec<Value> = after["clientConfigs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if expired_after_send {
+            lock(&self.overview).signed_out = true;
+        }
+        let entry = after_entries
+            .iter()
+            .find(|c| c["clientId"].as_u64() == Some(client_id));
+        let confirmed = match (paused, trimmed_name, entry) {
             (Some(want_paused), _, Some(c)) => {
                 let is_blocked = c["weeklyBlockSchedules"]
                     .as_array()
@@ -752,13 +995,30 @@ impl Worker {
             _ => false,
         };
         if !confirmed {
+            let msg = match ambiguous_kind {
+                Some("connection") | Some("timeout") => {
+                    "Connection dropped before the router replied, and a check shows the change did not take effect."
+                }
+                Some("expired") => {
+                    "Your login expired while saving, and a check shows the change did not take effect."
+                }
+                _ => "The router accepted the request, but the change did not take effect.",
+            };
             return DeviceWriteOutcome::NoEffect {
-                message: "The router accepted the request, but the change did not take effect."
-                    .into(),
+                message: msg.into(),
             };
         }
 
-        // 4. Update cached live client only after router confirmed it.
+        // Remember the confirmed saved list for future completeness checks.
+        if !after_entries.is_empty() || safety.allow_missing {
+            self.last_saved_clients
+                .insert(router_id.to_owned(), after_entries.clone());
+        }
+
+        // 6. Verify every other device's entry is unchanged in the read-back.
+        let changed_others = find_changed_other_entries(&before_entries, &after_entries, client_id);
+
+        // 7. Update cached live client only after the router confirmed it.
         if let Some(client) = self
             .router
             .clients
@@ -768,14 +1028,39 @@ impl Worker {
             if let Some(want_paused) = paused {
                 client["blocked"] = Value::Bool(want_paused);
             }
-            if let Some(want_name) = new_name {
+            if let Some(want_name) = trimmed_name {
                 client["givenName"] = Value::String(want_name.to_owned());
             }
         }
         lock(&self.overview).router = Arc::new(self.router.clone());
-        DeviceWriteOutcome::Confirmed {
-            paused,
-            name: new_name.map(str::to_owned),
+
+        let base_msg = match (paused, trimmed_name, ambiguous_kind) {
+            (Some(true), _, Some(_)) => {
+                "Connection dropped while waiting, but your router confirmed the device is paused."
+                    .to_owned()
+            }
+            (Some(false), _, Some(_)) => {
+                "Connection dropped while waiting, but your router confirmed the device is unpaused."
+                    .to_owned()
+            }
+            (_, Some(n), Some(_)) => {
+                format!("Connection dropped while waiting, but your router confirmed the name \"{n}\".")
+            }
+            (Some(true), _, None) => "Device paused (confirmed by your router).".to_owned(),
+            (Some(false), _, None) => "Device unpaused (confirmed by your router).".to_owned(),
+            (_, Some(n), None) => format!("Renamed to \"{n}\" (confirmed by your router)."),
+            _ => "Change confirmed by your router.".to_owned(),
+        };
+
+        if !changed_others.is_empty() {
+            DeviceWriteOutcome::ConfirmedWithWarning {
+                message: format!(
+                    "{base_msg} Warning: another device's saved settings changed unexpectedly ({}). Check your Starlink app.",
+                    changed_others.join(", ")
+                ),
+            }
+        } else {
+            DeviceWriteOutcome::Confirmed { message: base_msg }
         }
     }
 

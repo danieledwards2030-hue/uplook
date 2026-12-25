@@ -7,8 +7,8 @@ pub mod signin;
 pub mod vault;
 
 pub use account::{
-    Account, CloudError, Device, DeviceKind, Read, ServiceLine, main_router, number,
-    router_config_is_complete,
+    Account, CloudError, Device, DeviceKind, MAX_DEVICE_NAME_CHARS, Read, ServiceLine, main_router,
+    number, router_config_is_complete,
 };
 pub use session::Session;
 pub use vault::Vault;

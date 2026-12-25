@@ -54,6 +54,16 @@ SCENARIOS = (
     "write-no-effect",
     "write-list-changed",
     "write-dish-offline",
+    "write-missing-list",
+    "write-empty-list",
+    "write-short-list",
+    "write-lost-reply-applied",
+    "write-lost-reply-no-readback",
+    "write-lost-reply-status14",
+    "write-corrupt-other",
+    "write-host-twice",
+    "write-expired-after-send",
+    "write-two-dishes",
 )
 
 
@@ -249,10 +259,11 @@ def encode_client_config(c: dict) -> bytes:
     return out
 
 
-def encode_wifi_config_response(client_configs: list) -> bytes:
+def encode_wifi_config_response(client_configs) -> bytes:
     wc = b""
-    for c in client_configs:
-        wc += f_bytes(74, encode_client_config(c))
+    if client_configs is not None:
+        for c in client_configs:
+            wc += f_bytes(74, encode_client_config(c))
     return f_bytes(3009, f_bytes(1, wc))
 
 
@@ -393,6 +404,7 @@ def encode_wifi_client(
     client_id: int = 0,
     given_name: str = "",
     blocked: bool = False,
+    ip: str = "192.168.1.42",
 ) -> bytes:
     # WifiClient: 1=name, 2=mac_address, 3=ip_address, 4=signal_strength, 9=iface,
     # 14=role, 31=given_name, 42=blocked, 43=client_id
@@ -400,7 +412,7 @@ def encode_wifi_client(
     out = (
         f_str(1, name)
         + f_str(2, mac)
-        + f_str(3, "192.168.1.42")
+        + f_str(3, ip)
         + f_float(4, -52.0)
         + f_varint(9, iface)
         + f_varint(14, role)
@@ -449,18 +461,25 @@ def encode_wifi_clients(scenario: str, client_configs=None) -> bytes:
         raw = f_bytes(1, encode_wifi_client("MainRouter", "AA:BB:CC:00:00:FF", 3))
         for cfg in client_configs:
             cid = cfg["clientId"]
-            base_name = {101: "Laptop-Fake", 102: "Lamp-Fake", 103: "Tablet-Fake"}.get(
-                cid, f"Device-{cid}"
-            )
+            base_name = {
+                101: "Laptop-Fake",
+                102: "Lamp-Fake",
+                103: "Tablet-Fake",
+                104: "MacBook-Eth",
+            }.get(cid, f"Device-{cid}")
+            iface = 1 if cid == 104 else 3
+            ip = "192.168.1.50" if cid in (101, 104) and scenario == "write-host-twice" else f"192.168.1.{40 + (cid % 50)}"
             raw += f_bytes(
                 1,
                 encode_wifi_client(
                     base_name,
                     cfg["macAddress"],
                     1,
+                    iface=iface,
                     client_id=cid,
                     given_name=cfg.get("givenName", ""),
                     blocked=is_permanently_blocked(cfg),
+                    ip=ip,
                 ),
             )
         return f_bytes(3002, raw)
@@ -496,7 +515,10 @@ class State:
         self.dish_phase = "online"
         self.force_expired = False
         self.list_mutated_once = False
-        # Initial router clientConfigs with a non-permanent bedtime schedule to preserve.
+        self.drop_next_write_reply = False
+        self.fail_readback_after_write = False
+        self.short_list_step = 0
+        # Initial router clientConfigs with multiple devices, schedules, and groups.
         self.client_configs = [
             {
                 "clientId": 101,
@@ -515,12 +537,34 @@ class State:
                         "blockRanges": [{"startMinutes": 1380, "endMinutes": 1440}],
                     }
                 ],
-                "groupId": "",
+                "groupId": "outdoor",
+            },
+            {
+                "clientId": 103,
+                "macAddress": "AA:BB:CC:00:00:03",
+                "givenName": "Kids Tablet",
+                "weeklyBlockSchedules": [
+                    {
+                        "groupId": "homework",
+                        "blockRanges": [{"startMinutes": 960, "endMinutes": 1080}],
+                    }
+                ],
+                "groupId": "kids",
             },
         ]
+        if scenario == "write-host-twice":
+            self.client_configs.append(
+                {
+                    "clientId": 104,
+                    "macAddress": "AA:BB:CC:00:00:04",
+                    "givenName": "Mac Ethernet",
+                    "weeklyBlockSchedules": [],
+                    "groupId": "",
+                }
+            )
 
     def is_dish_refusing(self) -> bool:
-        if self.scenario in ("dish-offline", "dish-quiet", "write-dish-offline"):
+        if self.scenario in ("dish-offline", "dish-quiet"):
             return True
         if self.scenario == "dish-off-quiet-return":
             return self.dish_phase in ("offline", "quiet")
@@ -751,10 +795,10 @@ def make_handler(state: State):
                         rows = [["u", DISH_ID, str(quiet_ns), 0, 0.0]]
                     else:
                         rows = [["u", DISH_ID, str(now_ns), 54321, 0.96]]
-                elif state.scenario == "two-dishes":
+                elif state.scenario in ("two-dishes", "write-two-dishes"):
                     rows = [
                         ["u", DISH_ID, str(now_ns), 54321, 0.96],
-                        ["u", DISH_ID_2, str(quiet_ns), 0, 0.0],
+                        ["u", DISH_ID_2, str(now_ns if state.scenario == "write-two-dishes" else quiet_ns), 54321, 0.96],
                     ]
                 else:
                     rows = [["u", DISH_ID, str(now_ns), 54321, 0.96]]
@@ -796,6 +840,10 @@ def make_handler(state: State):
 
                 router_id = ROUTER_ID_2 if target == DISH_ID_2 else ROUTER_ID
                 framed = self.handle_op(state, target, router_id, op, op_payload)
+                if framed is None:
+                    # Drop the connection after applying the write to simulate a lost reply.
+                    self.drop_connection()
+                    return
                 self.send_grpc(framed)
                 return
             self.send_response(404)
@@ -835,8 +883,24 @@ def make_handler(state: State):
             if op == 3009:  # wifiGetConfig
                 with st.lock:
                     st.router_get_config_calls += 1
+                    n_get = st.router_get_config_calls
                     if sc == "write-dish-offline":
                         return grpc_frame(b"", status=14, message="dish unreachable")
+                    if sc == "write-lost-reply-no-readback" and st.router_set_config_calls > 0:
+                        return grpc_frame(b"", status=14, message="read-back unavailable")
+                    if sc == "write-expired-after-send" and st.router_set_config_calls > 0:
+                        return grpc_frame(b"", status=16, message="unauthenticated")
+                    if sc in ("write-missing-list", "write-empty-list"):
+                        return grpc_frame(encode_wifi_config_response([]))
+                    if sc == "write-short-list":
+                        st.short_list_step += 1
+                        if st.short_list_step <= 2:
+                            # First write's pre-read and read-back see all 3 saved devices.
+                            cfgs = json.loads(json.dumps(st.client_configs))
+                        else:
+                            # Subsequent read drops device 103 unexpectedly!
+                            cfgs = [c for c in json.loads(json.dumps(st.client_configs)) if c["clientId"] != 103]
+                        return grpc_frame(encode_wifi_config_response(cfgs))
                     cfgs = json.loads(json.dumps(st.client_configs))
                 return grpc_frame(encode_wifi_config_response(cfgs))
             if op == 3001:  # wifiSetConfig
@@ -855,17 +919,37 @@ def make_handler(state: State):
                         return grpc_frame(encode_wifi_set_config_response(st.client_configs))
                     if sc == "write-list-changed" and not st.list_mutated_once:
                         st.list_mutated_once = True
-                        # Simulate a new device joining & another renamed mid-write!
                         st.client_configs.append(
                             {
-                                "clientId": 103,
-                                "macAddress": "AA:BB:CC:00:00:03",
+                                "clientId": 105,
+                                "macAddress": "AA:BB:CC:00:00:05",
                                 "givenName": "Guest Tablet",
                                 "weeklyBlockSchedules": [],
                                 "groupId": "",
                             }
                         )
                         return grpc_frame(b"", status=10, message="config changed concurrently")
+                    if sc in ("write-lost-reply-applied", "write-lost-reply-no-readback"):
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        return None  # Drop TCP connection after applying!
+                    if sc == "write-lost-reply-status14":
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        return grpc_frame(b"", status=14, message="relay timeout after send")
+                    if sc == "write-expired-after-send":
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        return grpc_frame(b"", status=16, message="session expired after send")
+                    if sc == "write-corrupt-other":
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        # Silently erase device 101's name in the router state for read-back!
+                        for c in st.client_configs:
+                            if c["clientId"] == 101:
+                                c["givenName"] = ""
+                        cfgs = json.loads(json.dumps(st.client_configs))
+                        return grpc_frame(encode_wifi_set_config_response(cfgs))
                     if apply_clients:
                         st.client_configs = new_clients
                     cfgs = json.loads(json.dumps(st.client_configs))

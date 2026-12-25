@@ -15,6 +15,8 @@ const RETRY_AFTER: Duration = Duration::from_millis(700);
 const ATTEMPTS: usize = 3;
 /// An old account can hold many. Each costs a request.
 const MOST_LINES: usize = 5;
+/// Maximum allowed device display name length (Unicode characters).
+pub const MAX_DEVICE_NAME_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CloudError {
@@ -413,8 +415,12 @@ impl Account {
         given_name: &str,
         live: &Value,
     ) -> Result<Value, CloudError> {
+        let trimmed = given_name.trim();
+        if trimmed.chars().count() > MAX_DEVICE_NAME_CHARS {
+            return Err(CloudError::Unreadable("device name exceeds 64 characters"));
+        }
         let body = uplook_core::router_config::build_router_rename_request(
-            router, config, client_id, given_name, live,
+            router, config, client_id, trimmed, live,
         )
         .map_err(|_| CloudError::Unreadable("device rename request"))?;
         self.mint(false)?;

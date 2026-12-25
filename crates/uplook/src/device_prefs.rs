@@ -3,12 +3,32 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
+use uplook_core::client_rates::usage_key;
 use uplook_core::host_identity::{HostNetworkIdentity, client_is_host, identity_from_env};
 
 const PREFS_FILE: &str = "device-prefs.json";
+
+/// Platform-appropriate label for this computer ("This Mac" on macOS).
+pub const HOST_SHORT_LABEL: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else {
+    "This PC"
+};
+
+pub const HOST_CLEAR_LABEL: &str = if cfg!(target_os = "macos") {
+    "Clear Mac"
+} else {
+    "Clear PC"
+};
+
+pub const HOST_LONG_LABEL: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else {
+    "This computer"
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,7 +115,57 @@ pub fn resolve_joined_key(joined: &[(String, String)], key: &str) -> String {
     current.to_owned()
 }
 
-/// True if this live client is the computer Uplook runs on (by manual choice or auto-detection).
+/// All keys connected to `key` through manual joins (in either direction).
+pub fn joined_component(joined: &[(String, String)], seed: &str) -> HashSet<String> {
+    let mut group = HashSet::new();
+    group.insert(seed.to_owned());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (from, to) in joined {
+            if group.contains(from) && group.insert(to.clone()) {
+                changed = true;
+            }
+            if group.contains(to) && group.insert(from.clone()) {
+                changed = true;
+            }
+        }
+    }
+    group
+}
+
+/// Every client key that represents this computer:
+/// - ALL live entries matching `client_is_host` (WiFi, Ethernet, IPv4, IPv6, MAC)
+/// - the user-picked host key for this dish (even if it differs from auto-detected)
+/// - ANY record joined with any of the above.
+pub fn host_key_set(
+    clients: &[Value],
+    auto_host: &HostNetworkIdentity,
+    chosen_host: Option<&str>,
+    joined: &[(String, String)],
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    if let Some(chosen) = chosen_host {
+        keys.insert(chosen.to_owned());
+    }
+    for client in clients {
+        if client_is_host(client, auto_host) {
+            keys.insert(usage_key(
+                client["clientId"].as_u64(),
+                client["macAddress"].as_str(),
+            ));
+        }
+    }
+    // Expand transitively across manual joins in both directions.
+    let initial: Vec<String> = keys.iter().cloned().collect();
+    for k in initial {
+        keys.extend(joined_component(joined, &k));
+    }
+    keys
+}
+
+/// True if this live client is the computer Uplook runs on (by manual choice, auto-detection, or join).
+#[allow(dead_code)]
 pub fn is_host_client(
     client: &Value,
     key: &str,

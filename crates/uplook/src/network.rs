@@ -1,8 +1,11 @@
 //! The router, what is connected to it, and how much each device uses.
 
-use crate::account::{AccountFeed, DeviceWriteOutcome, Router};
+use crate::account::{AccountFeed, DeviceWriteOutcome, PauseSafety, Router};
 use crate::charts::{Chart, Range, Reduce};
-use crate::device_prefs::{DevicePrefs, detect_host_identity, is_host_client, resolve_joined_key};
+use crate::device_prefs::{
+    DevicePrefs, HOST_CLEAR_LABEL, HOST_LONG_LABEL, HOST_SHORT_LABEL, detect_host_identity,
+    host_key_set, resolve_joined_key,
+};
 use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
 use crate::look::{
@@ -12,9 +15,10 @@ use crate::look::{
 use crate::overview::{DOWNLOAD, UPLOAD};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
-use uplook_cloud::number;
+use uplook_cloud::{MAX_DEVICE_NAME_CHARS, number};
 use uplook_core::alert_definitions::AlertSource;
 use uplook_core::client_rates::{throughput_mbps, usage_key};
 use uplook_core::client_totals::ClientTotal;
@@ -35,9 +39,18 @@ struct PendingPause {
     live: Value,
 }
 
+struct MissingConfirm {
+    message: String,
+    missing: Vec<String>,
+    client_id: u64,
+    paused: Option<bool>,
+    new_name: Option<String>,
+    live: Value,
+}
+
 #[derive(Clone)]
 struct WriteBanner {
-    is_error: bool,
+    is_warning: bool,
     message: String,
     detail: Option<String>,
 }
@@ -51,6 +64,8 @@ pub struct Network {
     auto_host: HostNetworkIdentity,
     /// Pending manual pause waiting for user confirmation.
     confirm_pause: Option<PendingPause>,
+    /// Pending confirmation when the router's saved list is missing expected devices.
+    confirm_missing: Option<MissingConfirm>,
     /// Write request currently in flight.
     in_flight: Option<Receiver<DeviceWriteOutcome>>,
     /// Status of the most recent write attempt.
@@ -74,6 +89,7 @@ impl Default for Network {
             prefs_folder,
             auto_host: detect_host_identity(),
             confirm_pause: None,
+            confirm_missing: None,
             in_flight: None,
             write_banner: None,
             rename_for: None,
@@ -176,6 +192,24 @@ impl Network {
         }
     }
 
+    pub fn add_join_for_dish(&mut self, dish_id: &str, from_key: String, to_key: String) {
+        self.prefs.add_join(dish_id, from_key, to_key);
+        if self.prefs_folder.is_some() {
+            self.prefs.save(self.prefs_folder.as_ref());
+        }
+    }
+
+    pub fn host_keys_for_dish(&mut self, dish_id: &str, clients: &[Value]) -> HashSet<String> {
+        self.auto_host = detect_host_identity();
+        let dp = self.prefs.dish(dish_id);
+        host_key_set(
+            clients,
+            &self.auto_host,
+            dp.host_client_key.as_deref(),
+            &dp.joined,
+        )
+    }
+
     pub fn trigger_pause_write(
         &mut self,
         account: &AccountFeed,
@@ -184,9 +218,21 @@ impl Network {
         client: &Value,
         paused: bool,
     ) {
+        self.trigger_pause_write_inner(account, dish_id, router_id, client, paused, false);
+    }
+
+    pub fn trigger_pause_write_inner(
+        &mut self,
+        account: &AccountFeed,
+        dish_id: &str,
+        router_id: &str,
+        client: &Value,
+        paused: bool,
+        allow_missing: bool,
+    ) {
         let Some(client_id) = client["clientId"].as_u64() else {
             self.write_banner = Some(WriteBanner {
-                is_error: true,
+                is_warning: true,
                 message: "This device has no router ID, so it can't be changed right now.".into(),
                 detail: None,
             });
@@ -195,8 +241,37 @@ impl Network {
         if self.in_flight.is_some() {
             return;
         }
+        // Refresh this computer's network identity immediately before sending a pause.
+        self.auto_host = detect_host_identity();
+        let dish_prefs = self.prefs.dish(dish_id);
+        let live_clients = account.overview().router.clients.clone();
+        let protected_keys = host_key_set(
+            &live_clients,
+            &self.auto_host,
+            dish_prefs.host_client_key.as_deref(),
+            &dish_prefs.joined,
+        );
+        let target_key = key(client);
+        if paused && protected_keys.contains(&target_key) {
+            self.confirm_pause = None;
+            self.write_banner = Some(WriteBanner {
+                is_warning: true,
+                message: format!(
+                    "Refused to pause {HOST_LONG_LABEL} — pausing yourself would disconnect Uplook."
+                ),
+                detail: None,
+            });
+            return;
+        }
+        let safety = PauseSafety {
+            protected_keys,
+            chosen_host: dish_prefs.host_client_key,
+            joined: dish_prefs.joined,
+            allow_missing,
+        };
         let (tx, rx) = channel();
         self.confirm_pause = None;
+        self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.write_banner = None;
         account.set_device_paused(
@@ -205,6 +280,7 @@ impl Network {
             client_id,
             paused,
             client.clone(),
+            safety,
             tx,
         );
     }
@@ -217,18 +293,40 @@ impl Network {
         client: &Value,
         new_name: &str,
     ) {
+        self.trigger_rename_write_inner(account, dish_id, router_id, client, new_name, false);
+    }
+
+    pub fn trigger_rename_write_inner(
+        &mut self,
+        account: &AccountFeed,
+        dish_id: &str,
+        router_id: &str,
+        client: &Value,
+        new_name: &str,
+        allow_missing: bool,
+    ) {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             self.write_banner = Some(WriteBanner {
-                is_error: true,
+                is_warning: true,
                 message: "Enter a name first.".into(),
+                detail: None,
+            });
+            return;
+        }
+        if trimmed.chars().count() > MAX_DEVICE_NAME_CHARS {
+            self.write_banner = Some(WriteBanner {
+                is_warning: true,
+                message: format!(
+                    "Device names must be {MAX_DEVICE_NAME_CHARS} characters or fewer."
+                ),
                 detail: None,
             });
             return;
         }
         let Some(client_id) = client["clientId"].as_u64() else {
             self.write_banner = Some(WriteBanner {
-                is_error: true,
+                is_warning: true,
                 message: "This device has no router ID, so it can't be renamed right now.".into(),
                 detail: None,
             });
@@ -239,6 +337,7 @@ impl Network {
         }
         let (tx, rx) = channel();
         self.confirm_pause = None;
+        self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.write_banner = None;
         account.rename_device(
@@ -247,6 +346,7 @@ impl Network {
             client_id,
             trimmed.to_owned(),
             client.clone(),
+            allow_missing,
             tx,
         );
     }
@@ -258,39 +358,59 @@ impl Network {
         if let Ok(outcome) = rx.try_recv() {
             self.in_flight = None;
             match outcome {
-                DeviceWriteOutcome::Confirmed { paused, name, .. } => {
-                    let message = if let Some(true) = paused {
-                        "Device paused (confirmed by your router).".to_owned()
-                    } else if let Some(false) = paused {
-                        "Device unpaused (confirmed by your router).".to_owned()
-                    } else if let Some(n) = name {
-                        format!("Renamed to \"{n}\" (confirmed by your router).")
-                    } else {
-                        "Change confirmed by your router.".to_owned()
-                    };
+                DeviceWriteOutcome::Confirmed { message } => {
                     self.write_banner = Some(WriteBanner {
-                        is_error: false,
+                        is_warning: false,
                         message,
                         detail: None,
                     });
                 }
+                DeviceWriteOutcome::ConfirmedWithWarning { message } => {
+                    self.write_banner = Some(WriteBanner {
+                        is_warning: true,
+                        message,
+                        detail: None,
+                    });
+                }
+                DeviceWriteOutcome::NeedsConfirmMissing {
+                    message,
+                    missing,
+                    client_id,
+                    paused,
+                    new_name,
+                    live,
+                } => {
+                    self.write_banner = Some(WriteBanner {
+                        is_warning: true,
+                        message: message.clone(),
+                        detail: None,
+                    });
+                    self.confirm_missing = Some(MissingConfirm {
+                        message,
+                        missing,
+                        client_id,
+                        paused,
+                        new_name,
+                        live,
+                    });
+                }
                 DeviceWriteOutcome::NoEffect { message } => {
                     self.write_banner = Some(WriteBanner {
-                        is_error: true,
+                        is_warning: true,
                         message,
                         detail: None,
                     });
                 }
                 DeviceWriteOutcome::Failed { message, detail } => {
                     self.write_banner = Some(WriteBanner {
-                        is_error: true,
+                        is_warning: true,
                         message,
                         detail,
                     });
                 }
                 DeviceWriteOutcome::SignedOut => {
                     self.write_banner = Some(WriteBanner {
-                        is_error: true,
+                        is_warning: true,
                         message: "Your Starlink login expired. Sign in again to make changes."
                             .into(),
                         detail: None,
@@ -311,6 +431,7 @@ impl Network {
             self.active_dish = nctx.dish_id.map(str::to_owned);
             self.opened = None;
             self.confirm_pause = None;
+            self.confirm_missing = None;
             self.write_banner = None;
             self.rename_for = None;
             self.join_pick = None;
@@ -363,10 +484,13 @@ impl Network {
         let dish_prefs = nctx.dish_id.map(|d| self.prefs.dish(d)).unwrap_or_default();
         let chosen_host = dish_prefs.host_client_key.as_deref();
         let live_devices: Vec<&Value> = router.clients.iter().filter(|c| is_device(c)).collect();
-        let detected_host_key = live_devices
-            .iter()
-            .find(|c| is_host_client(c, &key(c), &self.auto_host, chosen_host))
-            .map(|c| key(c));
+        let host_keys = host_key_set(
+            &router.clients,
+            &self.auto_host,
+            chosen_host,
+            &dish_prefs.joined,
+        );
+        let host_unknown = !live_devices.iter().any(|c| host_keys.contains(&key(c)));
 
         let opened_client = self
             .opened
@@ -406,7 +530,7 @@ impl Network {
                     });
                 ui.add_space(8.0);
             } else if let Some(banner) = &self.write_banner {
-                let color = if banner.is_error { AMBER } else { GOOD };
+                let color = if banner.is_warning { AMBER } else { GOOD };
                 egui::Frame::new()
                     .fill(color.gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(10))
@@ -448,8 +572,7 @@ impl Network {
                 }
                 ui.add_space(10.0);
                 let ck = key(client);
-                let is_host = detected_host_key.as_deref() == Some(ck.as_str());
-                let host_unknown = detected_host_key.is_none();
+                let is_host = host_keys.contains(&ck);
                 if self.rename_for.as_deref() != Some(ck.as_str()) {
                     self.rename_for = Some(ck.clone());
                     self.rename_draft = name(client).to_owned();
@@ -475,7 +598,7 @@ impl Network {
             self.opened = None;
             self.rename_for = None;
 
-            if !live_devices.is_empty() && detected_host_key.is_none() {
+            if !live_devices.is_empty() && host_unknown {
                 egui::Frame::new()
                     .fill(AMBER.gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(12))
@@ -483,15 +606,22 @@ impl Network {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("Pick which device is this computer to enable pausing")
-                                .strong()
-                                .color(AMBER)
-                                .size(13.0),
+                            RichText::new(format!(
+                                "Pick which device is {} to enable pausing",
+                                if cfg!(target_os = "macos") {
+                                    "this Mac"
+                                } else {
+                                    "this computer"
+                                }
+                            ))
+                            .strong()
+                            .color(AMBER)
+                            .size(13.0),
                         );
                         ui.label(
-                            RichText::new(
-                                "Uplook never pauses the computer it runs on. A Mac can use a private WiFi address that differs between dishes, so pick your computer below using the \"This PC\" button.",
-                            )
+                            RichText::new(format!(
+                                "Uplook never pauses the computer it runs on. A Mac can use a private WiFi address that differs between dishes, so pick your computer below using the \"{HOST_SHORT_LABEL}\" button."
+                            ))
                             .color(TEXT)
                             .size(12.0),
                         );
@@ -548,8 +678,9 @@ impl Network {
                         router,
                         devices,
                         &dish_prefs.joined,
-                        detected_host_key.as_deref(),
-                        chosen_host.is_some(),
+                        &host_keys,
+                        host_unknown,
+                        chosen_host,
                         can_write,
                         &mut pending_pause_modal,
                         &mut pending_unpause,
@@ -626,7 +757,7 @@ impl Network {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!(
-                            "This disconnects {} from this Starlink's WiFi until you unpause it.",
+                            "This stops {} from accessing the internet through this Starlink until you unpause it.",
                             pending.display_name
                         ))
                         .color(TEXT)
@@ -674,6 +805,92 @@ impl Network {
         {
             self.trigger_pause_write(account, dish_id, router_id, &p.live, true);
         }
+
+        // Confirmation modal when the router's saved device list is missing expected entries.
+        let mut proceed_missing: Option<MissingConfirm> = None;
+        let mut close_missing = false;
+        if let Some(mc) = &self.confirm_missing {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_missing_configs"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new("Some saved devices are missing")
+                            .size(18.0)
+                            .strong()
+                            .color(AMBER),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&mc.message).color(TEXT).size(13.0));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Missing: {}", mc.missing.join(", ")))
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "If you removed those devices elsewhere, it is safe to continue. Otherwise cancel and refresh Network first.",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Save anyway")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(20, 20, 22)),
+                                    )
+                                    .fill(AMBER)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                proceed_missing = Some(MissingConfirm {
+                                    message: mc.message.clone(),
+                                    missing: mc.missing.clone(),
+                                    client_id: mc.client_id,
+                                    paused: mc.paused,
+                                    new_name: mc.new_name.clone(),
+                                    live: mc.live.clone(),
+                                });
+                                close_missing = true;
+                            }
+                            if outlined_button(ui, "Cancel").clicked() {
+                                close_missing = true;
+                            }
+                        });
+                    });
+                });
+            if close_missing || modal.should_close() {
+                self.confirm_missing = None;
+            }
+        }
+        if let (Some(mc), Some(account), Some(dish_id), Some(router_id)) =
+            (proceed_missing, nctx.account, nctx.dish_id, nctx.router_id)
+        {
+            let _ = mc.client_id;
+            if let Some(paused) = mc.paused {
+                self.trigger_pause_write_inner(account, dish_id, router_id, &mc.live, paused, true);
+            } else if let Some(name) = mc.new_name {
+                self.trigger_rename_write_inner(account, dish_id, router_id, &mc.live, &name, true);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -683,8 +900,9 @@ impl Network {
         router: &Router,
         mut devices: Vec<&Value>,
         joined: &[(String, String)],
-        host_key: Option<&str>,
-        host_was_chosen: bool,
+        host_keys: &HashSet<String>,
+        host_unknown: bool,
+        chosen_host: Option<&str>,
         can_write: bool,
         pending_pause: &mut Option<PendingPause>,
         pending_unpause: &mut Option<Value>,
@@ -702,7 +920,6 @@ impl Network {
                 .then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
         });
         let compact = ui.available_width() < 760.0;
-        let host_unknown = host_key.is_none();
         cells(ui, 26.0, false, false, |at, ui| {
             let title = if compact {
                 ["Device", "Link", "Down", "Up", "Month", ""][at]
@@ -726,7 +943,8 @@ impl Network {
                 .iter()
                 .any(|(_, to)| resolve_joined_key(joined, to) == ck);
             let paused = client["blocked"] == true;
-            let is_host = host_key == Some(ck.as_str());
+            let is_host = host_keys.contains(&ck);
+            let is_chosen = chosen_host == Some(ck.as_str());
             let id = ui.scope_id().with(("device", &ck));
             let hovered = ui.ctx().pointer_hover_pos().is_some_and(|pos| {
                 ui.ctx()
@@ -750,7 +968,7 @@ impl Network {
                             if paused {
                                 chip(ui, AMBER, "Paused");
                             } else if is_host {
-                                chip(ui, GOOD, "This PC");
+                                chip(ui, GOOD, HOST_SHORT_LABEL);
                             }
                         });
                         let sub = if has_joined {
@@ -795,11 +1013,13 @@ impl Network {
                                     action_clicked = true;
                                 }
                             } else if is_host {
-                                if host_was_chosen {
+                                if is_chosen {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Clear PC").size(11.0).color(MUTED),
+                                                RichText::new(HOST_CLEAR_LABEL)
+                                                    .size(11.0)
+                                                    .color(MUTED),
                                             )
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::new(1.0, OUTLINE))
@@ -817,7 +1037,7 @@ impl Network {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("This PC").size(11.0).color(TEXT),
+                                            RichText::new(HOST_SHORT_LABEL).size(11.0).color(TEXT),
                                         )
                                         .fill(SURFACE_ALT)
                                         .stroke(Stroke::new(1.0, OUTLINE))
@@ -1166,7 +1386,7 @@ impl Network {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 status_text(ui, color, &state);
                 if is_host {
-                    chip(ui, GOOD, "This computer");
+                    chip(ui, GOOD, HOST_LONG_LABEL);
                 }
                 ui.label(RichText::new(about(client)).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1190,12 +1410,19 @@ impl Network {
                         }
                     } else if is_host {
                         ui.label(
-                            RichText::new("Cannot pause this computer")
-                                .color(MUTED)
-                                .size(12.0),
+                            RichText::new(format!(
+                                "Cannot pause {}",
+                                if cfg!(target_os = "macos") {
+                                    "this Mac"
+                                } else {
+                                    "this computer"
+                                }
+                            ))
+                            .color(MUTED)
+                            .size(12.0),
                         );
                     } else if host_unknown {
-                        if outlined_button(ui, "Mark as this computer").clicked() {
+                        if outlined_button(ui, &format!("Mark as {}", HOST_LONG_LABEL)).clicked() {
                             *pending_set_host = Some(Some(ck.clone()));
                         }
                     } else if ui
@@ -1220,17 +1447,20 @@ impl Network {
             });
             ui.add_space(10.0);
 
-            // Rename device
+            // Rename device (limited to 64 Unicode characters)
+            let name_len = self.rename_draft.trim().chars().count();
+            let name_too_long = name_len > MAX_DEVICE_NAME_CHARS;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name").color(MUTED).size(12.5));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.rename_draft)
                         .desired_width(220.0)
+                        .char_limit(MAX_DEVICE_NAME_CHARS)
                         .hint_text("Device name"),
                 );
                 if ui
                     .add_enabled(
-                        can_write && !self.rename_draft.trim().is_empty(),
+                        can_write && name_len > 0 && !name_too_long,
                         egui::Button::new(
                             RichText::new("Save name")
                                 .size(12.0)
@@ -1244,6 +1474,13 @@ impl Network {
                     .clicked()
                 {
                     *pending_rename = Some((client.clone(), self.rename_draft.trim().to_owned()));
+                }
+                if name_too_long {
+                    ui.label(
+                        RichText::new(format!("Max {MAX_DEVICE_NAME_CHARS} characters"))
+                            .color(CRITICAL)
+                            .size(11.5),
+                    );
                 }
             });
             ui.add_space(8.0);

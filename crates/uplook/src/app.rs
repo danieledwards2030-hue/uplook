@@ -299,6 +299,30 @@ impl App {
         )
     }
 
+    pub fn fake_add_join(&mut self, dish_id: &str, from_key: String, to_key: String) {
+        if self.fake_mode {
+            self.network.add_join_for_dish(dish_id, from_key, to_key);
+        }
+    }
+
+    pub fn fake_host_keys(&mut self, dish_id: &str, clients: &[serde_json::Value]) -> Vec<String> {
+        let mut keys: Vec<_> = self
+            .network
+            .host_keys_for_dish(dish_id, clients)
+            .into_iter()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn fake_switch_dish(&self, index: usize) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            a.load(index);
+        }
+    }
+
     pub fn open_alerts_popover(&mut self, open: bool) {
         self.alerts.set_open(open);
     }

@@ -132,7 +132,7 @@ def test_success(port: int):
     st, _, p = grpc_call(port, ROUTER, 3009)
     assert st == 0
     cfgs = decode_get_config(p)
-    assert len(cfgs) == 2
+    assert len(cfgs) == 3
 
     # Pause 102 (has existing bedtime schedule — must keep it!)
     updated = set_paused(cfgs, 102, True)
@@ -201,7 +201,7 @@ def test_list_changed(port: int):
     assert st == 10, f"expected ABORTED (10) on concurrent change, got {st}"
     _, _, p = grpc_call(port, ROUTER, 3009)
     fresh = decode_get_config(p)
-    assert any(c["clientId"] == 103 for c in fresh), "new device 103 must appear after re-read"
+    assert any(c["clientId"] == 105 for c in fresh), "new device 105 must appear after re-read"
     print("pass: write-list-changed (concurrent change aborts and re-read reveals new device)")
 
 
