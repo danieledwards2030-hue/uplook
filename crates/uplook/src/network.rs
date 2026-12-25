@@ -491,7 +491,8 @@ impl Network {
         router: &Router,
         main_router: &Result<String, String>,
         nctx: &NetworkContext<'_>,
-    ) {
+    ) -> bool {
+        let mut open_router_settings = false;
         let new_dish = nctx.dish_id.map(str::to_owned);
         if new_dish.is_none() || nctx.login_expired || new_dish != self.active_dish {
             self.confirm_pause = None;
@@ -537,7 +538,7 @@ impl Network {
                     );
                 });
             });
-            return;
+            return open_router_settings;
         }
         if let Some(problem) = &router.problem {
             ui.label(RichText::new(problem).color(CRITICAL));
@@ -549,7 +550,7 @@ impl Network {
                     ui.label(RichText::new("Asking your router").color(MUTED));
                 });
             }
-            return;
+            return open_router_settings;
         };
 
         let dish_prefs = nctx.dish_id.map(|d| self.prefs.dish(d)).unwrap_or_default();
@@ -582,7 +583,7 @@ impl Network {
             && self.in_flight.is_none();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Devices / Rules view toggle
+            // Devices / Rules view toggle + link to Router settings
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(!self.show_rules, RichText::new("Devices").size(13.0))
@@ -596,6 +597,11 @@ impl Network {
                 {
                     self.show_rules = true;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if outlined_button(ui, "Router settings").clicked() {
+                        open_router_settings = true;
+                    }
+                });
             });
             ui.add_space(8.0);
 
@@ -1024,6 +1030,7 @@ impl Network {
                 self.trigger_rename_write_inner(account, dish_id, router_id, &mc.live, &name, true);
             }
         }
+        open_router_settings
     }
 
     #[allow(clippy::too_many_arguments)]

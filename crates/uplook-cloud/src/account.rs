@@ -571,6 +571,59 @@ impl Account {
         Ok(reply["dishSetConfig"]["updatedDishConfig"].take())
     }
 
+    /// Reboot the selected dish (`reboot`, field 1001). Sent at most once (never retried).
+    /// Unproven through the Starlink account; Starlink may refuse it.
+    pub fn reboot_dish(&mut self, dish: &str) -> Result<Value, CloudError> {
+        if dish.trim().is_empty() {
+            return Err(CloudError::Unreadable("missing dish target"));
+        }
+        let body = json!({ "targetId": dish, "reboot": {} });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["reboot"].take())
+    }
+
+    /// Reboot the selected dish's main router (`reboot`, field 1001). Sent at most once
+    /// (never retried). Callers must hold `router-write.lock`.
+    pub fn reboot_router(&mut self, router: &str) -> Result<Value, CloudError> {
+        if router.trim().is_empty() {
+            return Err(CloudError::Unreadable("missing router target"));
+        }
+        let body = json!({ "targetId": router, "reboot": {} });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["reboot"].take())
+    }
+
+    /// Clear the dish's obstruction map (`dishClearObstructionMap`, field 2017).
+    /// Sent at most once (never retried). Unproven through the Starlink account.
+    pub fn clear_obstruction_map(&mut self, dish: &str) -> Result<Value, CloudError> {
+        if dish.trim().is_empty() {
+            return Err(CloudError::Unreadable("missing dish target"));
+        }
+        let body = json!({ "targetId": dish, "dishClearObstructionMap": {} });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishClearObstructionMap"].take())
+    }
+
+    /// Stow (`stowed = true`) or unstow (`stowed = false`) a motorized dish (`dishStow`,
+    /// field 2002). Sent at most once (never retried). Unproven through the Starlink account.
+    pub fn set_dish_stowed(&mut self, dish: &str, stowed: bool) -> Result<Value, CloudError> {
+        if dish.trim().is_empty() {
+            return Err(CloudError::Unreadable("missing dish target"));
+        }
+        let stow_req = if stowed {
+            json!({})
+        } else {
+            json!({ "unstow": true })
+        };
+        let body = json!({ "targetId": dish, "dishStow": stow_req });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishStow"].take())
+    }
+
     fn relay(&self, target: &str, request: &str) -> Result<Value, CloudError> {
         let body = json!({ "targetId": target, request: {} });
         self.relay_json(&body)

@@ -5,17 +5,21 @@
 
 use crate::account::{
     AccountFeed, DishConfigChange, DishConfigReadOutcome, DishConfigWriteOutcome,
+    MaintenanceAction, MaintenanceOutcome,
 };
+use crate::debug_data::build_debug_json;
 use crate::feed::now_ms;
 use crate::look::{
     AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, fact, outlined_button,
     primary_button, status_text, text_button, time_since,
 };
+use crate::router_settings_ui::show_debug_modal;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use serde_json::Value;
 use std::sync::mpsc::{Receiver, channel};
 use uplook_cloud::{SnowMeltMode, UPDATE_WINDOW_HOURS};
 use uplook_recorder::dish_settings::{
-    DishConfigState, SleepStatus, canonical_update_window_hour, format_minutes_12h,
+    DishConfigState, PendingReboot, SleepStatus, canonical_update_window_hour, format_minutes_12h,
     format_minutes_24h, format_sleep_length, format_update_window, local_to_utc_minutes,
     parse_hhmm, sleep_status, utc_offset_minutes_at, utc_to_local_minutes,
 };
@@ -28,6 +32,18 @@ struct PendingConfirm {
     body: String,
     warning: Option<String>,
     change: DishConfigChange,
+}
+
+#[derive(Clone)]
+struct PendingMaintenance {
+    dish_id: String,
+    dish_name: String,
+    title: String,
+    body: String,
+    warning: Option<String>,
+    confirm_label: String,
+    action: MaintenanceAction,
+    baseline_uptime_s: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -52,6 +68,14 @@ pub struct DishSettingsPage {
     confirm: Option<PendingConfirm>,
     needs_initial_read: bool,
 
+    // Part 5B maintenance & debug data preview
+    maint_rx: Option<Receiver<MaintenanceOutcome>>,
+    maint_confirm: Option<PendingMaintenance>,
+    maint_banner: Option<Banner>,
+    maint_banner_seen: bool,
+    debug_preview: Option<String>,
+    debug_copied: bool,
+
     // Editable form drafts (synced from `loaded` whenever a fresh read arrives).
     draft_snow_melt: Option<SnowMeltMode>,
     draft_sleep_enabled: bool,
@@ -73,6 +97,10 @@ impl DishSettingsPage {
                 self.banner = None;
                 self.banner_seen = false;
             }
+            if self.maint_banner_seen && self.maint_rx.is_none() {
+                self.maint_banner = None;
+                self.maint_banner_seen = false;
+            }
             if self.read_rx.is_none() && self.write_rx.is_none() {
                 self.needs_initial_read = true;
             }
@@ -89,6 +117,9 @@ impl DishSettingsPage {
         self.read_error = None;
         self.read_rx = None;
         self.confirm = None;
+        self.maint_confirm = None;
+        self.debug_preview = None;
+        self.debug_copied = false;
         self.draft_snow_melt = None;
         self.draft_sleep_enabled = false;
         self.draft_sleep_start_local.clear();
@@ -101,6 +132,10 @@ impl DishSettingsPage {
         if self.write_rx.is_none() && self.banner_seen {
             self.banner = None;
             self.banner_seen = false;
+        }
+        if self.maint_rx.is_none() && self.maint_banner_seen {
+            self.maint_banner = None;
+            self.maint_banner_seen = false;
         }
     }
 
@@ -198,6 +233,27 @@ impl DishSettingsPage {
                 }
             }
         }
+
+        if let Some(rx) = &self.maint_rx
+            && let Ok(outcome) = rx.try_recv()
+        {
+            self.maint_rx = None;
+            self.maint_banner_seen = false;
+            self.maint_banner = Some(match outcome {
+                MaintenanceOutcome::Sent {
+                    dish_name, message, ..
+                } => Banner::Saved(format!("{dish_name}: {message}")),
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name, message, ..
+                } => Banner::Warning(format!("{dish_name}: {message}")),
+                MaintenanceOutcome::Refused {
+                    dish_name, message, ..
+                } => Banner::Error(format!("{dish_name}: {message}")),
+                MaintenanceOutcome::Cancelled { dish_name, message } => {
+                    Banner::Warning(format!("{dish_name}: {message}"))
+                }
+            });
+        }
     }
 
     fn sync_drafts(&mut self, cfg: &DishConfigState, at_ms: f64) {
@@ -283,6 +339,77 @@ impl DishSettingsPage {
             .map(|(cfg, _)| cfg.snow_melt_mode.clone())
     }
 
+    pub fn is_maint_busy(&self) -> bool {
+        self.maint_rx.is_some()
+    }
+
+    pub fn last_maint_banner_text(&self) -> Option<&str> {
+        match &self.maint_banner {
+            Some(Banner::Saved(s) | Banner::Warning(s) | Banner::Error(s)) => Some(s.as_str()),
+            None => None,
+        }
+    }
+
+    pub fn trigger_fake_maint(
+        &mut self,
+        account: &AccountFeed,
+        action: MaintenanceAction,
+        baseline_uptime_s: Option<f64>,
+    ) {
+        if let Some(dish_id) = self.dish_id.clone()
+            && self.maint_rx.is_none()
+        {
+            self.maint_banner = None;
+            self.maint_banner_seen = false;
+            let (tx, rx) = channel();
+            self.maint_rx = Some(rx);
+            account.run_maintenance(
+                dish_id,
+                self.dish_name.clone(),
+                action,
+                baseline_uptime_s,
+                tx,
+            );
+        }
+    }
+
+    pub fn open_fake_maint_confirm(&mut self, action: MaintenanceAction) {
+        if let Some(dish_id) = self.dish_id.clone() {
+            self.maint_confirm = Some(build_maint_confirm(
+                dish_id,
+                self.dish_name.clone(),
+                action,
+                None,
+            ));
+        }
+    }
+
+    pub fn has_maint_confirm_open(&self) -> bool {
+        self.maint_confirm.is_some()
+    }
+
+    pub fn open_fake_debug_preview(
+        &mut self,
+        dish_status: &Value,
+        router_status: Option<&Value>,
+        active_alerts: &[String],
+        client_count: Option<usize>,
+    ) {
+        let cfg = self.loaded.as_ref().map(|(c, _)| c);
+        self.debug_copied = false;
+        self.debug_preview = Some(build_debug_json(
+            dish_status,
+            cfg,
+            router_status,
+            active_alerts,
+            client_count,
+        ));
+    }
+
+    pub fn debug_preview_text(&self) -> Option<&str> {
+        self.debug_preview.as_deref()
+    }
+
     fn queue_sleep_confirm(&mut self, current: &DishConfigState) {
         self.draft_sleep_error = None;
         let Some(local_start) = parse_hhmm(&self.draft_sleep_start_local) else {
@@ -355,6 +482,11 @@ impl DishSettingsPage {
         dish_name: &str,
         asleep_info: Option<(&str, bool)>,
         dish_off_reason: Option<&str>,
+        pending_reboot: Option<&PendingReboot>,
+        dish_status: &Value,
+        router_status: Option<&Value>,
+        active_alerts: &[String],
+        client_count: Option<usize>,
         account: Option<&AccountFeed>,
     ) {
         // Close confirmation and reset drafts if the selected dish changes.
@@ -362,6 +494,7 @@ impl DishSettingsPage {
         // user sees that an in-flight change may have been applied.
         if login_expired && dish_id.is_none() {
             self.confirm = None;
+            self.maint_confirm = None;
             self.read_rx = None;
         } else if self.dish_id.as_deref() != dish_id {
             self.reset_for_dish(dish_id, dish_name);
@@ -396,7 +529,14 @@ impl DishSettingsPage {
             && self.write_rx.is_none()
             && self.read_rx.is_none();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt("dish_settings_scroll");
+        if let Some(offset) = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(egui::Id::unique("preview_scroll_y")))
+        {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show(ui, |ui| {
             // Dish header (Rule 6: show dish name on every page and confirmation).
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -748,6 +888,112 @@ impl DishSettingsPage {
                     }
                 });
             });
+
+            ui.add_space(20.0);
+
+            // Maintenance at the bottom, away from everyday settings.
+            card(ui, "Maintenance", |ui| {
+                if let Some(reboot) = pending_reboot {
+                    status_text(
+                        ui,
+                        MUTED,
+                        &format!(
+                            "Restarting — started {}. Checking as readings arrive.",
+                            time_since(reboot.started_ms)
+                        ),
+                    );
+                    ui.add_space(6.0);
+                }
+                if self.maint_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Sending maintenance command…").color(MUTED));
+                    });
+                    ui.add_space(6.0);
+                }
+                if let Some(banner) = &self.maint_banner {
+                    self.maint_banner_seen = true;
+                    let (color, msg) = match banner {
+                        Banner::Saved(m) => (GOOD, m.as_str()),
+                        Banner::Warning(m) => (AMBER, m.as_str()),
+                        Banner::Error(m) => (CRITICAL, m.as_str()),
+                    };
+                    status_text(ui, color, msg);
+                    ui.add_space(6.0);
+                }
+
+                let has_motors = dish_has_motors(dish_status);
+                let is_stowed = dish_status["stowRequested"] == true;
+                let baseline_uptime = uplook_cloud::number(&dish_status["deviceState"]["uptimeS"]);
+                let can_act = signed_in
+                    && !login_expired
+                    && !unavailable_reason
+                    && dish_id.is_some()
+                    && self.maint_rx.is_none();
+
+                ui.label(
+                    RichText::new(
+                        "These actions can interrupt internet service. Copy debug data uses only \
+                         information already in memory and removes personal details.",
+                    )
+                    .color(MUTED)
+                    .size(12.5),
+                );
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.add_enabled_ui(can_act, |ui| {
+                        if outlined_button(ui, "Reboot dish").clicked()
+                            && let Some(id) = self.dish_id.clone()
+                        {
+                            self.maint_confirm = Some(build_maint_confirm(
+                                id,
+                                self.dish_name.clone(),
+                                MaintenanceAction::RebootDish,
+                                baseline_uptime,
+                            ));
+                        }
+                        if outlined_button(ui, "Reset obstruction map").clicked()
+                            && let Some(id) = self.dish_id.clone()
+                        {
+                            self.maint_confirm = Some(build_maint_confirm(
+                                id,
+                                self.dish_name.clone(),
+                                MaintenanceAction::ClearObstructionMap,
+                                None,
+                            ));
+                        }
+                        if has_motors {
+                            let (label, act) = if is_stowed {
+                                ("Unstow dish", MaintenanceAction::UnstowDish)
+                            } else {
+                                ("Stow dish", MaintenanceAction::StowDish)
+                            };
+                            if outlined_button(ui, label).clicked()
+                                && let Some(id) = self.dish_id.clone()
+                            {
+                                self.maint_confirm = Some(build_maint_confirm(
+                                    id,
+                                    self.dish_name.clone(),
+                                    act,
+                                    None,
+                                ));
+                            }
+                        }
+                    });
+                    if outlined_button(ui, "Copy debug data").clicked() {
+                        let cfg = self.loaded.as_ref().map(|(c, _)| c);
+                        self.debug_copied = false;
+                        self.debug_preview = Some(build_debug_json(
+                            dish_status,
+                            cfg,
+                            router_status,
+                            active_alerts,
+                            client_count,
+                        ));
+                    }
+                });
+            });
         });
 
         // Confirmation modal (Rule 6: close if dish changes).
@@ -815,5 +1061,133 @@ impl DishSettingsPage {
                 self.confirm = None;
             }
         }
+
+        // Maintenance confirmation modal (Rule 6: close if dish changes).
+        if let Some(pending) = self.maint_confirm.clone() {
+            if self.dish_id.as_deref() != Some(pending.dish_id.as_str()) {
+                self.maint_confirm = None;
+                return;
+            }
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique("confirm_dish_maintenance"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(420.0);
+                    ui.label(
+                        RichText::new(&pending.title)
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Dish: {}", pending.dish_name))
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&pending.body).color(TEXT).size(13.0));
+                    if let Some(warn) = &pending.warning {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(warn).color(AMBER).size(12.5));
+                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if primary_button(ui, &pending.confirm_label).clicked()
+                                && self.maint_rx.is_none()
+                                && let Some(feed) = account
+                            {
+                                self.maint_banner = None;
+                                self.maint_banner_seen = false;
+                                let (tx, rx) = channel();
+                                self.maint_rx = Some(rx);
+                                feed.run_maintenance(
+                                    pending.dish_id.clone(),
+                                    pending.dish_name.clone(),
+                                    pending.action.clone(),
+                                    pending.baseline_uptime_s,
+                                    tx,
+                                );
+                                close = true;
+                            }
+                            if text_button(ui, "Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            if close || modal.should_close() {
+                self.maint_confirm = None;
+            }
+        }
+
+        show_debug_modal(ui, &mut self.debug_preview, &mut self.debug_copied);
+    }
+}
+
+/// Only show Stow / Unstow when the dish explicitly reports motors (`HAS_ACTUATORS_YES`).
+pub fn dish_has_motors(status: &Value) -> bool {
+    match status.get("hasActuators") {
+        Some(Value::String(s)) => s == "HAS_ACTUATORS_YES",
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        _ => false,
+    }
+}
+
+fn build_maint_confirm(
+    dish_id: String,
+    dish_name: String,
+    action: MaintenanceAction,
+    baseline_uptime_s: Option<f64>,
+) -> PendingMaintenance {
+    let (title, body, warning, confirm_label) = match &action {
+        MaintenanceAction::RebootDish => (
+            format!("Reboot {dish_name}?"),
+            "Internet stops for about 2 to 3 minutes while the dish restarts.".into(),
+            Some("Uplook will not send an offline alert unless it is still offline after 10 minutes.".into()),
+            "Reboot dish".into(),
+        ),
+        MaintenanceAction::ClearObstructionMap => (
+            format!("Reset obstruction map for {dish_name}?"),
+            "Clears the saved sky map. Internet stays up, and the dish takes several hours to rebuild the map.".into(),
+            None,
+            "Reset map".into(),
+        ),
+        MaintenanceAction::StowDish => (
+            format!("Stow {dish_name}?"),
+            "The dish folds flat for transport or storage.".into(),
+            Some("Internet stops until you unstow this dish. You will need another internet connection to unstow it from Uplook.".into()),
+            "Stow dish".into(),
+        ),
+        MaintenanceAction::UnstowDish => (
+            format!("Unstow {dish_name}?"),
+            "The dish tilts back up and reconnects. This usually takes 1 to 2 minutes.".into(),
+            None,
+            "Unstow dish".into(),
+        ),
+        MaintenanceAction::RebootRouter { .. } => (
+            format!("Reboot router for {dish_name}?"),
+            "WiFi and wired internet stop for about 1 to 2 minutes while the router restarts.".into(),
+            None,
+            "Reboot router".into(),
+        ),
+    };
+    PendingMaintenance {
+        dish_id,
+        dish_name,
+        title,
+        body,
+        warning,
+        confirm_label,
+        action,
+        baseline_uptime_s,
     }
 }

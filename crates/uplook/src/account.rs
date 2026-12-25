@@ -270,6 +270,30 @@ enum WorkerMsg {
         change: DishConfigChange,
         reply: Sender<DishConfigWriteOutcome>,
     },
+    RunMaintenance {
+        dish_id: String,
+        dish_name: String,
+        action: MaintenanceAction,
+        baseline_uptime_s: Option<f64>,
+        reply: Sender<MaintenanceOutcome>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceAction {
+    RebootDish,
+    ClearObstructionMap,
+    StowDish,
+    UnstowDish,
+    RebootRouter { router_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum MaintenanceOutcome {
+    Sent { dish_name: String, message: String },
+    Unconfirmed { dish_name: String, message: String },
+    Refused { dish_name: String, message: String },
+    Cancelled { dish_name: String, message: String },
 }
 
 struct Load {
@@ -475,6 +499,24 @@ impl AccountFeed {
         let _ = self.load.send(WorkerMsg::WriteDishConfig {
             dish_id,
             change,
+            reply,
+        });
+    }
+
+    /// Run one user-confirmed maintenance action (sent at most once, never retried).
+    pub fn run_maintenance(
+        &self,
+        dish_id: String,
+        dish_name: String,
+        action: MaintenanceAction,
+        baseline_uptime_s: Option<f64>,
+        reply: Sender<MaintenanceOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::RunMaintenance {
+            dish_id,
+            dish_name,
+            action,
+            baseline_uptime_s,
             reply,
         });
     }
@@ -768,6 +810,18 @@ impl Worker {
                     let _ = reply.send(out);
                     wake();
                 }
+                WorkerMsg::RunMaintenance {
+                    dish_id,
+                    dish_name,
+                    action,
+                    baseline_uptime_s,
+                    reply,
+                } => {
+                    let out =
+                        self.run_maintenance_action(dish_id, dish_name, action, baseline_uptime_s);
+                    let _ = reply.send(out);
+                    wake();
+                }
             }
         }
     }
@@ -989,6 +1043,161 @@ impl Worker {
                     "Uplook couldn't confirm this. {reason} Checking afterward also failed."
                 ),
             },
+        }
+    }
+
+    fn run_maintenance_action(
+        &mut self,
+        dish_id: String,
+        dish_name: String,
+        action: MaintenanceAction,
+        baseline_uptime_s: Option<f64>,
+    ) -> MaintenanceOutcome {
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return MaintenanceOutcome::Cancelled {
+                dish_name,
+                message: "Cancelled because you switched dishes.".into(),
+            };
+        }
+
+        // Router reboot uses the shared cross-process lock so it cannot collide with rules.
+        let _router_lock = if matches!(action, MaintenanceAction::RebootRouter { .. }) {
+            let folder = match self.saved_configs.folder() {
+                Some(f) => f.to_path_buf(),
+                None => {
+                    return MaintenanceOutcome::Refused {
+                        dish_name,
+                        message: "Could not open the router write lock folder.".into(),
+                    };
+                }
+            };
+            let ov = Arc::clone(&self.overview);
+            match uplook_cloud::acquire_router_lock(
+                &folder,
+                uplook_cloud::LOCK_TIMEOUT,
+                |waiting| {
+                    lock(&ov).write_waiting_lock = waiting;
+                },
+            ) {
+                Ok(guard) => Some(guard),
+                Err(uplook_cloud::LockError::TimedOut) => {
+                    return MaintenanceOutcome::Refused {
+                        dish_name,
+                        message: "Timed out waiting for a rule to finish after 30 seconds. Nothing was sent.".into(),
+                    };
+                }
+                Err(err) => {
+                    return MaintenanceOutcome::Refused {
+                        dish_name,
+                        message: format!("Could not lock router writes: {err}"),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        // Re-check dish selection after waiting for lock.
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return MaintenanceOutcome::Cancelled {
+                dish_name,
+                message: "Cancelled because you switched dishes.".into(),
+            };
+        }
+
+        // Save pending dish reboot BEFORE sending so even a crash/lost reply suppresses alerts for 10 min.
+        let is_dish_reboot = matches!(action, MaintenanceAction::RebootDish);
+        if is_dish_reboot && let Some(folder) = self.saved_configs.folder() {
+            let _ = uplook_recorder::dish_settings::record_reboot_started(
+                folder,
+                &dish_id,
+                now_ms(),
+                baseline_uptime_s,
+            );
+        }
+
+        let res = match &action {
+            MaintenanceAction::RebootDish => self.account.reboot_dish(&dish_id),
+            MaintenanceAction::ClearObstructionMap => self.account.clear_obstruction_map(&dish_id),
+            MaintenanceAction::StowDish => self.account.set_dish_stowed(&dish_id, true),
+            MaintenanceAction::UnstowDish => self.account.set_dish_stowed(&dish_id, false),
+            MaintenanceAction::RebootRouter { router_id } => self.account.reboot_router(router_id),
+        };
+
+        match res {
+            Ok(_) => {
+                let message = match &action {
+                    MaintenanceAction::RebootDish => {
+                        "Reboot sent. Uplook will show when it is back online."
+                    }
+                    MaintenanceAction::ClearObstructionMap => {
+                        "Obstruction map reset. The dish will rebuild it over the next several hours."
+                    }
+                    MaintenanceAction::StowDish => {
+                        "Stow sent. Internet stops until you unstow this dish."
+                    }
+                    MaintenanceAction::UnstowDish => {
+                        "Unstow sent. The dish usually reconnects within 1 to 2 minutes."
+                    }
+                    MaintenanceAction::RebootRouter { .. } => {
+                        "Router reboot sent. WiFi and wired internet will pause for about 1 to 2 minutes."
+                    }
+                };
+                MaintenanceOutcome::Sent {
+                    dish_name,
+                    message: message.into(),
+                }
+            }
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name,
+                    message: "Your Starlink login expired after sending this action, so it may have been sent. Sign in again to check.".into(),
+                }
+            }
+            Err(CloudError::Unreachable(_)) | Err(CloudError::Unreadable(_)) => {
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name,
+                    message: "Uplook couldn't confirm this. No reply arrived; Uplook did not send it again.".into(),
+                }
+            }
+            Err(CloudError::Device(dev)) if matches!(dev.http_status, Some(502..=504)) => {
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name,
+                    message: "Uplook couldn't confirm this. The connection timed out; Uplook did not send it again.".into(),
+                }
+            }
+            Err(CloudError::Device(dev)) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name,
+                    message: "Uplook couldn't confirm this. The device did not answer in time; Uplook did not send it again.".into(),
+                }
+            }
+            Err(CloudError::Device(dev))
+                if dev.grpc_status == 2.0 && matches!(dev.http_status, None | Some(200..=299)) =>
+            {
+                MaintenanceOutcome::Unconfirmed {
+                    dish_name,
+                    message: "Uplook couldn't confirm this. The reply could not be read; Uplook did not send it again.".into(),
+                }
+            }
+            Err(CloudError::Http {
+                status: 502..=504, ..
+            }) => MaintenanceOutcome::Unconfirmed {
+                dish_name,
+                message: "Uplook couldn't confirm this. The connection timed out; Uplook did not send it again.".into(),
+            },
+            Err(CloudError::Device(_)) | Err(CloudError::Http { .. }) => {
+                if is_dish_reboot
+                    && let Some(folder) = self.saved_configs.folder()
+                {
+                    uplook_recorder::dish_settings::clear_reboot(folder, &dish_id);
+                }
+                MaintenanceOutcome::Refused {
+                    dish_name,
+                    message: "Starlink doesn't allow this through your account.".into(),
+                }
+            }
         }
     }
 

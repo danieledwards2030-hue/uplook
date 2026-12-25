@@ -381,7 +381,13 @@ def safe_floats(vals):
 
 
 # --- Protobuf message encoders (matching assets/dish.protoset) ---
-def encode_dish_status(dish_id: str, router_id: str, scenario: str) -> bytes:
+def encode_dish_status(
+    dish_id: str,
+    router_id: str,
+    scenario: str,
+    has_actuators: int = 0,
+    stow_requested: bool = False,
+) -> bytes:
     now_ns = int(time.time() * 1e9)
     dev_info = (
         f_str(1, dish_id)
@@ -426,6 +432,8 @@ def encode_dish_status(dish_id: str, router_id: str, scenario: str) -> bytes:
         + f_float(1012, 76.5)
         + f_bytes(1050, ds_entry)
         + f_str(1040, router_id)
+        + (f_bool(1010, True) if stow_requested else b"")
+        + (f_varint(1023, has_actuators) if has_actuators else b"")
     )
     return f_bytes(2004, status)
 
@@ -613,6 +621,13 @@ class State:
         self.dish_set_config_calls = 0
         self.dish_write_history = []
         self.dish_config_mode = "normal"
+        self.maint_mode = "normal"
+        self.has_actuators = 0
+        self.stow_requested = False
+        self.reboot_calls = 0
+        self.stow_calls = 0
+        self.clear_map_calls = 0
+        self.maint_history = []
         self.sleep_outages = []
         self.custom_reported_ms = None
         self.dish_configs = {
@@ -707,6 +722,13 @@ class State:
                 "dishWriteHistory": self.dish_write_history,
                 "dishConfigs": self.dish_configs,
                 "dishConfigMode": self.dish_config_mode,
+                "maintMode": self.maint_mode,
+                "hasActuators": self.has_actuators,
+                "stowRequested": self.stow_requested,
+                "rebootCalls": self.reboot_calls,
+                "stowCalls": self.stow_calls,
+                "clearMapCalls": self.clear_map_calls,
+                "maintHistory": self.maint_history,
             }
 
 
@@ -804,6 +826,25 @@ def make_handler(state: State):
                 with state.lock:
                     state.dish_config_mode = mode
                 self.send_json({"ok": True, "dishConfigMode": mode})
+                return
+            if self.path.startswith("/__maint_mode/"):
+                mode = self.path.removeprefix("/__maint_mode/").strip()
+                with state.lock:
+                    state.maint_mode = mode
+                self.send_json({"ok": True, "maintMode": mode})
+                return
+            if self.path.startswith("/__set_motors/"):
+                val = self.path.removeprefix("/__set_motors/").strip().lower()
+                enum_val = {"yes": 1, "no": 2, "unknown": 0}.get(val, 0)
+                with state.lock:
+                    state.has_actuators = enum_val
+                self.send_json({"ok": True, "hasActuators": enum_val})
+                return
+            if self.path.startswith("/__set_stowed/"):
+                val = self.path.removeprefix("/__set_stowed/").strip() == "1"
+                with state.lock:
+                    state.stow_requested = val
+                self.send_json({"ok": True, "stowRequested": val})
                 return
             if self.path.startswith("/__set_dish_cfg/"):
                 parts = self.path.removeprefix("/__set_dish_cfg/").strip().split("/")
@@ -1078,7 +1119,66 @@ def make_handler(state: State):
                 if refusing:
                     print(f"[fake-starlink:{sc}] returning UNAVAILABLE for dish status", flush=True)
                     return grpc_frame(b"", status=14, message="dish unreachable")
-                return grpc_frame(encode_dish_status(target, router_id, sc))
+                with st.lock:
+                    motors = st.has_actuators
+                    stowed = st.stow_requested
+                return grpc_frame(encode_dish_status(target, router_id, sc, motors, stowed))
+            if op == 1001:  # reboot (dish or router)
+                with st.lock:
+                    st.reboot_calls += 1
+                    st.maint_history.append({"op": "reboot", "target": target})
+                    mode = st.maint_mode
+                    if mode == "refused":
+                        return grpc_frame(b"", status=7, message="permission denied")
+                    if mode == "lost":
+                        return None
+                    if mode == "http-504":
+                        return ("HTTP", 504, b"gateway timeout")
+                    if mode == "status14":
+                        return grpc_frame(b"", status=14, message="unavailable")
+                    if mode == "expired-after-send":
+                        st.force_expired = True
+                        return grpc_frame(b"", status=16, message="unauthenticated")
+                return grpc_frame(f_bytes(1001, b""))
+            if op == 2002:  # dishStow
+                unstow = False
+                for fn, wt, val in iter_proto_fields(op_payload):
+                    if fn == 1 and wt == 0:
+                        unstow = bool(val)
+                with st.lock:
+                    st.stow_calls += 1
+                    st.maint_history.append({"op": "dishStow", "target": target, "unstow": unstow})
+                    mode = st.maint_mode
+                    if mode == "refused":
+                        return grpc_frame(b"", status=7, message="permission denied")
+                    if mode == "lost":
+                        return None
+                    if mode == "http-504":
+                        return ("HTTP", 504, b"gateway timeout")
+                    if mode == "status14":
+                        return grpc_frame(b"", status=14, message="unavailable")
+                    if mode == "expired-after-send":
+                        st.force_expired = True
+                        return grpc_frame(b"", status=16, message="unauthenticated")
+                    st.stow_requested = not unstow
+                return grpc_frame(f_bytes(2002, b""))
+            if op == 2017:  # dishClearObstructionMap
+                with st.lock:
+                    st.clear_map_calls += 1
+                    st.maint_history.append({"op": "dishClearObstructionMap", "target": target})
+                    mode = st.maint_mode
+                    if mode == "refused":
+                        return grpc_frame(b"", status=7, message="permission denied")
+                    if mode == "lost":
+                        return None
+                    if mode == "http-504":
+                        return ("HTTP", 504, b"gateway timeout")
+                    if mode == "status14":
+                        return grpc_frame(b"", status=14, message="unavailable")
+                    if mode == "expired-after-send":
+                        st.force_expired = True
+                        return grpc_frame(b"", status=16, message="unauthenticated")
+                return grpc_frame(f_bytes(2015, b""))
             if op == 1007:  # getHistory
                 if target.startswith("Router"):
                     return grpc_frame(f_bytes(3006, b""))

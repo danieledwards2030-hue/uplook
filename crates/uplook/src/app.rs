@@ -13,6 +13,7 @@ use crate::look::{
 use crate::network::{Network, NetworkContext};
 use crate::overview::{HomeAction, HomeContext, Overview};
 use crate::plan::Plan;
+use crate::router_settings_ui::RouterSettingsPage;
 use crate::selftest::{Failures, PreviewTour, SelfTest};
 use crate::settings::{Settings, SettingsAction};
 use crate::sky::Sky;
@@ -79,6 +80,7 @@ impl Page {
 pub enum Subview {
     Dish,
     DishSettings,
+    RouterSettings,
     Plan,
     SpeedTest,
 }
@@ -95,6 +97,7 @@ pub struct App {
     plan: Plan,
     settings: Settings,
     dish_settings: DishSettingsPage,
+    router_settings: RouterSettingsPage,
     alerts: Alerts,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
@@ -144,6 +147,7 @@ impl App {
             plan: Plan::default(),
             settings: Settings::new(),
             dish_settings: DishSettingsPage::default(),
+            router_settings: RouterSettingsPage::default(),
             alerts: Alerts::new(persist_prefs),
             signing_in,
             account,
@@ -399,6 +403,10 @@ impl App {
             let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
             let dish_name = self.active_dish_name();
             self.dish_settings.on_open(dish_id.as_deref(), &dish_name);
+        } else if view == Subview::RouterSettings {
+            let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
+            let dish_name = self.active_dish_name();
+            self.router_settings.on_open(dish_id.as_deref(), &dish_name);
         }
         self.subview = Some((view, return_to));
     }
@@ -407,6 +415,95 @@ impl App {
         if self.fake_mode {
             self.open_subview(Subview::DishSettings, Page::Settings);
         }
+    }
+
+    pub fn fake_open_router_settings(&mut self) {
+        if self.fake_mode {
+            self.open_subview(Subview::RouterSettings, Page::Settings);
+        }
+    }
+
+    pub fn fake_dish_maint_run(&mut self, action: crate::account::MaintenanceAction) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            let uptime = uplook_cloud::number(&a.live.read().status["deviceState"]["uptimeS"]);
+            self.dish_settings.trigger_fake_maint(a, action, uptime);
+        }
+    }
+
+    pub fn fake_dish_maint_busy(&self) -> bool {
+        self.dish_settings.is_maint_busy()
+    }
+
+    pub fn fake_dish_maint_banner(&self) -> Option<String> {
+        self.dish_settings
+            .last_maint_banner_text()
+            .map(str::to_owned)
+    }
+
+    pub fn fake_dish_open_maint_confirm(&mut self, action: crate::account::MaintenanceAction) {
+        if self.fake_mode {
+            self.dish_settings.open_fake_maint_confirm(action);
+        }
+    }
+
+    pub fn fake_dish_maint_confirm_open(&self) -> bool {
+        self.dish_settings.has_maint_confirm_open()
+    }
+
+    pub fn fake_router_reboot_run(&mut self, router_id: &str) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+            && let Some(dish_id) = a.dish()
+        {
+            let dish_name = self.active_dish_name();
+            self.router_settings
+                .trigger_fake_reboot(a, &dish_id, &dish_name, router_id);
+        }
+    }
+
+    pub fn fake_router_maint_busy(&self) -> bool {
+        self.router_settings.is_busy()
+    }
+
+    pub fn fake_router_maint_banner(&self) -> Option<String> {
+        self.router_settings.last_banner_text().map(str::to_owned)
+    }
+
+    pub fn fake_open_debug_preview(&mut self) {
+        if self.fake_mode {
+            let dish_status = self
+                .account
+                .as_ref()
+                .map(|a| a.live.read().status.clone())
+                .unwrap_or(Value::Null);
+            let (router_status, client_count) = self
+                .account
+                .as_ref()
+                .map(|a| {
+                    let ov = a.overview();
+                    let rs = ov
+                        .router
+                        .status
+                        .is_object()
+                        .then(|| ov.router.status.clone());
+                    let count = (!ov.router.clients.is_empty()).then_some(ov.router.clients.len());
+                    (rs, count)
+                })
+                .unwrap_or((None, None));
+            let alerts = self.alerts.active_dish_alert_keys();
+            self.dish_settings.open_fake_debug_preview(
+                &dish_status,
+                router_status.as_ref(),
+                &alerts,
+                client_count,
+            );
+        }
+    }
+
+    pub fn fake_debug_preview_text(&self) -> Option<String> {
+        self.dish_settings.debug_preview_text().map(str::to_owned)
     }
 
     pub fn fake_dish_settings_loaded(&self) -> bool {
@@ -595,20 +692,34 @@ impl App {
             if (quiet || dish_off || acct_err)
                 && let Some(folder) = self.dish_configs_folder()
                 && let Some(id) = dish_id.as_deref()
-                && let Some((
+            {
+                if let Some(reboot) =
+                    uplook_recorder::dish_settings::reboot_in_grace(&folder, id, feed::now_ms())
+                {
+                    return (
+                        MUTED,
+                        "Restarting…".into(),
+                        format!(
+                            "Reboot started {}. Uplook will show when it is back online.",
+                            time_since(reboot.started_ms)
+                        ),
+                    );
+                }
+                if let Some((
                     uplook_recorder::dish_settings::SleepStatus::Asleep {
                         wake_local_label, ..
                     },
                     is_stale,
                 )) =
                     uplook_recorder::dish_settings::saved_sleep_status(&folder, id, feed::now_ms())
-            {
-                let mut detail =
-                    format!("Your dish is asleep on schedule until {wake_local_label}.");
-                if is_stale {
-                    detail.push_str(" (Saved sleep schedule may be out of date.)");
+                {
+                    let mut detail =
+                        format!("Your dish is asleep on schedule until {wake_local_label}.");
+                    if is_stale {
+                        detail.push_str(" (Saved sleep schedule may be out of date.)");
+                    }
+                    return (MUTED, format!("Asleep until {wake_local_label}"), detail);
                 }
-                return (MUTED, format!("Asleep until {wake_local_label}"), detail);
             }
             if quiet {
                 return (
@@ -931,7 +1042,9 @@ impl App {
             login_expired: false,
             fake_mode: self.fake_mode,
         };
-        self.network.show(ui, &router, &main_router, &nctx);
+        if self.network.show(ui, &router, &main_router, &nctx) {
+            self.open_subview(Subview::RouterSettings, Page::Network);
+        }
     }
 
     fn plan_page(&mut self, ui: &mut egui::Ui) {
@@ -1081,6 +1194,27 @@ impl App {
                     None
                 };
                 let asleep_info = asleep_owned.as_ref().map(|(w, s)| (w.as_str(), *s));
+                let pending_reboot = self.dish_configs_folder().and_then(|folder| {
+                    dish_id.as_deref().and_then(|id| {
+                        uplook_recorder::dish_settings::reboot_in_grace(&folder, id, feed::now_ms())
+                    })
+                });
+                let (router_status, client_count) = self
+                    .account
+                    .as_ref()
+                    .map(|a| {
+                        let ov = a.overview();
+                        let rs = ov
+                            .router
+                            .status
+                            .is_object()
+                            .then(|| ov.router.status.clone());
+                        let count =
+                            (!ov.router.clients.is_empty()).then_some(ov.router.clients.len());
+                        (rs, count)
+                    })
+                    .unwrap_or((None, None));
+                let active_alerts = self.alerts.active_dish_alert_keys();
                 self.dish_settings.show(
                     ui,
                     self.account.is_some(),
@@ -1093,6 +1227,81 @@ impl App {
                     } else {
                         dish_off_reason
                     },
+                    pending_reboot.as_ref(),
+                    &shown.status,
+                    router_status.as_ref(),
+                    &active_alerts,
+                    client_count,
+                    self.account.as_ref(),
+                );
+            }
+            Subview::RouterSettings => {
+                let (
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    dish_off_reason,
+                    waiting_lock,
+                    router_status,
+                    client_count,
+                ) = if let Some(account) = &self.account {
+                    let ov = account.overview();
+                    let off = if ov.internet_unreachable {
+                        Some("this computer cannot reach Starlink right now.")
+                    } else if ov.dish_quiet {
+                        Some("this dish is off or has not reported in over an hour.")
+                    } else if ov.dish_unreachable {
+                        Some("this dish is offline right now.")
+                    } else {
+                        None
+                    };
+                    let dish_name = ov
+                        .dish_names
+                        .get(ov.chosen)
+                        .and_then(|n| n.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                    let rid = ov.main_router.as_ref().ok().cloned();
+                    let rs = ov
+                        .router
+                        .status
+                        .is_object()
+                        .then(|| ov.router.status.clone());
+                    let count = (!ov.router.clients.is_empty()).then_some(ov.router.clients.len());
+                    (
+                        ov.dish.clone(),
+                        dish_name,
+                        rid,
+                        off,
+                        ov.write_waiting_lock,
+                        rs,
+                        count,
+                    )
+                } else {
+                    (
+                        None,
+                        "Dish".into(),
+                        None,
+                        Some("not signed in to Starlink."),
+                        false,
+                        None,
+                        None,
+                    )
+                };
+                let active_alerts = self.alerts.active_dish_alert_keys();
+                self.router_settings.show(
+                    ui,
+                    self.account.is_some(),
+                    self.login_expired,
+                    dish_id.as_deref(),
+                    &dish_name,
+                    router_id.as_deref(),
+                    dish_off_reason,
+                    waiting_lock,
+                    &shown.status,
+                    router_status.as_ref(),
+                    &active_alerts,
+                    client_count,
                     self.account.as_ref(),
                 );
             }
@@ -1190,6 +1399,7 @@ impl eframe::App for App {
         self.speedtest.tick(ctx, self.account.as_ref());
         // Keep any in-flight dish settings write/read finishing even if the user leaves the page (item 8).
         self.dish_settings.poll_background();
+        self.router_settings.poll_background();
 
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         // Router is read ONLY while Network page is showing (never on subviews/other tabs).
@@ -1282,14 +1492,28 @@ impl eframe::App for App {
             (String::new(), None, None, key, false, false, false, false)
         };
         let router_id = (!router_id.is_empty()).then_some(router_id);
-        let asleep_or_grace = matches!(
-            self.active_dish_sleep_status(),
-            Some((
-                uplook_recorder::dish_settings::SleepStatus::Asleep { .. }
-                    | uplook_recorder::dish_settings::SleepStatus::WakeGrace { .. },
-                _
-            ))
-        );
+        let now = feed::now_ms();
+        let reboot_grace = if let (Some(folder), Some(id)) = (
+            self.dish_configs_folder(),
+            self.account.as_ref().and_then(AccountFeed::dish),
+        ) {
+            if acct_answered {
+                let up = uplook_cloud::number(&shown.status["deviceState"]["uptimeS"]);
+                uplook_recorder::dish_settings::check_reboot_returned(&folder, &id, up, now);
+            }
+            uplook_recorder::dish_settings::reboot_in_grace(&folder, &id, now).is_some()
+        } else {
+            false
+        };
+        let asleep_or_grace = reboot_grace
+            || matches!(
+                self.active_dish_sleep_status(),
+                Some((
+                    uplook_recorder::dish_settings::SleepStatus::Asleep { .. }
+                        | uplook_recorder::dish_settings::SleepStatus::WakeGrace { .. },
+                    _
+                ))
+            );
         let dish_unreachable: Option<bool> = if self.login_expired || asleep_or_grace {
             None
         } else if self.source == Source::Dish && self.account_shown().is_none() {
@@ -1301,7 +1525,6 @@ impl eframe::App for App {
         } else {
             None
         };
-        let now = feed::now_ms();
         self.alerts.observe(
             &feed_key,
             &shown.status,
@@ -1467,6 +1690,10 @@ impl eframe::App for App {
                                     SettingsAction::OpenDishSettings => {
                                         pending_subview =
                                             Some((Subview::DishSettings, Page::Settings));
+                                    }
+                                    SettingsAction::OpenRouterSettings => {
+                                        pending_subview =
+                                            Some((Subview::RouterSettings, Page::Settings));
                                     }
                                     SettingsAction::SignOutConfirmed => pending_sign_out = true,
                                 }

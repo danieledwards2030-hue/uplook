@@ -407,20 +407,29 @@ fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, 
 /// Suppresses offline alerts while the dish is scheduled asleep or within 15 minutes of waking.
 fn notify_answered(store: &Store, folder: &Path, dish: &str, kit: &mut Kit, answered: bool) {
     kit.unanswered = if answered { 0 } else { kit.unanswered + 1 };
-    let now = now_ms();
+    let now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
+        std::env::var("UPLOOK_FAKE_NOW_MS")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or_else(now_ms)
+    } else {
+        now_ms()
+    };
     if !answered
-        && matches!(
-            dish_settings::saved_sleep_status(folder, dish, now),
-            Some((
-                dish_settings::SleepStatus::Asleep { .. }
-                    | dish_settings::SleepStatus::WakeGrace { .. },
-                _
+        && (dish_settings::reboot_in_grace(folder, dish, now).is_some()
+            || matches!(
+                dish_settings::saved_sleep_status(folder, dish, now),
+                Some((
+                    dish_settings::SleepStatus::Asleep { .. }
+                        | dish_settings::SleepStatus::WakeGrace { .. },
+                    _
+                ))
             ))
-        )
     {
         return;
     }
     if answered {
+        dish_settings::check_reboot_returned(folder, dish, None, now);
         notify::dish_back_after_sleep(store, dish);
     }
     let silent = kit.unanswered >= SILENT_AFTER;

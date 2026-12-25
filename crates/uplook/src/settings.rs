@@ -18,6 +18,7 @@ pub enum SettingsAction {
     None,
     OpenPlan,
     OpenDishSettings,
+    OpenRouterSettings,
     SignOutConfirmed,
 }
 
@@ -131,18 +132,35 @@ impl Settings {
 
             ui.add_space(12.0);
 
-            // Dish settings (Part 5A)
+            // Dish settings & Router settings (Part 5A/5B)
             card(ui, "Dish settings", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(
-                            "Snow melt, sleep schedule, and software update window for the active dish.",
+                            "Snow melt, sleep schedule, software updates, and dish maintenance for the active dish.",
                         )
                         .color(MUTED)
                         .size(13.0),
                     );
                     if outlined_button(ui, "Dish settings").clicked() {
                         action = SettingsAction::OpenDishSettings;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            card(ui, "Router settings", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Router details, reboot, and redacted debug data for the active dish's main router.",
+                        )
+                        .color(MUTED)
+                        .size(13.0),
+                    );
+                    if outlined_button(ui, "Router settings").clicked() {
+                        action = SettingsAction::OpenRouterSettings;
                     }
                 });
             });

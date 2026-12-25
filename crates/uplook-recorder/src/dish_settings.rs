@@ -345,3 +345,92 @@ pub fn overdue_wake_ms(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> 
 pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> bool {
     overdue_wake_ms(cfg, reported_ms, now_ms).is_some()
 }
+
+pub const PENDING_REBOOTS_FILE: &str = "pending-reboots.json";
+/// After a user-started reboot, suppress offline alerts for up to 10 minutes.
+pub const REBOOT_GRACE_MS: f64 = 10.0 * 60_000.0;
+/// Minimum elapsed time before treating a normal reply without an uptime drop as "back".
+pub const REBOOT_SETTLE_MS: f64 = 20_000.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingReboot {
+    pub started_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_uptime_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingRebootsFile {
+    #[serde(default)]
+    dishes: BTreeMap<String, PendingReboot>,
+}
+
+fn load_pending_reboots_file(folder: &Path) -> PendingRebootsFile {
+    fs::read_to_string(folder.join(PENDING_REBOOTS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn record_reboot_started(
+    folder: &Path,
+    dish_id: &str,
+    started_ms: f64,
+    baseline_uptime_s: Option<f64>,
+) -> Result<(), String> {
+    let mut file = load_pending_reboots_file(folder);
+    file.dishes.insert(
+        dish_id.to_owned(),
+        PendingReboot {
+            started_ms,
+            baseline_uptime_s,
+        },
+    );
+    write_private_json(folder, PENDING_REBOOTS_FILE, &file)
+        .map_err(|e| format!("Could not save reboot state: {e}"))
+}
+
+pub fn load_pending_reboot(folder: &Path, dish_id: &str) -> Option<PendingReboot> {
+    load_pending_reboots_file(folder)
+        .dishes
+        .get(dish_id)
+        .cloned()
+}
+
+/// Returns the pending reboot entry if it is still inside the 10-minute grace window.
+pub fn reboot_in_grace(folder: &Path, dish_id: &str, now_ms: f64) -> Option<PendingReboot> {
+    let entry = load_pending_reboot(folder, dish_id)?;
+    let elapsed = now_ms - entry.started_ms;
+    (0.0..REBOOT_GRACE_MS).contains(&elapsed).then_some(entry)
+}
+
+pub fn clear_reboot(folder: &Path, dish_id: &str) {
+    let mut file = load_pending_reboots_file(folder);
+    if file.dishes.remove(dish_id).is_some() {
+        let _ = write_private_json(folder, PENDING_REBOOTS_FILE, &file);
+    }
+}
+
+/// Clears a pending reboot when a real reading confirms the dish is back online.
+/// Returns `true` if a pending reboot was cleared.
+pub fn check_reboot_returned(
+    folder: &Path,
+    dish_id: &str,
+    uptime_s: Option<f64>,
+    now_ms: f64,
+) -> bool {
+    let Some(entry) = load_pending_reboot(folder, dish_id) else {
+        return false;
+    };
+    let uptime_dropped = match (entry.baseline_uptime_s, uptime_s) {
+        (Some(before), Some(now)) => now + 5.0 < before,
+        _ => false,
+    };
+    if uptime_dropped || now_ms - entry.started_ms >= REBOOT_SETTLE_MS {
+        clear_reboot(folder, dish_id);
+        return true;
+    }
+    false
+}

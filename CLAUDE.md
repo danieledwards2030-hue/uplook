@@ -28,6 +28,9 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   no polling): one `wifiGetConfig` when the Router settings page opens, one immediately
   before a router settings change, one after it, and the single narrow write for that click
   (never retried automatically).
+  Only when the user clicks and confirms a maintenance action (never by the background
+  recorder, never retried automatically, no new polling): `reboot` (dish or main router,
+  router under `router-write.lock`), `dishClearObstructionMap`, or `dishStow` (`unstow`).
 - Never let two recorders run against the same kit.
 
 ## The Starlink account
@@ -38,7 +41,8 @@ Called dishylink-rs before; that name stays only where old data is carried over.
 - `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for, `dish_config` (`dishGetConfig`), `router_config` (`wifiGetConfig`),
   and the narrow `set_device_paused`, `rename_device`, `set_snow_melt_mode`,
-  `set_sleep_schedule_changes`, `set_update_window`, and `set_update_deferral` requests.
+  `set_sleep_schedule_changes`, `set_update_window`, `set_update_deferral`,
+  `reboot_dish`, `reboot_router`, `clear_obstruction_map`, and `set_dish_stowed` requests.
   Do not add a general "send any request".
 
 ## Checking work

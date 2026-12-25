@@ -54,12 +54,12 @@ confirmation where it interrupts service.
 | Feature | State |
 | :-- | :-- |
 | Snow melt, sleep schedule, update window and three-day deferral | Done (Part 5A: narrow `dishGetConfig` on open, Refresh click and post-write + single-field `dishSetConfig` writes with apply flags, read-back proof, ambiguous-reply handling matching `router_write.rs` including gRPC 4/14, unreadable replies and login expiry after sending, omitted-default handling including midnight UTC, start + wake time inputs with `"6 h"` length display and clock-change note, midpoint update window labels without raw values, neutral `"Asleep until ..."` across top bar, Home and Dish settings with offline-alert suppression, quiet `OUTAGE_SLEEPING` recorded as `"Scheduled sleep"`, single shared wake-overdue notice keyed to wake time across app and recorder, in-flight write persistence across page changes; verified against fake Starlink including real app and real `--record`, try on real hardware) |
-| Reboot the dish, reset its obstruction map, stow and unstow | To do (Part 5B) |
-| Mesh trust, router firmware and country, router reboot | To do (Part 5B/5C) |
+| Reboot the dish, reset its obstruction map, stow and unstow | Done (Part 5B: narrow single-shot requests with confirmations, motors-only Stow/Unstow, `"Starlink doesn't allow this through your account."` on refusals, shared 10-minute reboot alert suppression via `pending-reboots.json`; unproven through Starlink account — verified against fake Starlink only, do not run on real hardware until approved) |
+| Router reboot | Done (Part 5B: `Router settings` page linked from Settings and Network, `reboot` sent under `router-write.lock` with confirmation; mesh trust, firmware/country edits, DNS in Part 5C) |
 | WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D) |
 | Custom DNS and bypass mode | Logic ported (Part 5C/5E) |
 | Router address | Left out (Uplook reaches the router through the account) |
-| Copy debug data | To do (Part 5B) |
+| Copy debug data | Done (Part 5B: redacted JSON of in-memory status, config, and alerts with preview modal before copying; zero network requests) |
 
 ## Order
 
