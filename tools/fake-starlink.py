@@ -435,7 +435,7 @@ def encode_outage(cause: int, start_ns: int, duration_ns: int) -> bytes:
     return f_varint(1, cause) + f_varint(2, start_ns) + f_varint(3, duration_ns)
 
 
-def encode_dish_history(scenario: str, history_polls: int, base_gps_ns: int) -> bytes:
+def encode_dish_history(scenario: str, history_polls: int, base_gps_ns: int, sleep_outages=None) -> bytes:
     current = int(SAMPLE_HISTORY.get("current", 900)) + history_polls
     hist = (
         f_varint(1, current)
@@ -453,6 +453,9 @@ def encode_dish_history(scenario: str, history_polls: int, base_gps_ns: int) -> 
         if history_polls >= 2:
             new_start = base_gps_ns + 5 * 1_000_000_000
             hist += f_bytes(1009, encode_outage(5, new_start, 42 * 1_000_000_000))
+    if sleep_outages:
+        for start_gps_ns, dur_ns in sleep_outages:
+            hist += f_bytes(1009, encode_outage(11, start_gps_ns, dur_ns))  # SLEEPING
     return f_bytes(2006, hist)
 
 
@@ -610,6 +613,8 @@ class State:
         self.dish_set_config_calls = 0
         self.dish_write_history = []
         self.dish_config_mode = "normal"
+        self.sleep_outages = []
+        self.custom_reported_ms = None
         self.dish_configs = {
             DISH_ID: default_dish_config(),
             DISH_ID_2: default_dish_config(),
@@ -815,6 +820,30 @@ def make_handler(state: State):
                 self.send_response(400)
                 self.end_headers()
                 return
+            if self.path.startswith("/__add_sleep_outage/"):
+                raw_s = self.path.removeprefix("/__add_sleep_outage/").strip()
+                if raw_s.isdigit():
+                    dur_s = int(raw_s)
+                    now_gps_ns = int(time.time() * 1e9) - 315_964_800_000_000_000
+                    start_gps_ns = now_gps_ns - (dur_s + 60) * 1_000_000_000
+                    with state.lock:
+                        state.sleep_outages.append((start_gps_ns, dur_s * 1_000_000_000))
+                    self.send_json({"ok": True, "durationS": dur_s})
+                    return
+                self.send_response(400)
+                self.end_headers()
+                return
+            if self.path.startswith("/__set_reported_ms/"):
+                raw_ms = self.path.removeprefix("/__set_reported_ms/").strip()
+                try:
+                    ms = int(float(raw_ms))
+                    with state.lock:
+                        state.custom_reported_ms = ms
+                    self.send_json({"ok": True, "reportedMs": ms})
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                return
             if self.path.startswith("/auth-rp/auth/user"):
                 if state.scenario == "expired-login" or state.force_expired:
                     self.send_response(401)
@@ -974,7 +1003,13 @@ def make_handler(state: State):
                         ["u", DISH_ID_2, str(now_ns if state.scenario == "write-two-dishes" else quiet_ns), 54321, 0.96],
                     ]
                 else:
-                    rows = [["u", DISH_ID, str(now_ns), 54321, 0.96]]
+                    with state.lock:
+                        ts_ns = (
+                            state.custom_reported_ms * 1_000_000
+                            if state.custom_reported_ms is not None
+                            else now_ns
+                        )
+                    rows = [["u", DISH_ID, str(ts_ns), 54321, 0.96]]
                 self.send_json(
                     {
                         "data": {
@@ -1051,9 +1086,10 @@ def make_handler(state: State):
                     st.dish_history_calls += 1
                     polls = st.dish_history_calls
                     refusing = st.is_dish_refusing()
+                    sleep_outages = list(st.sleep_outages)
                 if refusing:
                     return grpc_frame(b"", status=14, message="dish unreachable")
-                return grpc_frame(encode_dish_history(sc, polls, st.base_gps_ns))
+                return grpc_frame(encode_dish_history(sc, polls, st.base_gps_ns, sleep_outages))
             if op == 2008:  # dishGetObstructionMap
                 return grpc_frame(encode_obstruction_map())
             if op == 2011:  # dishGetConfig
@@ -1077,7 +1113,14 @@ def make_handler(state: State):
                     if mode == "refused":
                         return grpc_frame(b"", status=7, message="permission denied")
                     cfg = st.dish_configs.setdefault(target, default_dish_config())
-                    apply_change = mode not in ("no-effect", "lost-not-applied", "http-504-not-applied")
+                    apply_change = mode not in (
+                        "no-effect",
+                        "lost-not-applied",
+                        "http-504-not-applied",
+                        "status4-not-applied",
+                        "status14-not-applied",
+                        "unreadable-not-applied",
+                    )
                     if apply_change:
                         if sent.get("applySnowMeltMode"):
                             cfg["snowMeltMode"] = sent.get("snowMeltMode", 0)
@@ -1098,6 +1141,17 @@ def make_handler(state: State):
                         return None
                     if mode in ("http-504-applied", "http-504-not-applied"):
                         return ("HTTP", 504, b"gateway timeout")
+                    if mode in ("status4-applied", "status4-not-applied"):
+                        return grpc_frame(b"", status=4, message="deadline exceeded")
+                    if mode in ("status14-applied", "status14-not-applied"):
+                        return grpc_frame(b"", status=14, message="unavailable")
+                    if mode in ("unreadable-applied", "unreadable-not-applied"):
+                        return ("HTTP", 200, b"\x00\x00\x00\x00\x04\xff\xff\xff\xff")
+                    if mode == "expired-after-send":
+                        st.force_expired = True
+                        return grpc_frame(b"", status=16, message="unauthenticated")
+                if mode == "slow-save":
+                    time.sleep(1.5)
                 return grpc_frame(encode_dish_set_config_response(updated))
             if op == 3002:  # wifiGetClients
                 with st.lock:

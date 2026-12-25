@@ -29,7 +29,7 @@ pub struct DishConfigState {
     /// Duration in minutes (1..=1440 when active; 0 means unset/default).
     #[serde(default)]
     pub power_save_duration_minutes: u32,
-    /// Software update window start hour (3, 9, 15, 21; 0 means default/unset).
+    /// Software update window midpoint hour (3, 9, 15, 21; 0 falls in the Overnight window).
     #[serde(default)]
     pub swupdate_reboot_hour: u32,
     #[serde(default)]
@@ -151,15 +151,35 @@ pub fn parse_hhmm(text: &str) -> Option<u32> {
     }
 }
 
-/// Format a software update window value (3, 9, 15, or 21) as a six-hour window.
+/// Format a sleep duration in minutes cleanly (e.g. `"6 h"`, `"6 h 30 min"`, `"45 min"`).
+pub fn format_sleep_length(minutes: u32) -> String {
+    let h = minutes / 60;
+    let m = minutes % 60;
+    match (h, m) {
+        (0, _) => format!("{m} min"),
+        (_, 0) => format!("{h} h"),
+        _ => format!("{h} h {m} min"),
+    }
+}
+
+/// Map any `swupdateRebootHour` (0..=23) to the middle hour of its six-hour window.
+/// `swupdateRebootHour` is the middle of the window, so hour 0 falls in Overnight (3).
+pub fn canonical_update_window_hour(hour: u32) -> u32 {
+    match hour % 24 {
+        0..=5 => 3,
+        6..=11 => 9,
+        12..=17 => 15,
+        _ => 21,
+    }
+}
+
+/// Format any `swupdateRebootHour` as its plain-language six-hour window (no raw numbers).
 pub fn format_update_window(hour: u32) -> String {
-    match hour {
-        3 => "03:00–09:00 (6-hour window, value 3)".into(),
-        9 => "09:00–15:00 (6-hour window, value 9)".into(),
-        15 => "15:00–21:00 (6-hour window, value 15)".into(),
-        21 => "21:00–03:00 (6-hour window, value 21)".into(),
-        0 => "Default (not set)".into(),
-        other => format!("Custom value ({other})"),
+    match canonical_update_window_hour(hour) {
+        3 => "Overnight, around 3 AM (12 AM to 6 AM)".into(),
+        9 => "Morning, around 9 AM (6 AM to 12 PM)".into(),
+        15 => "Afternoon, around 3 PM (12 PM to 6 PM)".into(),
+        _ => "Evening, around 9 PM (6 PM to 12 AM)".into(),
     }
 }
 
@@ -286,15 +306,16 @@ pub fn saved_sleep_status(
     Some((sleep_status(&entry.config, now_ms), entry.is_stale(now_ms)))
 }
 
-/// True when a dish with an active sleep schedule reported shortly before its last
-/// sleep window, is now 15+ minutes past its scheduled wake time, and has not reported
-/// since waking. Used by the recorder to alert without polling the dish.
-pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> bool {
+/// Return the exact scheduled wake timestamp (UTC epoch ms, minute-aligned) when a dish
+/// with an active sleep schedule reported shortly before its last sleep window, is now
+/// 15+ minutes past its scheduled wake time, and has not reported since waking.
+/// Keying notifications to this timestamp ensures midnight UTC never causes a duplicate alert.
+pub fn overdue_wake_ms(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> Option<i64> {
     if !cfg.power_save_mode
         || !(1..=1440).contains(&cfg.power_save_duration_minutes)
         || cfg.power_save_duration_minutes == 1440
     {
-        return false;
+        return None;
     }
     let start = cfg.power_save_start_minutes % 1440;
     let dur = cfg.power_save_duration_minutes;
@@ -303,13 +324,24 @@ pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) 
     let now_utc_min = now_i64.div_euclid(60_000).rem_euclid(1440) as u32;
     let elapsed = (now_utc_min as i32 - start as i32).rem_euclid(1440) as u32;
     if elapsed < dur {
-        return false;
+        return None;
     }
     let since_wake_min = elapsed - dur;
     if since_wake_min < WAKE_GRACE_MINUTES {
-        return false;
+        return None;
     }
-    let last_wake_ms = (minute_floor_ms - i64::from(since_wake_min) * 60_000) as f64;
-    let last_sleep_start_ms = last_wake_ms - f64::from(dur) * 60_000.0;
-    reported_ms >= last_sleep_start_ms - 3_600_000.0 && reported_ms < last_wake_ms
+    let last_wake_ms = minute_floor_ms - i64::from(since_wake_min) * 60_000;
+    let last_sleep_start_ms = last_wake_ms as f64 - f64::from(dur) * 60_000.0;
+    if reported_ms >= last_sleep_start_ms - 3_600_000.0 && reported_ms < last_wake_ms as f64 {
+        Some(last_wake_ms)
+    } else {
+        None
+    }
+}
+
+/// True when a dish with an active sleep schedule reported shortly before its last
+/// sleep window, is now 15+ minutes past its scheduled wake time, and has not reported
+/// since waking. Used by the recorder to alert without polling the dish.
+pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> bool {
+    overdue_wake_ms(cfg, reported_ms, now_ms).is_some()
 }

@@ -429,15 +429,29 @@ impl App {
         }
     }
 
-    pub fn fake_open_sleep_confirm(&mut self, enabled: bool, start_local: &str, duration_min: u32) {
+    pub fn fake_open_sleep_confirm(&mut self, enabled: bool, start_local: &str, wake_local: &str) {
         if self.fake_mode {
             self.dish_settings
-                .open_fake_sleep_confirm(enabled, start_local, duration_min);
+                .open_fake_sleep_confirm(enabled, start_local, wake_local);
         }
+    }
+
+    pub fn fake_dish_settings_writing(&self) -> bool {
+        self.dish_settings.is_writing()
+    }
+
+    pub fn fake_dish_settings_sleep_error(&self) -> Option<String> {
+        self.dish_settings.fake_sleep_error().map(str::to_owned)
     }
 
     pub fn fake_dish_settings_confirm_open(&self) -> bool {
         self.dish_settings.has_confirm_open()
+    }
+
+    pub fn fake_close_dish_settings_confirm(&mut self) {
+        if self.fake_mode {
+            self.dish_settings.close_fake_confirm();
+        }
     }
 
     pub fn show_speedtest_page(&mut self) {
@@ -557,12 +571,13 @@ impl App {
             );
         }
         if let Some(account) = self.account_shown() {
-            let (inet_off, quiet, dish_off, dish_id) = {
+            let (inet_off, quiet, dish_off, acct_err, dish_id) = {
                 let ov = account.overview();
                 (
                     ov.internet_unreachable,
                     ov.dish_quiet,
                     ov.dish_unreachable,
+                    ov.error.is_some(),
                     ov.dish.clone(),
                 )
             };
@@ -573,7 +588,7 @@ impl App {
                     "This computer cannot reach Starlink — check your internet connection.".into(),
                 );
             }
-            if (quiet || dish_off)
+            if (quiet || dish_off || acct_err)
                 && let Some(folder) = self.dish_configs_folder()
                 && let Some(id) = dish_id.as_deref()
                 && let Some((
@@ -589,7 +604,7 @@ impl App {
                 if is_stale {
                     detail.push_str(" (Saved sleep schedule may be out of date.)");
                 }
-                return (AMBER, format!("Asleep until {wake_local_label}"), detail);
+                return (MUTED, format!("Asleep until {wake_local_label}"), detail);
             }
             if quiet {
                 return (
@@ -1033,13 +1048,38 @@ impl App {
                 } else {
                     (None, "Dish".into(), Some("not signed in to Starlink."))
                 };
+                let asleep_owned = if self.account.is_some()
+                    && !self.login_expired
+                    && let Some(folder) = self.dish_configs_folder()
+                    && let Some(id) = dish_id.as_deref()
+                    && let Some((
+                        uplook_recorder::dish_settings::SleepStatus::Asleep {
+                            wake_local_label,
+                            ..
+                        },
+                        is_stale,
+                    )) = uplook_recorder::dish_settings::saved_sleep_status(
+                        &folder,
+                        id,
+                        feed::now_ms(),
+                    ) {
+                    Some((wake_local_label, is_stale))
+                } else {
+                    None
+                };
+                let asleep_info = asleep_owned.as_ref().map(|(w, s)| (w.as_str(), *s));
                 self.dish_settings.show(
                     ui,
                     self.account.is_some(),
                     self.login_expired,
                     dish_id.as_deref(),
                     &dish_name,
-                    dish_off_reason,
+                    asleep_info,
+                    if asleep_info.is_some() {
+                        None
+                    } else {
+                        dish_off_reason
+                    },
                     self.account.as_ref(),
                 );
             }
@@ -1135,6 +1175,8 @@ impl eframe::App for App {
         }
         // Keep any running speed test ticking even when on Home / Activity / Settings!
         self.speedtest.tick(ctx, self.account.as_ref());
+        // Keep any in-flight dish settings write/read finishing even if the user leaves the page (item 8).
+        self.dish_settings.poll_background();
 
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         // Router is read ONLY while Network page is showing (never on subviews/other tabs).
@@ -1324,14 +1366,33 @@ impl eframe::App for App {
                                     (None, false, None, None, None, None, None, false, 0)
                                 };
                                 let local_err = self.shared.read().error.clone();
+                                let home_asleep = if self.account.is_some()
+                                    && !self.login_expired
+                                    && (acct_dish_off || acct_dish_quiet || account_error.is_some())
+                                    && let Some((
+                                        uplook_recorder::dish_settings::SleepStatus::Asleep {
+                                            wake_local_label,
+                                            ..
+                                        },
+                                        is_stale,
+                                    )) = self.active_dish_sleep_status()
+                                {
+                                    Some((wake_local_label, is_stale))
+                                } else {
+                                    None
+                                };
                                 let ctx_info = HomeContext {
                                     signed_in: self.account.is_some(),
                                     login_expired: self.login_expired,
                                     local_dish_mode: self.source == Source::Dish,
                                     local_dish_error: local_err.as_deref(),
                                     account_shown: self.account_shown().is_some(),
-                                    dish_offline: acct_dish_off && !acct_dish_quiet,
-                                    dish_quiet: acct_dish_quiet,
+                                    dish_offline: acct_dish_off
+                                        && !acct_dish_quiet
+                                        && home_asleep.is_none(),
+                                    dish_quiet: acct_dish_quiet && home_asleep.is_none(),
+                                    asleep_until: home_asleep.as_ref().map(|(w, _)| w.as_str()),
+                                    asleep_stale: home_asleep.as_ref().is_some_and(|(_, s)| *s),
                                     internet_unreachable: acct_inet_off,
                                     loaded_ms,
                                     loading,

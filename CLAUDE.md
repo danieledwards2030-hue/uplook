@@ -21,8 +21,9 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   one `wifiGetConfig` immediately before the write (to keep every other device's settings
   unchanged), and one `wifiGetConfig` read-back immediately after to confirm.
   Only when the user opens or changes Dish settings (never by the background recorder,
-  no polling): one `dishGetConfig` when the Dish settings page opens, one `dishGetConfig`
-  after a dish settings change, and the single narrow `dishSetConfig` write for that click.
+  no polling): one `dishGetConfig` when the Dish settings page opens, one per click of the
+  Refresh button on that page, one `dishGetConfig` after a dish settings change, and the
+  single narrow `dishSetConfig` write for that click.
   Only when the user opens or changes Router settings (never by the background recorder,
   no polling): one `wifiGetConfig` when the Router settings page opens, one immediately
   before a router settings change, one after it, and the single narrow write for that click

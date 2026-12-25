@@ -309,7 +309,10 @@ impl Alerts {
     ) {
         let outages: Vec<_> = events
             .iter()
-            .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+            .filter(|e| {
+                outage_event_kind(&e.cause) == EventKind::Outage
+                    && canonical_cause(&e.cause) != "SLEEPING"
+            })
             .collect();
         if !self.outages_baseline_taken {
             // Only lock the baseline once we actually have events (or after dish status arrived).

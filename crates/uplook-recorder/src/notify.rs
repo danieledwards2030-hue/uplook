@@ -131,7 +131,21 @@ fn escape_applescript(input: &str) -> String {
 }
 
 /// Send an OS notification on a background thread so callers never block.
+/// When `UPLOOK_NOTIFY_LOG` is set (fake-Starlink test runs only), also append a JSON line
+/// so tests can count exact notifications emitted by both app and recorder on Linux CI.
 fn send_os_notification(title: String, body: String) {
+    if let Some(path) = std::env::var_os("UPLOOK_NOTIFY_LOG") {
+        let entry = json!({ "title": title, "body": body });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{entry}");
+        }
+        return;
+    }
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
@@ -156,10 +170,37 @@ fn send_os_notification(title: String, body: String) {
 }
 
 fn wanted() -> bool {
+    if std::env::var_os("UPLOOK_NOTIFY_LOG").is_some() {
+        return true;
+    }
     load_pref() == Some(true) && detect_support().0
 }
 
+pub fn format_readable_seconds(seconds: f64) -> String {
+    let whole = seconds.max(0.0).round() as u64;
+    if whole == 0 {
+        return String::new();
+    }
+    let hours = whole / 3600;
+    let minutes = (whole % 3600) / 60;
+    let secs = whole % 60;
+    if hours > 0 && minutes > 0 {
+        format!("{hours} h {minutes} min")
+    } else if hours > 0 {
+        format!("{hours} h")
+    } else if minutes > 0 && secs > 0 {
+        format!("{minutes} min {secs} s")
+    } else if minutes > 0 {
+        format!("{minutes} min")
+    } else {
+        format!("{secs} s")
+    }
+}
+
 pub fn outage_is_news(event: &OutageEvent, now_ms: f64) -> bool {
+    if canonical_cause(&event.cause) == "SLEEPING" {
+        return false;
+    }
     event.duration_ms >= WORTH_TELLING_MS
         && now_ms - (event.start_ms + event.duration_ms) <= STILL_NEWS_MS
 }
@@ -168,13 +209,16 @@ pub fn describe_outage(event: &OutageEvent) -> String {
     let cause = canonical_cause(&event.cause);
     let label = text(&format!("events.{cause}.label"))
         .map_or_else(|| cause.replace('_', " ").to_lowercase(), str::to_owned);
-    match (event.duration_ms / 1000.0).max(0.0).round() as u64 {
-        0 => label,
-        seconds => format!("{label} ({seconds}s)"),
+    let len = format_readable_seconds(event.duration_ms / 1000.0);
+    if len.is_empty() {
+        label
+    } else {
+        format!("{label} ({len})")
     }
 }
 
 /// Tells of an outage that is still news. When not `live` it is only noted as told.
+/// Never notifies for scheduled sleep (`OUTAGE_SLEEPING`).
 pub fn outage(store: &Store, dish: &str, event: &OutageEvent, live: bool, now_ms: f64) {
     if !outage_is_news(event, now_ms) {
         return;
@@ -191,6 +235,37 @@ pub fn outage(store: &Store, dish: &str, event: &OutageEvent, live: bool, now_ms
 
 fn alert_prefix(dish: &str, source: AlertSource) -> String {
     format!("alert-{dish}:{}:", source.name())
+}
+
+/// Shared one-shot notification when a dish fails to return 15 minutes after a scheduled wake.
+/// Claims BOTH the wake-time key (`wake_ms`, never the UTC day) and the shared
+/// `system:dishUnreachable` alert key so the app and recorder send at most ONE notification total.
+pub fn sleep_wake_overdue(
+    store: &Store,
+    dish: &str,
+    wake_ms: i64,
+    is_stale: bool,
+    now_ms: f64,
+) -> bool {
+    let wake_key = format!("sleep-wake-overdue-{dish}-{wake_ms}");
+    let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
+    let first_wake = store.claim_notice(&wake_key, now_ms).unwrap_or(false);
+    let first_unreach = store.claim_notice(&unreach_key, now_ms).unwrap_or(false);
+    if first_wake && first_unreach && wanted() {
+        let stale_note = if is_stale {
+            " (Saved sleep schedule may be out of date.)"
+        } else {
+            ""
+        };
+        send_os_notification(
+            "Dish did not return after sleep".into(),
+            format!(
+                "Your dish has not reported 15 minutes after its scheduled wake time.{stale_note}"
+            ),
+        );
+        return true;
+    }
+    false
 }
 
 /// Tells of an alert that began or ended. When not `live` it is only noted as told.

@@ -83,6 +83,8 @@ pub struct HomeContext<'a> {
     pub account_shown: bool,
     pub dish_offline: bool,
     pub dish_quiet: bool,
+    pub asleep_until: Option<&'a str>,
+    pub asleep_stale: bool,
     pub internet_unreachable: bool,
     pub loaded_ms: Option<f64>,
     pub loading: bool,
@@ -124,7 +126,10 @@ impl Overview {
         let samples = &shown.samples[..];
         let newest = samples.last();
         let wide = ui.available_width() >= 860.0;
-        let stale = info.dish_quiet || info.dish_offline || info.login_expired;
+        let stale = info.dish_quiet
+            || info.dish_offline
+            || info.asleep_until.is_some()
+            || info.login_expired;
 
         let mut scroll = egui::ScrollArea::vertical().id_salt("home_scroll");
         if let Some(offset) = ui
@@ -151,7 +156,12 @@ impl Overview {
                 ui.add_space(10.0);
             }
 
-            if info.dish_quiet && !info.login_expired {
+            if let Some(wake) = info.asleep_until
+                && !info.login_expired
+            {
+                dish_asleep_banner(ui, wake, info.asleep_stale);
+                ui.add_space(10.0);
+            } else if info.dish_quiet && !info.login_expired {
                 quiet_dish_banner(ui, info.loaded_ms);
                 ui.add_space(10.0);
             } else if info.dish_offline && !info.login_expired {
@@ -599,6 +609,7 @@ fn status_strip(
             });
 
             if let Some(err) = info.account_error
+                && info.asleep_until.is_none()
                 && !info.dish_quiet
                 && !info.dish_offline
                 && !info.internet_unreachable
@@ -669,6 +680,38 @@ fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
             ui.label(
                 RichText::new(format!(
                     "This dish has not reported to Starlink in over an hour, which is normal if it is switched off. Uplook will not send repeated offline alerts for it. {last}"
+                ))
+                .color(MUTED)
+                .size(12.0),
+            );
+        });
+}
+
+fn dish_asleep_banner(ui: &mut egui::Ui, wake_label: &str, is_stale: bool) {
+    let stale_note = if is_stale {
+        " Saved sleep schedule may be out of date."
+    } else {
+        ""
+    };
+    egui::Frame::new()
+        .fill(SURFACE_ALT)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                dot(ui, MUTED);
+                ui.label(
+                    RichText::new(format!("Asleep until {wake_label}"))
+                        .strong()
+                        .color(TEXT)
+                        .size(13.0),
+                );
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "Your dish is asleep on its schedule. Internet is off until it wakes.{stale_note}"
                 ))
                 .color(MUTED)
                 .size(12.0),

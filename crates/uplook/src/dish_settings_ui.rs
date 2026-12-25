@@ -1,6 +1,7 @@
 //! Dish settings page (Part 5A): snow melt, sleep schedule, and software updates.
-//! Reads `dishGetConfig` once when opened and once after each user-initiated change.
-//! Never polls, never queues changes for later, and shows "Saved" only after read-back confirms.
+//! Reads `dishGetConfig` once when opened, once per Refresh click, and once after each
+//! user-initiated change. Never queues changes for later, keeps in-flight changes and
+//! results when leaving the page, and shows "Saved" only when the follow-up check matches.
 
 use crate::account::{
     AccountFeed, DishConfigChange, DishConfigReadOutcome, DishConfigWriteOutcome,
@@ -14,8 +15,9 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::sync::mpsc::{Receiver, channel};
 use uplook_cloud::{SnowMeltMode, UPDATE_WINDOW_HOURS};
 use uplook_recorder::dish_settings::{
-    DishConfigState, SleepStatus, format_minutes_12h, format_minutes_24h, format_update_window,
-    local_to_utc_minutes, parse_hhmm, sleep_status, utc_offset_minutes_at, utc_to_local_minutes,
+    DishConfigState, SleepStatus, canonical_update_window_hour, format_minutes_12h,
+    format_minutes_24h, format_sleep_length, format_update_window, local_to_utc_minutes,
+    parse_hhmm, sleep_status, utc_offset_minutes_at, utc_to_local_minutes,
 };
 
 #[derive(Clone)]
@@ -43,6 +45,7 @@ pub struct DishSettingsPage {
     read_error: Option<String>,
     read_rx: Option<Receiver<DishConfigReadOutcome>>,
     write_rx: Option<Receiver<DishConfigWriteOutcome>>,
+    write_dish_id: Option<String>,
     banner: Option<Banner>,
     confirm: Option<PendingConfirm>,
     needs_initial_read: bool,
@@ -51,15 +54,24 @@ pub struct DishSettingsPage {
     draft_snow_melt: Option<SnowMeltMode>,
     draft_sleep_enabled: bool,
     draft_sleep_start_local: String,
-    draft_sleep_duration: String,
+    draft_sleep_wake_local: String,
     draft_sleep_error: Option<String>,
     draft_update_hour: Option<u32>,
     draft_defer_updates: bool,
 }
 
 impl DishSettingsPage {
-    /// Mark the page freshly opened so it triggers one `dishGetConfig` read for the active dish.
+    /// Called when opening Dish settings. Preserves any in-flight write and its result
+    /// when returning to the same dish (item 8).
     pub fn on_open(&mut self, dish_id: Option<&str>, dish_name: &str) {
+        if self.dish_id.as_deref() == dish_id {
+            self.dish_name = dish_name.to_owned();
+            // Do not wipe in-flight writes or result banners when coming back to the page.
+            if self.loaded.is_none() && self.read_rx.is_none() && self.write_rx.is_none() {
+                self.needs_initial_read = true;
+            }
+            return;
+        }
         self.reset_for_dish(dish_id, dish_name);
         self.needs_initial_read = true;
     }
@@ -70,33 +82,126 @@ impl DishSettingsPage {
         self.loaded = None;
         self.read_error = None;
         self.read_rx = None;
-        self.write_rx = None;
-        self.banner = None;
         self.confirm = None;
         self.draft_snow_melt = None;
         self.draft_sleep_enabled = false;
         self.draft_sleep_start_local.clear();
-        self.draft_sleep_duration.clear();
+        self.draft_sleep_wake_local.clear();
         self.draft_sleep_error = None;
         self.draft_update_hour = None;
         self.draft_defer_updates = false;
+        // Keep `write_rx` alive if a change is still in flight so we block a second write
+        // until the first finishes; clear stale banner only when nothing is in flight.
+        if self.write_rx.is_none() {
+            self.banner = None;
+        }
+    }
+
+    /// Poll async reads and writes every frame (even when the user leaves this page).
+    pub fn poll_background(&mut self) {
+        if let Some(rx) = &self.read_rx
+            && let Ok(outcome) = rx.try_recv()
+        {
+            self.read_rx = None;
+            match outcome {
+                DishConfigReadOutcome::Loaded {
+                    dish_id: id,
+                    config,
+                    read_ms,
+                } if self.dish_id.as_deref() == Some(id.as_str()) => {
+                    self.read_error = None;
+                    self.sync_drafts(&config, read_ms);
+                    self.loaded = Some((config, read_ms));
+                }
+                DishConfigReadOutcome::Failed {
+                    dish_id: id,
+                    message,
+                } if self.dish_id.as_deref() == Some(id.as_str()) => {
+                    self.loaded = None;
+                    self.read_error = Some(message);
+                }
+                DishConfigReadOutcome::SignedOut => {
+                    self.loaded = None;
+                    self.read_error = Some("Your Starlink login expired. Sign in again.".into());
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(rx) = &self.write_rx
+            && let Ok(outcome) = rx.try_recv()
+        {
+            self.write_rx = None;
+            let sent_for = self.write_dish_id.take();
+            match outcome {
+                DishConfigWriteOutcome::Saved {
+                    dish_id: id,
+                    config,
+                    read_ms,
+                } => {
+                    if self.dish_id.as_deref() == Some(id.as_str()) {
+                        self.sync_drafts(&config, read_ms);
+                        self.loaded = Some((config, read_ms));
+                        self.banner = Some(Banner::Saved("Saved".into()));
+                    } else if sent_for.as_deref() == Some(id.as_str()) {
+                        self.banner = Some(Banner::Saved("Saved".into()));
+                    }
+                }
+                DishConfigWriteOutcome::NoEffect {
+                    dish_id: id,
+                    config,
+                    read_ms,
+                    message,
+                } => {
+                    if self.dish_id.as_deref() == Some(id.as_str()) {
+                        self.sync_drafts(&config, read_ms);
+                        self.loaded = Some((config, read_ms));
+                    }
+                    self.banner = Some(Banner::Warning(message));
+                }
+                DishConfigWriteOutcome::Unconfirmed {
+                    dish_id: id,
+                    read_back,
+                    read_ms,
+                    message,
+                } => {
+                    if self.dish_id.as_deref() == Some(id.as_str())
+                        && let (Some(cfg), Some(ms)) = (read_back, read_ms)
+                    {
+                        self.sync_drafts(&cfg, ms);
+                        self.loaded = Some((cfg, ms));
+                    }
+                    self.banner = Some(Banner::Warning(message));
+                }
+                DishConfigWriteOutcome::Refused { dish_id, message } => {
+                    if self.dish_id.as_deref() == Some(dish_id.as_str()) {
+                        self.banner = Some(Banner::Error(message));
+                    }
+                }
+                DishConfigWriteOutcome::DishSwitched => {
+                    self.banner = Some(Banner::Warning(
+                        "Cancelled because you switched dishes.".into(),
+                    ));
+                }
+            }
+        }
     }
 
     fn sync_drafts(&mut self, cfg: &DishConfigState, at_ms: f64) {
         let offset = utc_offset_minutes_at(at_ms.floor() as i64);
         let local_start = utc_to_local_minutes(cfg.power_save_start_minutes, offset);
+        let dur = if cfg.power_save_duration_minutes > 0 {
+            cfg.power_save_duration_minutes
+        } else {
+            360
+        };
+        let local_wake = (local_start + dur) % 1440;
         self.draft_snow_melt = Some(cfg.snow_melt());
         self.draft_sleep_enabled = cfg.power_save_mode;
         self.draft_sleep_start_local = format_minutes_24h(local_start);
-        self.draft_sleep_duration = if cfg.power_save_duration_minutes > 0 {
-            cfg.power_save_duration_minutes.to_string()
-        } else {
-            String::new()
-        };
+        self.draft_sleep_wake_local = format_minutes_24h(local_wake);
         self.draft_sleep_error = None;
-        self.draft_update_hour = UPDATE_WINDOW_HOURS
-            .contains(&cfg.swupdate_reboot_hour)
-            .then_some(cfg.swupdate_reboot_hour);
+        self.draft_update_hour = Some(canonical_update_window_hour(cfg.swupdate_reboot_hour));
         self.draft_defer_updates = cfg.swupdate_three_day_deferral_enabled;
     }
 
@@ -116,6 +221,10 @@ impl DishSettingsPage {
         self.read_rx.is_some() || self.write_rx.is_some()
     }
 
+    pub fn is_writing(&self) -> bool {
+        self.write_rx.is_some()
+    }
+
     pub fn has_confirm_open(&self) -> bool {
         self.confirm.is_some()
     }
@@ -126,6 +235,7 @@ impl DishSettingsPage {
         {
             self.banner = None;
             let (tx, rx) = channel();
+            self.write_dish_id = Some(dish_id.clone());
             self.write_rx = Some(rx);
             account.write_dish_config(dish_id, change, tx);
         }
@@ -135,31 +245,41 @@ impl DishSettingsPage {
         &mut self,
         enabled: bool,
         start_local_hhmm: &str,
-        duration_min: u32,
+        wake_local_hhmm: &str,
     ) {
         self.draft_sleep_enabled = enabled;
         self.draft_sleep_start_local = start_local_hhmm.to_owned();
-        self.draft_sleep_duration = duration_min.to_string();
+        self.draft_sleep_wake_local = wake_local_hhmm.to_owned();
         if let Some((cfg, _)) = self.loaded.clone() {
             self.queue_sleep_confirm(&cfg);
         }
+    }
+
+    pub fn fake_sleep_error(&self) -> Option<&str> {
+        self.draft_sleep_error.as_deref()
+    }
+
+    pub fn close_fake_confirm(&mut self) {
+        self.confirm = None;
     }
 
     fn queue_sleep_confirm(&mut self, current: &DishConfigState) {
         self.draft_sleep_error = None;
         let Some(local_start) = parse_hhmm(&self.draft_sleep_start_local) else {
             self.draft_sleep_error =
-                Some("Enter start time as HH:MM (24-hour, 00:00–23:59).".into());
+                Some("Enter a start time in 24-hour format (for example, 23:00).".into());
             return;
         };
-        let duration: u32 = match self.draft_sleep_duration.trim().parse() {
-            Ok(d) if (1..=1440).contains(&d) => d,
-            _ => {
-                self.draft_sleep_error =
-                    Some("Duration must be between 1 and 1440 minutes.".into());
-                return;
-            }
+        let Some(local_wake) = parse_hhmm(&self.draft_sleep_wake_local) else {
+            self.draft_sleep_error =
+                Some("Enter a wake time in 24-hour format (for example, 06:00).".into());
+            return;
         };
+        if local_start == local_wake {
+            self.draft_sleep_error = Some("Start time and wake time can't be the same.".into());
+            return;
+        }
+        let duration = (local_wake as i32 - local_start as i32).rem_euclid(1440) as u32;
         let offset = utc_offset_minutes_at(now_ms().floor() as i64);
         let new_start_utc = local_to_utc_minutes(local_start, offset);
         let enabled_opt = (self.draft_sleep_enabled != current.power_save_mode)
@@ -171,14 +291,12 @@ impl DishSettingsPage {
             self.draft_sleep_error = Some("No sleep schedule changes to save.".into());
             return;
         }
-        let wake_local = (local_start + duration) % 1440;
         let summary = if self.draft_sleep_enabled {
             format!(
-                "Sleep from {} to {} local time ({} min; starts at {} UTC on the dish).",
+                "Sleep from {} to {} ({}).",
                 format_minutes_12h(local_start),
-                format_minutes_12h(wake_local),
-                duration,
-                format_minutes_24h(new_start_utc),
+                format_minutes_12h(local_wake),
+                format_sleep_length(duration),
             )
         } else {
             "Turn off the dish sleep schedule.".to_owned()
@@ -215,22 +333,34 @@ impl DishSettingsPage {
         login_expired: bool,
         dish_id: Option<&str>,
         dish_name: &str,
+        asleep_info: Option<(&str, bool)>,
         dish_off_reason: Option<&str>,
         account: Option<&AccountFeed>,
     ) {
-        // Rule 6: close confirmations and reset state if the selected dish changes.
-        if self.dish_id.as_deref() != dish_id {
+        // Close confirmation and reset drafts if the selected dish changes.
+        // If the login expired mid-session, keep the dish name and write banner visible so the
+        // user sees that an in-flight change may have been applied.
+        if login_expired && dish_id.is_none() {
+            self.confirm = None;
+            self.read_rx = None;
+        } else if self.dish_id.as_deref() != dish_id {
             self.reset_for_dish(dish_id, dish_name);
             self.needs_initial_read = true;
         } else if self.dish_name != dish_name {
             self.dish_name = dish_name.to_owned();
         }
 
+        // Poll any in-flight read or write immediately.
+        self.poll_background();
+
+        let unavailable_reason = asleep_info.is_some() || dish_off_reason.is_some();
+
         // One `dishGetConfig` when opening the page (never polled).
         if self.needs_initial_read
             && signed_in
             && !login_expired
-            && dish_off_reason.is_none()
+            && !unavailable_reason
+            && self.write_rx.is_none()
             && let (Some(feed), Some(id)) = (account, dish_id)
         {
             self.needs_initial_read = false;
@@ -239,96 +369,9 @@ impl DishSettingsPage {
             feed.read_dish_config(id.to_owned(), tx);
         }
 
-        // Poll async read completion.
-        if let Some(rx) = &self.read_rx
-            && let Ok(outcome) = rx.try_recv()
-        {
-            self.read_rx = None;
-            match outcome {
-                DishConfigReadOutcome::Loaded {
-                    dish_id: id,
-                    config,
-                    read_ms,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    self.read_error = None;
-                    self.sync_drafts(&config, read_ms);
-                    self.loaded = Some((config, read_ms));
-                }
-                DishConfigReadOutcome::Failed {
-                    dish_id: id,
-                    message,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    self.loaded = None;
-                    self.read_error = Some(message);
-                }
-                DishConfigReadOutcome::SignedOut => {
-                    self.loaded = None;
-                    self.read_error = Some("Your Starlink login expired. Sign in again.".into());
-                }
-                _ => {}
-            }
-        }
-
-        // Poll async write completion.
-        if let Some(rx) = &self.write_rx
-            && let Ok(outcome) = rx.try_recv()
-        {
-            self.write_rx = None;
-            match outcome {
-                DishConfigWriteOutcome::Saved {
-                    dish_id: id,
-                    config,
-                    read_ms,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    self.sync_drafts(&config, read_ms);
-                    self.loaded = Some((config, read_ms));
-                    self.banner = Some(Banner::Saved("Saved — confirmed by read-back.".into()));
-                }
-                DishConfigWriteOutcome::NoEffect {
-                    dish_id: id,
-                    config,
-                    read_ms,
-                    message,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    self.sync_drafts(&config, read_ms);
-                    self.loaded = Some((config, read_ms));
-                    self.banner = Some(Banner::Warning(message));
-                }
-                DishConfigWriteOutcome::Unconfirmed {
-                    dish_id: id,
-                    read_back,
-                    read_ms,
-                    message,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    if let (Some(cfg), Some(ms)) = (read_back, read_ms) {
-                        self.sync_drafts(&cfg, ms);
-                        self.loaded = Some((cfg, ms));
-                    }
-                    self.banner = Some(Banner::Warning(message));
-                }
-                DishConfigWriteOutcome::Refused {
-                    dish_id: id,
-                    message,
-                } if self.dish_id.as_deref() == Some(id.as_str()) => {
-                    self.banner = Some(Banner::Error(message));
-                }
-                DishConfigWriteOutcome::DishSwitched => {
-                    self.banner = Some(Banner::Warning(
-                        "Cancelled because you switched dishes.".into(),
-                    ));
-                }
-                DishConfigWriteOutcome::SignedOut => {
-                    self.banner = Some(Banner::Error(
-                        "Your Starlink login expired. Sign in again.".into(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-
         let controls_enabled = signed_in
             && !login_expired
-            && dish_off_reason.is_none()
+            && !unavailable_reason
             && self.loaded.is_some()
             && self.write_rx.is_none()
             && self.read_rx.is_none();
@@ -346,7 +389,7 @@ impl DishSettingsPage {
                     && let Some(id) = dish_id
                     && signed_in
                     && !login_expired
-                    && dish_off_reason.is_none()
+                    && !unavailable_reason
                     && self.read_rx.is_none()
                     && self.write_rx.is_none()
                     && outlined_button(ui, "Refresh").clicked()
@@ -358,25 +401,41 @@ impl DishSettingsPage {
             });
             ui.add_space(6.0);
 
-            if !signed_in {
-                status_text(
-                    ui,
-                    MUTED,
-                    "Sign in to your Starlink account to view or change dish settings.",
-                );
-                ui.add_space(10.0);
-            } else if login_expired {
+            if login_expired {
                 status_text(
                     ui,
                     AMBER,
                     "Your Starlink login expired. Sign in again to change dish settings.",
                 );
                 ui.add_space(10.0);
+            } else if !signed_in {
+                status_text(
+                    ui,
+                    MUTED,
+                    "Sign in to your Starlink account to view or change dish settings.",
+                );
+                ui.add_space(10.0);
+            } else if let Some((wake_label, is_stale)) = asleep_info {
+                let stale_note = if is_stale {
+                    " Saved sleep schedule may be out of date."
+                } else {
+                    ""
+                };
+                status_text(
+                    ui,
+                    MUTED,
+                    &format!(
+                        "Asleep until {wake_label}. Settings can be changed after it wakes.{stale_note}"
+                    ),
+                );
+                ui.add_space(10.0);
             } else if let Some(why) = dish_off_reason {
                 status_text(
                     ui,
                     AMBER,
-                    &format!("Settings are disabled: {why} Uplook never saves changes to send later."),
+                    &format!(
+                        "Settings are disabled: {why} Uplook never saves changes to send later."
+                    ),
                 );
                 ui.add_space(10.0);
             } else if self.read_rx.is_some() {
@@ -385,11 +444,14 @@ impl DishSettingsPage {
                     ui.label(RichText::new("Reading current dish settings…").color(MUTED));
                 });
                 ui.add_space(10.0);
-            } else if self.write_rx.is_some() {
+            }
+
+            if self.write_rx.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new("Sending change and reading back to confirm…").color(MUTED),
+                        RichText::new("Saving your change… Wait for it to finish before making another change.")
+                            .color(MUTED),
                     );
                 });
                 ui.add_space(10.0);
@@ -471,49 +533,39 @@ impl DishSettingsPage {
             card(ui, "Sleep schedule", |ui| {
                 let now = now_ms();
                 let offset = utc_offset_minutes_at(now.floor() as i64);
-                let status_label = match &self.loaded {
-                    None => "Unknown".to_owned(),
-                    Some((cfg, _)) => match sleep_status(cfg, now) {
-                        SleepStatus::Disabled => "Off".to_owned(),
-                        SleepStatus::Asleep {
-                            wake_local_label, ..
-                        } => format!("Asleep until {wake_local_label}"),
-                        SleepStatus::WakeGrace { .. } => "Waking up (grace window)".to_owned(),
-                        SleepStatus::Awake { .. } => {
-                            let start_l =
-                                utc_to_local_minutes(cfg.power_save_start_minutes, offset);
-                            let wake_l = (start_l + cfg.power_save_duration_minutes) % 1440;
-                            format!(
-                                "On — {} to {} local ({} min)",
-                                format_minutes_12h(start_l),
-                                format_minutes_12h(wake_l),
-                                cfg.power_save_duration_minutes
-                            )
-                        }
-                    },
+                let status_label = if let Some((wake_label, _)) = asleep_info {
+                    format!("Asleep until {wake_label}")
+                } else {
+                    match &self.loaded {
+                        None => "Unknown".to_owned(),
+                        Some((cfg, _)) => match sleep_status(cfg, now) {
+                            SleepStatus::Disabled => "Off".to_owned(),
+                            SleepStatus::Asleep {
+                                wake_local_label, ..
+                            } => format!("Asleep until {wake_local_label}"),
+                            SleepStatus::WakeGrace { .. } => "Waking up".to_owned(),
+                            SleepStatus::Awake { .. } => {
+                                let start_l =
+                                    utc_to_local_minutes(cfg.power_save_start_minutes, offset);
+                                let wake_l = (start_l + cfg.power_save_duration_minutes) % 1440;
+                                format!(
+                                    "On — {} to {} ({})",
+                                    format_minutes_12h(start_l),
+                                    format_minutes_12h(wake_l),
+                                    format_sleep_length(cfg.power_save_duration_minutes)
+                                )
+                            }
+                        },
+                    }
                 };
                 fact(ui, "Current schedule", &status_label, TEXT);
-                if let Some((cfg, read_ms)) = &self.loaded {
-                    fact(
-                        ui,
-                        "Stored on dish (UTC)",
-                        &format!(
-                            "{} UTC ({} min)",
-                            format_minutes_24h(cfg.power_save_start_minutes),
-                            cfg.power_save_duration_minutes
-                        ),
-                        MUTED,
-                    );
+                if let Some((_, read_ms)) = &self.loaded {
                     let age_label = time_since(*read_ms);
                     let stale = now - *read_ms > uplook_recorder::dish_settings::STALE_CONFIG_MS;
                     let note = if stale {
-                        format!(
-                            "Last read {age_label} — may be out of date for the background recorder."
-                        )
+                        format!("Last checked {age_label} — saved schedule may be out of date.")
                     } else {
-                        format!(
-                            "Last read {age_label}. The background recorder uses this saved schedule without polling."
-                        )
+                        format!("Last checked {age_label}. Background monitoring uses this saved schedule.")
                     };
                     ui.label(
                         RichText::new(note)
@@ -533,34 +585,40 @@ impl DishSettingsPage {
                 ui.add_enabled_ui(controls_enabled, |ui| {
                     ui.checkbox(&mut self.draft_sleep_enabled, "Enable sleep schedule");
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Start (local HH:MM)").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Start time (HH:MM)").color(MUTED).size(12.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft_sleep_start_local)
                                 .desired_width(72.0),
                         );
-                        ui.label(RichText::new("Duration (1–1440 min)").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Wake time (HH:MM)").color(MUTED).size(12.5));
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.draft_sleep_duration)
+                            egui::TextEdit::singleline(&mut self.draft_sleep_wake_local)
                                 .desired_width(72.0),
                         );
                     });
-                    if let (Some(start_l), Ok(dur)) = (
+                    if let (Some(start_l), Some(wake_l)) = (
                         parse_hhmm(&self.draft_sleep_start_local),
-                        self.draft_sleep_duration.trim().parse::<u32>(),
-                    ) && (1..=1440).contains(&dur)
-                    {
-                        let wake_l = (start_l + dur) % 1440;
-                        let start_utc = local_to_utc_minutes(start_l, offset);
-                        ui.label(
-                            RichText::new(format!(
-                                "Local window: {} to {}  (saves as {} UTC)",
-                                format_minutes_12h(start_l),
-                                format_minutes_12h(wake_l),
-                                format_minutes_24h(start_utc)
-                            ))
-                            .color(MUTED)
-                            .size(12.0),
-                        );
+                        parse_hhmm(&self.draft_sleep_wake_local),
+                    ) {
+                        if start_l == wake_l {
+                            ui.label(
+                                RichText::new("Start time and wake time can't be the same.")
+                                    .color(AMBER)
+                                    .size(12.0),
+                            );
+                        } else {
+                            let dur = (wake_l as i32 - start_l as i32).rem_euclid(1440) as u32;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sleeps from {} to {} ({})",
+                                    format_minutes_12h(start_l),
+                                    format_minutes_12h(wake_l),
+                                    format_sleep_length(dur),
+                                ))
+                                .color(MUTED)
+                                .size(12.0),
+                            );
+                        }
                     }
                     if let Some(err) = &self.draft_sleep_error {
                         ui.label(RichText::new(err).color(CRITICAL).size(12.0));
@@ -617,7 +675,9 @@ impl DishSettingsPage {
                         .loaded
                         .as_ref()
                         .zip(chosen)
-                        .is_some_and(|((c, _), h)| c.swupdate_reboot_hour != h);
+                        .is_some_and(|((c, _), h)| {
+                            canonical_update_window_hour(c.swupdate_reboot_hour) != h
+                        });
                     ui.add_space(6.0);
                     if ui
                         .add_enabled(
@@ -638,16 +698,10 @@ impl DishSettingsPage {
                     }
 
                     ui.add_space(12.0);
-                    ui.checkbox(
-                        &mut self.draft_defer_updates,
-                        "Defer updates for 3 days",
-                    );
-                    let defer_changed = self
-                        .loaded
-                        .as_ref()
-                        .is_some_and(|(c, _)| {
-                            c.swupdate_three_day_deferral_enabled != self.draft_defer_updates
-                        });
+                    ui.checkbox(&mut self.draft_defer_updates, "Defer updates for 3 days");
+                    let defer_changed = self.loaded.as_ref().is_some_and(|(c, _)| {
+                        c.swupdate_three_day_deferral_enabled != self.draft_defer_updates
+                    });
                     ui.add_space(6.0);
                     if ui
                         .add_enabled(
@@ -715,10 +769,12 @@ impl DishSettingsPage {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if primary_button(ui, "Confirm").clicked()
+                                && self.write_rx.is_none()
                                 && let Some(feed) = account
                             {
                                 self.banner = None;
                                 let (tx, rx) = channel();
+                                self.write_dish_id = Some(pending.dish_id.clone());
                                 self.write_rx = Some(rx);
                                 feed.write_dish_config(
                                     pending.dish_id.clone(),

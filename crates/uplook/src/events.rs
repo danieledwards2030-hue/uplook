@@ -85,10 +85,15 @@ pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
     let cause = canonical_cause(&event.cause);
     let label = text(&format!("events.{cause}.label"))
         .map_or_else(|| cause.replace('_', " ").to_lowercase(), ToOwned::to_owned);
-    let (kind_color, kind_name) = match outage_event_kind(&event.cause) {
-        EventKind::Outage => (CRITICAL, "Outage"),
-        EventKind::Degraded => (AMBER, "Degraded"),
-        EventKind::Info => (MUTED, "Info"),
+    let is_sleep = cause == "SLEEPING";
+    let (kind_color, kind_name) = if is_sleep {
+        (MUTED, "Sleep")
+    } else {
+        match outage_event_kind(&event.cause) {
+            EventKind::Outage => (CRITICAL, "Outage"),
+            EventKind::Degraded => (AMBER, "Degraded"),
+            EventKind::Info => (MUTED, "Info"),
+        }
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -103,7 +108,12 @@ pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
         ui.label(RichText::new(label).color(TEXT).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if event.duration_ms > 0.0 {
-                chip(ui, MUTED, &duration(event.duration_ms / 1000.0));
+                let len = if is_sleep {
+                    uplook_recorder::notify::format_readable_seconds(event.duration_ms / 1000.0)
+                } else {
+                    duration(event.duration_ms / 1000.0)
+                };
+                chip(ui, MUTED, &len);
             }
         });
     });

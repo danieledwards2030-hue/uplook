@@ -164,6 +164,9 @@ impl PreviewTour {
             "part5a-dish-settings-ui" => self.advance_part5a_dish_settings_ui(app, ctx),
             "part5a-dish-settings-write" => self.advance_part5a_dish_settings_write(app, ctx),
             "part5a-dish-switch" => self.advance_part5a_dish_switch(app, ctx),
+            "part5a-asleep-ui" => self.advance_part5a_asleep_ui(app, ctx),
+            "part5a-leave-mid-change" => self.advance_part5a_leave_mid_change(app, ctx),
+            "part5a-overdue-app" => self.advance_part5a_overdue_app(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -1354,7 +1357,12 @@ impl PreviewTour {
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             4 => {
-                app.fake_open_sleep_confirm(true, "23:00", 420);
+                app.fake_open_sleep_confirm(true, "23:00", "23:00");
+                println!(
+                    "P5A_SAME_TIME_ERR={}",
+                    app.fake_dish_settings_sleep_error().unwrap_or_default()
+                );
+                app.fake_open_sleep_confirm(true, "23:00", "06:00");
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             5 => {
@@ -1371,6 +1379,7 @@ impl PreviewTour {
             }
             8 => {
                 // Re-open clean Dish settings at 720x520 (no modal).
+                app.fake_close_dish_settings_confirm();
                 app.fake_open_dish_settings();
                 self.due = Instant::now() + Duration::from_millis(500);
             }
@@ -1473,7 +1482,7 @@ impl PreviewTour {
                     return;
                 }
                 self.retries = 0;
-                app.fake_open_sleep_confirm(true, "23:00", 420);
+                app.fake_open_sleep_confirm(true, "23:00", "06:00");
                 self.due = Instant::now() + Duration::from_millis(300);
             }
             2 => {
@@ -1490,6 +1499,145 @@ impl PreviewTour {
                     app.fake_dish_settings_confirm_open()
                 );
                 self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part5a_asleep_ui(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                self.save(ctx, "home_asleep_1080.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                self.save(ctx, "home_asleep_720.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            4 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            5 => {
+                self.save(ctx, "dish_settings_asleep_1080.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            6 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            7 => {
+                self.save(ctx, "dish_settings_asleep_720.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part5a_leave_mid_change(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if !app.fake_dish_settings_loaded() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_dish_settings_write(crate::account::DishConfigChange::SnowMelt(
+                    uplook_cloud::SnowMeltMode::AlwaysOn,
+                ));
+                // Immediately leave the page for Home while the slow write is in flight.
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            2 => {
+                println!(
+                    "P5A_WRITING_WHILE_AWAY={}",
+                    app.fake_dish_settings_writing()
+                );
+                if app.fake_dish_settings_writing() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            3 => {
+                println!(
+                    "P5A_BANNER={}",
+                    app.fake_dish_settings_banner().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part5a_overdue_app(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                if self.retries == 0
+                    && let Some(store_dir) = std::env::var_os("UPLOOK_PREVIEW_STORE_DIR")
+                {
+                    app.use_temp_alert_store(&PathBuf::from(store_dir));
+                }
+                app.show_page(Page::Home);
+                if !app.offline_state_ready() && self.retries < 120 {
+                    if self.retries.is_multiple_of(6) {
+                        app.trigger_fake_refresh();
+                    }
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.retries = 0;
+                let (unreach, quiet, loaded) = app.account_status_flags();
+                println!("P5A_OVERDUE_APP unreachable={unreach} quiet={quiet} loaded={loaded}");
+                self.due = Instant::now() + Duration::from_millis(400);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

@@ -3,10 +3,13 @@
 
 use std::env;
 use uplook_cloud::{Account, CloudError, Session, SnowMeltMode};
+use uplook_core::telemetry::{OutageEvent, Severity};
 use uplook_recorder::dish_settings::{
-    SleepStatus, format_minutes_12h, format_minutes_24h, local_to_utc_minutes, parse_dish_config,
-    sleep_status_with_offset, sleep_wake_overdue, utc_to_local_minutes,
+    SleepStatus, format_minutes_12h, format_minutes_24h, format_sleep_length, format_update_window,
+    local_to_utc_minutes, overdue_wake_ms, parse_dish_config, sleep_status_with_offset,
+    sleep_wake_overdue, utc_to_local_minutes,
 };
+use uplook_recorder::notify::{describe_outage, format_readable_seconds, outage_is_news};
 
 const DISH: &str = "ut-fake-001";
 
@@ -152,6 +155,19 @@ fn main() {
                 other => panic!("expected Asleep until 7:00 AM after DST shift, got {other:?}"),
             }
             assert_eq!(format_minutes_12h(0), "12:00 AM");
+            assert_eq!(format_sleep_length(360), "6 h");
+            assert_eq!(format_sleep_length(390), "6 h 30 min");
+            assert_eq!(format_sleep_length(45), "45 min");
+            // overdue_wake_ms keys to the exact wake time, NOT UTC day — identical past midnight UTC.
+            let wake_at_14 = overdue_wake_ms(&cfg, day_utc_ms + 400.0 * 60_000.0, at_overdue)
+                .expect("should be overdue at 14:16 UTC");
+            let wake_past_midnight = overdue_wake_ms(
+                &cfg,
+                day_utc_ms + 400.0 * 60_000.0,
+                day_utc_ms + 24.0 * 3_600_000.0 + 5.0 * 60_000.0,
+            )
+            .expect("should still be overdue past midnight UTC");
+            assert_eq!(wake_at_14, wake_past_midnight);
             println!("pass: sleep-crossing-midnight-and-dst");
         }
         "update-window-and-deferral" => {
@@ -162,6 +178,43 @@ fn main() {
                 let cfg = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
                 assert_eq!(cfg.swupdate_reboot_hour, h);
             }
+            // Midpoint window labels (hour 0 is Overnight, no raw values shown).
+            assert_eq!(
+                format_update_window(0),
+                "Overnight, around 3 AM (12 AM to 6 AM)"
+            );
+            assert_eq!(
+                format_update_window(3),
+                "Overnight, around 3 AM (12 AM to 6 AM)"
+            );
+            assert_eq!(
+                format_update_window(6),
+                "Morning, around 9 AM (6 AM to 12 PM)"
+            );
+            assert_eq!(
+                format_update_window(9),
+                "Morning, around 9 AM (6 AM to 12 PM)"
+            );
+            assert_eq!(
+                format_update_window(12),
+                "Afternoon, around 3 PM (12 PM to 6 PM)"
+            );
+            assert_eq!(
+                format_update_window(15),
+                "Afternoon, around 3 PM (12 PM to 6 PM)"
+            );
+            assert_eq!(
+                format_update_window(18),
+                "Evening, around 9 PM (6 PM to 12 AM)"
+            );
+            assert_eq!(
+                format_update_window(21),
+                "Evening, around 9 PM (6 PM to 12 AM)"
+            );
+            for h in [0, 3, 6, 9, 12, 15, 18, 21] {
+                assert!(!format_update_window(h).to_lowercase().contains("value"));
+                assert!(!format_update_window(h).to_lowercase().contains("default"));
+            }
             account.set_update_deferral(DISH, true).unwrap();
             let cfg = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
             assert!(cfg.swupdate_three_day_deferral_enabled);
@@ -169,6 +222,22 @@ fn main() {
             let cfg2 = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
             assert!(!cfg2.swupdate_three_day_deferral_enabled);
             println!("pass: update-window-and-deferral");
+        }
+        "sleeping-outage-format" => {
+            let sleep_ev = OutageEvent {
+                start_ms: 1_768_003_200_000.0,
+                duration_ms: 21_600_000.0,
+                cause: "SLEEPING".into(),
+                severity: Severity::Advisory,
+                band_switch: None,
+            };
+            assert!(!outage_is_news(&sleep_ev, 1_768_024_800_000.0));
+            assert_eq!(describe_outage(&sleep_ev), "Scheduled sleep (6 h)");
+            assert_eq!(format_readable_seconds(21_600.0), "6 h");
+            assert_eq!(format_readable_seconds(3_900.0), "1 h 5 min");
+            assert_eq!(format_readable_seconds(120.0), "2 min");
+            assert_eq!(format_readable_seconds(12.0), "12 s");
+            println!("pass: sleeping-outage-format");
         }
         "omitted-defaults" => {
             let raw = account.dish_config(DISH).unwrap();
@@ -225,6 +294,42 @@ fn main() {
             let after = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
             assert_eq!(after.snow_melt(), SnowMeltMode::AlwaysOn);
             println!("pass: http-504-applied");
+        }
+        "status4-applied" => {
+            let err = account
+                .set_snow_melt_mode(DISH, SnowMeltMode::AlwaysOn)
+                .unwrap_err();
+            assert!(
+                matches!(err, CloudError::Device(ref e) if e.grpc_status == 4.0),
+                "got {err:?}"
+            );
+            let after = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
+            assert_eq!(after.snow_melt(), SnowMeltMode::AlwaysOn);
+            println!("pass: status4-applied");
+        }
+        "status14-not-applied" => {
+            let err = account
+                .set_snow_melt_mode(DISH, SnowMeltMode::AlwaysOn)
+                .unwrap_err();
+            assert!(
+                matches!(err, CloudError::Device(ref e) if e.grpc_status == 14.0),
+                "got {err:?}"
+            );
+            let after = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
+            assert_eq!(after.snow_melt(), SnowMeltMode::Auto);
+            println!("pass: status14-not-applied");
+        }
+        "unreadable-applied" => {
+            let err = account
+                .set_snow_melt_mode(DISH, SnowMeltMode::AlwaysOn)
+                .unwrap_err();
+            assert!(
+                matches!(err, CloudError::Unreadable(_) | CloudError::Device(_)),
+                "got {err:?}"
+            );
+            let after = parse_dish_config(&account.dish_config(DISH).unwrap()).unwrap();
+            assert_eq!(after.snow_melt(), SnowMeltMode::AlwaysOn);
+            println!("pass: unreadable-applied");
         }
         "offline" => {
             let r_err = account.dish_config(DISH).unwrap_err();

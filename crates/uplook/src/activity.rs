@@ -253,13 +253,14 @@ fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
         ui.label(RichText::new("No events or outages in this time range.").color(MUTED));
         return;
     }
-    let outages = events
-        .iter()
-        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
-        .count();
+    let is_real_outage = |e: &OutageEvent| {
+        outage_event_kind(&e.cause) == EventKind::Outage
+            && uplook_core::telemetry::canonical_cause(&e.cause) != "SLEEPING"
+    };
+    let outages = events.iter().filter(|e| is_real_outage(e)).count();
     let lost = events
         .iter()
-        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+        .filter(|e| is_real_outage(e))
         .map(|e| e.duration_ms)
         .sum::<f64>()
         / 1000.0;

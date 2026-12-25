@@ -229,29 +229,22 @@ fn read(
     folder: &Path,
     held: &mut HashMap<String, Kit>,
 ) -> Result<(), Problem> {
-    let now = now_ms();
+    let now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
+        std::env::var("UPLOOK_FAKE_NOW_MS")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or_else(now_ms)
+    } else {
+        now_ms()
+    };
     let mut dishes = account.devices()?;
     for device in dishes.iter().filter(|d| d.kind == DeviceKind::Dish) {
         rules::note_dish_reported(folder, &device.id, device.reported_ms);
         if let Some(entry) = dish_settings::load_dish_config(folder, &device.id)
-            && dish_settings::sleep_wake_overdue(&entry.config, device.reported_ms, now)
+            && let Some(wake_ms) =
+                dish_settings::overdue_wake_ms(&entry.config, device.reported_ms, now)
         {
-            let day_key = (now / 86_400_000.0).floor() as i64;
-            let notice_key = format!("sleep-wake-overdue-{}-{day_key}", device.id);
-            if store.noted(&notice_key).ok().flatten().is_none() {
-                let _ = store.note(&notice_key, "1");
-                let stale_note = if entry.is_stale(now) {
-                    " (Saved sleep schedule may be out of date.)"
-                } else {
-                    ""
-                };
-                notify::rule_notice(
-                    "Dish did not return after sleep",
-                    &format!(
-                        "Your dish has not reported 15 minutes after its scheduled wake time.{stale_note}"
-                    ),
-                );
-            }
+            notify::sleep_wake_overdue(store, &device.id, wake_ms, entry.is_stale(now), now);
         }
     }
     dishes.retain(|device| {

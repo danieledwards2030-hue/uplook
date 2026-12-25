@@ -53,7 +53,7 @@ confirmation where it interrupts service.
 
 | Feature | State |
 | :-- | :-- |
-| Snow melt, sleep schedule, update window and three-day deferral | Done (Part 5A: narrow `dishGetConfig` + `dishSetConfig` single-field writes with apply flags, read-back proof, omitted-default handling including midnight UTC, UTC↔local sleep conversion with clock-change note, `"Asleep until ..."` status + offline-alert suppression and 15m post-wake overdue alert using saved config without polling; verified against fake Starlink including real app flows, try on real hardware) |
+| Snow melt, sleep schedule, update window and three-day deferral | Done (Part 5A: narrow `dishGetConfig` on open, Refresh click and post-write + single-field `dishSetConfig` writes with apply flags, read-back proof, ambiguous-reply handling matching `router_write.rs` including gRPC 4/14, unreadable replies and login expiry after sending, omitted-default handling including midnight UTC, start + wake time inputs with `"6 h"` length display and clock-change note, midpoint update window labels without raw values, neutral `"Asleep until ..."` across top bar, Home and Dish settings with offline-alert suppression, quiet `OUTAGE_SLEEPING` recorded as `"Scheduled sleep"`, single shared wake-overdue notice keyed to wake time across app and recorder, in-flight write persistence across page changes; verified against fake Starlink including real app and real `--record`, try on real hardware) |
 | Reboot the dish, reset its obstruction map, stow and unstow | To do (Part 5B) |
 | Mesh trust, router firmware and country, router reboot | To do (Part 5B/5C) |
 | WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D) |

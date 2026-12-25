@@ -222,7 +222,6 @@ pub enum DishConfigWriteOutcome {
         message: String,
     },
     DishSwitched,
-    SignedOut,
 }
 
 enum WorkerMsg {
@@ -835,21 +834,65 @@ impl Worker {
                 self.account.set_update_deferral(&dish_id, *enabled)
             }
         };
+        let mut expired_after_send = false;
         let write_err = match write_result {
             Ok(_) => None,
+            // Match `router_write.rs`: ambiguous/lost errors always do one read-back and never resend.
+            Err(CloudError::Unreachable(_)) | Err(CloudError::Unreadable(_)) => {
+                Some("No reply arrived from your dish.")
+            }
+            Err(CloudError::Device(dev)) if matches!(dev.http_status, Some(502..=504)) => {
+                Some("The connection timed out waiting for a reply.")
+            }
+            Err(CloudError::Device(dev)) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
+                Some("The dish did not answer in time.")
+            }
+            Err(CloudError::Device(dev))
+                if dev.grpc_status == 2.0 && matches!(dev.http_status, None | Some(200..=299)) =>
+            {
+                Some("The reply from your dish could not be read.")
+            }
             Err(CloudError::SignedOut) => {
                 lock(&self.overview).signed_out = true;
-                return DishConfigWriteOutcome::SignedOut;
+                expired_after_send = true;
+                Some("Your Starlink login expired after sending this change.")
             }
-            Err(CloudError::Device(err)) if !matches!(err.http_status, Some(502..=504)) => {
-                let msg = err.to_string().replace(&dish_id, "this dish");
+            Err(CloudError::Device(dev)) if dev.http_status.is_some() => {
+                let _ = dev;
                 return DishConfigWriteOutcome::Refused {
                     dish_id,
-                    message: format!("Your dish refused this change: {msg}"),
+                    message:
+                        "Couldn't apply this change right now. Nothing was saved to send later."
+                            .into(),
                 };
             }
-            Err(err) => Some(err),
+            Err(CloudError::Device(_)) => {
+                return DishConfigWriteOutcome::Refused {
+                    dish_id,
+                    message: "Your dish refused this change.".into(),
+                };
+            }
+            Err(CloudError::Http {
+                status: 502..=504, ..
+            }) => Some("The connection timed out waiting for a reply."),
+            Err(CloudError::Http { .. }) => {
+                return DishConfigWriteOutcome::Refused {
+                    dish_id,
+                    message:
+                        "Couldn't apply this change right now. Nothing was saved to send later."
+                            .into(),
+                };
+            }
         };
+
+        if expired_after_send {
+            return DishConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                read_back: None,
+                read_ms: None,
+                message: "Your Starlink login expired after sending this change, so the change may have been applied. Sign in again to check.".into(),
+            };
+        }
 
         // Never resend the write. Always do the single approved read-back once to verify.
         if self.showing.as_deref() != Some(dish_id.as_str()) {
@@ -864,7 +907,7 @@ impl Worker {
                         read_back: None,
                         read_ms: None,
                         message:
-                            "Uplook couldn't confirm this — the read-back reply was unreadable."
+                            "Uplook couldn't confirm this change because the dish's reply could not be read."
                                 .into(),
                     };
                 };
@@ -882,25 +925,29 @@ impl Worker {
                         config,
                         read_ms,
                         message:
-                            "The dish accepted the request, but the read-back did not show the new value."
+                            "The dish accepted this change, but it still shows the previous setting."
                                 .into(),
                     }
                 }
             }
             (None, Err(CloudError::SignedOut)) | (Some(_), Err(CloudError::SignedOut)) => {
                 lock(&self.overview).signed_out = true;
-                DishConfigWriteOutcome::SignedOut
+                DishConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    read_back: None,
+                    read_ms: None,
+                    message: "Your Starlink login expired after sending this change, so the change may have been applied. Sign in again to check.".into(),
+                }
             }
-            (None, Err(err)) => DishConfigWriteOutcome::Unconfirmed {
+            (None, Err(_)) => DishConfigWriteOutcome::Unconfirmed {
                 dish_id,
                 read_back: None,
                 read_ms: None,
-                message: format!(
-                    "Uplook couldn't confirm this — the dish accepted the change, but reading it back failed: {}.",
-                    self.describe(&err)
-                ),
+                message:
+                    "Uplook couldn't confirm this change because the dish couldn't be checked afterward."
+                        .into(),
             },
-            (Some(err), Ok(raw)) => {
+            (Some(reason), Ok(raw)) => {
                 let parsed = parse_dish_config(&raw);
                 let read_ms = parsed.as_ref().map(|_| now_ms());
                 if let (Some(cfg), Some(ms)) = (&parsed, read_ms) {
@@ -908,29 +955,24 @@ impl Worker {
                 }
                 let finding = match &parsed {
                     Some(cfg) if verify_dish_change(&change, cfg) => {
-                        "Read-back shows the new value."
+                        "Checking afterward shows the new setting."
                     }
-                    Some(_) => "Read-back still shows the previous value.",
-                    None => "The read-back reply was unreadable.",
+                    Some(_) => "Checking afterward still shows the previous setting.",
+                    None => "The dish's reply could not be read.",
                 };
                 DishConfigWriteOutcome::Unconfirmed {
                     dish_id,
                     read_back: parsed,
                     read_ms,
-                    message: format!(
-                        "Uplook couldn't confirm this ({}). {finding}",
-                        self.describe(&err)
-                    ),
+                    message: format!("Uplook couldn't confirm this. {reason} {finding}"),
                 }
             }
-            (Some(write_e), Err(read_e)) => DishConfigWriteOutcome::Unconfirmed {
+            (Some(reason), Err(_)) => DishConfigWriteOutcome::Unconfirmed {
                 dish_id,
                 read_back: None,
                 read_ms: None,
                 message: format!(
-                    "Uplook couldn't confirm this ({}). Reading it back also failed: {}.",
-                    self.describe(&write_e),
-                    self.describe(&read_e)
+                    "Uplook couldn't confirm this. {reason} Checking afterward also failed."
                 ),
             },
         }
