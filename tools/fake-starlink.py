@@ -49,6 +49,11 @@ SCENARIOS = (
     "bars-tall",
     "bars-zero",
     "bars-single",
+    "router-writes",
+    "write-refused",
+    "write-no-effect",
+    "write-list-changed",
+    "write-dish-offline",
 )
 
 
@@ -106,10 +111,11 @@ def read_varint(buf: bytes, pos: int):
 
 
 def parse_request(msg: bytes):
-    """Returns (target_id, op_field, has_get_ping_1009)."""
+    """Returns (target_id, op_field, op_payload, has_get_ping_1009)."""
     pos, n = 0, len(msg)
     target = ""
     op_field = None
+    op_payload = b""
     saw_1009 = False
     while pos < n:
         tag, pos = read_varint(msg, pos)
@@ -126,13 +132,135 @@ def parse_request(msg: bytes):
                 target = val.decode("utf-8", "ignore")
             elif field >= 1000:
                 op_field = field
+                op_payload = val
         elif wt == 5:
             pos += 4
         elif wt == 1:
             pos += 8
         else:
             break
-    return target, op_field, saw_1009
+    return target, op_field, op_payload, saw_1009
+
+
+def iter_proto_fields(buf: bytes):
+    pos, n = 0, len(buf)
+    while pos < n:
+        tag, pos = read_varint(buf, pos)
+        field, wt = tag >> 3, tag & 7
+        if wt == 0:
+            val, pos = read_varint(buf, pos)
+            yield field, wt, val
+        elif wt == 2:
+            ln, pos = read_varint(buf, pos)
+            yield field, wt, buf[pos : pos + ln]
+            pos += ln
+        elif wt == 5:
+            yield field, wt, buf[pos : pos + 4]
+            pos += 4
+        elif wt == 1:
+            yield field, wt, buf[pos : pos + 8]
+            pos += 8
+        else:
+            break
+
+
+def decode_block_range(buf: bytes):
+    start_m, end_m = 0, 0
+    for f, wt, v in iter_proto_fields(buf):
+        if f == 1 and wt == 0:
+            start_m = int(v)
+        elif f == 2 and wt == 0:
+            end_m = int(v)
+    return {"startMinutes": start_m, "endMinutes": end_m}
+
+
+def decode_schedule(buf: bytes):
+    ranges = []
+    group_id = ""
+    for f, wt, v in iter_proto_fields(buf):
+        if f == 1 and wt == 2:
+            ranges.append(decode_block_range(v))
+        elif f == 2 and wt == 2:
+            group_id = v.decode("utf-8", "ignore")
+    return {"blockRanges": ranges, "groupId": group_id}
+
+
+def decode_client_config(buf: bytes):
+    cfg = {
+        "clientId": 0,
+        "macAddress": "",
+        "givenName": "",
+        "weeklyBlockSchedules": [],
+        "groupId": "",
+    }
+    for f, wt, v in iter_proto_fields(buf):
+        if f == 1 and wt == 0:
+            cfg["clientId"] = int(v)
+        elif f == 2 and wt == 2:
+            cfg["macAddress"] = v.decode("utf-8", "ignore")
+        elif f == 3 and wt == 2:
+            cfg["givenName"] = v.decode("utf-8", "ignore")
+        elif f == 5 and wt == 2:
+            cfg["weeklyBlockSchedules"].append(decode_schedule(v))
+        elif f == 6 and wt == 2:
+            cfg["groupId"] = v.decode("utf-8", "ignore")
+    return cfg
+
+
+def decode_wifi_set_config(payload: bytes):
+    """Returns (apply_client_configs, client_configs_list)."""
+    apply_clients = False
+    clients = []
+    for f, wt, v in iter_proto_fields(payload):
+        if f == 1 and wt == 2:  # wifi_config
+            for cf, cwt, cv in iter_proto_fields(v):
+                if cf == 1089 and cwt == 0:
+                    apply_clients = bool(cv)
+                elif cf == 74 and cwt == 2:
+                    clients.append(decode_client_config(cv))
+    return apply_clients, clients
+
+
+def encode_block_range(r: dict) -> bytes:
+    return f_varint(1, r.get("startMinutes", 0)) + f_varint(2, r.get("endMinutes", 0))
+
+
+def encode_schedule(s: dict) -> bytes:
+    out = b""
+    for r in s.get("blockRanges", []):
+        out += f_bytes(1, encode_block_range(r))
+    if s.get("groupId"):
+        out += f_str(2, s["groupId"])
+    return out
+
+
+def encode_client_config(c: dict) -> bytes:
+    out = b""
+    if c.get("clientId"):
+        out += f_varint(1, c["clientId"])
+    if c.get("macAddress"):
+        out += f_str(2, c["macAddress"])
+    if c.get("givenName"):
+        out += f_str(3, c["givenName"])
+    for s in c.get("weeklyBlockSchedules", []):
+        out += f_bytes(5, encode_schedule(s))
+    if c.get("groupId"):
+        out += f_str(6, c["groupId"])
+    return out
+
+
+def encode_wifi_config_response(client_configs: list) -> bytes:
+    wc = b""
+    for c in client_configs:
+        wc += f_bytes(74, encode_client_config(c))
+    return f_bytes(3009, f_bytes(1, wc))
+
+
+def encode_wifi_set_config_response(client_configs: list) -> bytes:
+    wc = b""
+    for c in client_configs:
+        wc += f_bytes(74, encode_client_config(c))
+    return f_bytes(3001, f_bytes(1, wc))
 
 
 def grpc_frame(payload: bytes, status: int = 0, message: str = "") -> bytes:
@@ -257,10 +385,19 @@ def encode_speedtest_status(
     return f_bytes(1028, f_bytes(1, st))
 
 
-def encode_wifi_client(name: str, mac: str, role: int, iface: int = 3) -> bytes:
-    # WifiClient: 1=name, 2=mac_address, 3=ip_address, 4=signal_strength, 9=iface, 14=role
+def encode_wifi_client(
+    name: str,
+    mac: str,
+    role: int,
+    iface: int = 3,
+    client_id: int = 0,
+    given_name: str = "",
+    blocked: bool = False,
+) -> bytes:
+    # WifiClient: 1=name, 2=mac_address, 3=ip_address, 4=signal_strength, 9=iface,
+    # 14=role, 31=given_name, 42=blocked, 43=client_id
     # Interface: 1=ETH, 2=RF_2GHZ, 3=RF_5GHZ; Role: 1=CLIENT, 2=REPEATER, 3=CONTROLLER
-    return (
+    out = (
         f_str(1, name)
         + f_str(2, mac)
         + f_str(3, "192.168.1.42")
@@ -268,6 +405,13 @@ def encode_wifi_client(name: str, mac: str, role: int, iface: int = 3) -> bytes:
         + f_varint(9, iface)
         + f_varint(14, role)
     )
+    if given_name:
+        out += f_str(31, given_name)
+    if blocked:
+        out += f_bool(42, True)
+    if client_id:
+        out += f_varint(43, client_id)
+    return out
 
 
 def encode_wifi_status(router_id: str, scenario: str) -> bytes:
@@ -291,16 +435,42 @@ def encode_wifi_status(router_id: str, scenario: str) -> bytes:
     return f_bytes(3004, st)
 
 
-def encode_wifi_clients(scenario: str) -> bytes:
+def is_permanently_blocked(cfg: dict) -> bool:
+    return any(s.get("groupId") == "_permanent" for s in cfg.get("weeklyBlockSchedules", []))
+
+
+def encode_wifi_clients(scenario: str, client_configs=None) -> bytes:
     # WifiGetClientsResponse: 1=repeated clients (Role: 3=CONTROLLER, 1=CLIENT)
     if scenario == "clients-in-status-only":
         return f_bytes(
             3002, f_bytes(1, encode_wifi_client("MainRouter", "AA:BB:CC:00:00:FF", 3))
         )
+    if client_configs is not None:
+        raw = f_bytes(1, encode_wifi_client("MainRouter", "AA:BB:CC:00:00:FF", 3))
+        for cfg in client_configs:
+            cid = cfg["clientId"]
+            base_name = {101: "Laptop-Fake", 102: "Lamp-Fake", 103: "Tablet-Fake"}.get(
+                cid, f"Device-{cid}"
+            )
+            raw += f_bytes(
+                1,
+                encode_wifi_client(
+                    base_name,
+                    cfg["macAddress"],
+                    1,
+                    client_id=cid,
+                    given_name=cfg.get("givenName", ""),
+                    blocked=is_permanently_blocked(cfg),
+                ),
+            )
+        return f_bytes(3002, raw)
     return f_bytes(
         3002,
         f_bytes(1, encode_wifi_client("MainRouter", "AA:BB:CC:00:00:FF", 3))
-        + f_bytes(1, encode_wifi_client("Laptop-Fake", "AA:BB:CC:00:00:01", 1)),
+        + f_bytes(
+            1,
+            encode_wifi_client("Laptop-Fake", "AA:BB:CC:00:00:01", 1, client_id=101),
+        ),
     )
 
 
@@ -317,14 +487,40 @@ class State:
         self.dish_history_calls = 0
         self.router_status_calls = 0
         self.router_clients_calls = 0
+        self.router_get_config_calls = 0
+        self.router_set_config_calls = 0
+        self.write_history = []
         self.test_id = 42
         self.started = False
         # Dynamic controls for multi-phase scenarios (127.0.0.1 only).
         self.dish_phase = "online"
         self.force_expired = False
+        self.list_mutated_once = False
+        # Initial router clientConfigs with a non-permanent bedtime schedule to preserve.
+        self.client_configs = [
+            {
+                "clientId": 101,
+                "macAddress": "AA:BB:CC:00:00:01",
+                "givenName": "Desk Laptop",
+                "weeklyBlockSchedules": [],
+                "groupId": "",
+            },
+            {
+                "clientId": 102,
+                "macAddress": "AA:BB:CC:00:00:02",
+                "givenName": "Porch Lamp",
+                "weeklyBlockSchedules": [
+                    {
+                        "groupId": "bedtime",
+                        "blockRanges": [{"startMinutes": 1380, "endMinutes": 1440}],
+                    }
+                ],
+                "groupId": "",
+            },
+        ]
 
     def is_dish_refusing(self) -> bool:
-        if self.scenario in ("dish-offline", "dish-quiet"):
+        if self.scenario in ("dish-offline", "dish-quiet", "write-dish-offline"):
             return True
         if self.scenario == "dish-off-quiet-return":
             return self.dish_phase in ("offline", "quiet")
@@ -343,6 +539,10 @@ class State:
                 "dishHistory": self.dish_history_calls,
                 "routerStatus": self.router_status_calls,
                 "routerClients": self.router_clients_calls,
+                "routerGetConfig": self.router_get_config_calls,
+                "routerSetConfig": self.router_set_config_calls,
+                "writeHistory": self.write_history,
+                "clientConfigs": self.client_configs,
             }
 
 
@@ -581,7 +781,7 @@ def make_handler(state: State):
                     if len(body) >= 5
                     else b""
                 )
-                target, op, saw_1009 = parse_request(msg)
+                target, op, op_payload, saw_1009 = parse_request(msg)
                 if op == 1009 or saw_1009:
                     with state.lock:
                         state.get_ping_1009 += 1
@@ -595,13 +795,13 @@ def make_handler(state: State):
                     return
 
                 router_id = ROUTER_ID_2 if target == DISH_ID_2 else ROUTER_ID
-                framed = self.handle_op(state, target, router_id, op)
+                framed = self.handle_op(state, target, router_id, op, op_payload)
                 self.send_grpc(framed)
                 return
             self.send_response(404)
             self.end_headers()
 
-        def handle_op(self, st: State, target: str, router_id: str, op):
+        def handle_op(self, st: State, target: str, router_id: str, op, op_payload=b""):
             sc = st.scenario
             if op == 1004:  # getStatus
                 if target.startswith("Router"):
@@ -630,7 +830,46 @@ def make_handler(state: State):
             if op == 3002:  # wifiGetClients
                 with st.lock:
                     st.router_clients_calls += 1
-                return grpc_frame(encode_wifi_clients(sc))
+                    use_cfgs = list(st.client_configs) if sc.startswith("write-") or sc == "router-writes" else None
+                return grpc_frame(encode_wifi_clients(sc, use_cfgs))
+            if op == 3009:  # wifiGetConfig
+                with st.lock:
+                    st.router_get_config_calls += 1
+                    if sc == "write-dish-offline":
+                        return grpc_frame(b"", status=14, message="dish unreachable")
+                    cfgs = json.loads(json.dumps(st.client_configs))
+                return grpc_frame(encode_wifi_config_response(cfgs))
+            if op == 3001:  # wifiSetConfig
+                apply_clients, new_clients = decode_wifi_set_config(op_payload)
+                with st.lock:
+                    st.router_set_config_calls += 1
+                    st.write_history.append(
+                        {"target": target, "applyClientConfigs": apply_clients, "clientConfigs": new_clients}
+                    )
+                    if sc == "write-dish-offline":
+                        return grpc_frame(b"", status=14, message="dish unreachable")
+                    if sc == "write-refused":
+                        return grpc_frame(b"", status=7, message="write refused by router")
+                    if sc == "write-no-effect":
+                        # Accepts OK but silently drops the change (read-back must catch this).
+                        return grpc_frame(encode_wifi_set_config_response(st.client_configs))
+                    if sc == "write-list-changed" and not st.list_mutated_once:
+                        st.list_mutated_once = True
+                        # Simulate a new device joining & another renamed mid-write!
+                        st.client_configs.append(
+                            {
+                                "clientId": 103,
+                                "macAddress": "AA:BB:CC:00:00:03",
+                                "givenName": "Guest Tablet",
+                                "weeklyBlockSchedules": [],
+                                "groupId": "",
+                            }
+                        )
+                        return grpc_frame(b"", status=10, message="config changed concurrently")
+                    if apply_clients:
+                        st.client_configs = new_clients
+                    cfgs = json.loads(json.dumps(st.client_configs))
+                return grpc_frame(encode_wifi_set_config_response(cfgs))
             if op == 1027:  # startSpeedtest
                 with st.lock:
                     st.start_calls += 1

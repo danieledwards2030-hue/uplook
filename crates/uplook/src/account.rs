@@ -51,6 +51,8 @@ pub struct Router {
     pub radios_problem: Option<String>,
     /// Devices, mesh nodes and the router itself.
     pub clients: Vec<Value>,
+    /// True when `clients` came from `Read::RouterStatus` because `Read::RouterClients` had no devices.
+    pub clients_from_status: bool,
     /// None until its log has been read.
     pub events: Option<Vec<OutageEvent>>,
     /// What the recorder has counted.
@@ -717,11 +719,13 @@ impl Worker {
         }
         // The status carries a list too, which stands in when the first names no device.
         let router = &mut self.router;
+        router.clients_from_status = false;
         if !router.clients.iter().any(is_device)
             && let Some(listed) = router.status["clients"].as_array()
             && listed.iter().any(is_device)
         {
             router.clients = listed.clone();
+            router.clients_from_status = true;
         }
         for client in &router.clients {
             let (down, up) = network::rates(client);

@@ -144,8 +144,13 @@ impl Network {
                 ui,
                 &format!("Connected devices ({})", devices.len()),
                 |ui| {
+                    let source_note = if router.clients_from_status {
+                        "From router status fallback."
+                    } else {
+                        "From router client list."
+                    };
                     let read = format!(
-                        "Read {}. Speeds are 15-second averages.",
+                        "Read {}. Speeds are 15-second averages. {source_note}",
                         time_since(read_ms)
                     );
                     ui.label(RichText::new(read).color(MUTED).size(12.5));
