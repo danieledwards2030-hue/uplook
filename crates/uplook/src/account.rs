@@ -33,6 +33,13 @@ const ROUTER_LOG_EVERY: Duration = Duration::from_secs(5 * 60);
 const SPEEDS_KEPT_MS: f64 = 15.0 * 60_000.0;
 const DISH_REMEMBERS_MS: f64 = 14.0 * 60_000.0;
 
+/// A dish that has not reported for longer than this is treated calmly as off/quiet.
+pub const DISH_QUIET_AFTER_MS: f64 = 3_600_000.0;
+
+pub fn dish_is_quiet(reported_ms: f64, now_ms: f64) -> bool {
+    reported_ms <= 0.0 || now_ms - reported_ms > DISH_QUIET_AFTER_MS
+}
+
 /// The chosen dish's router, as it last answered.
 #[derive(Clone, Default)]
 pub struct Router {
@@ -84,8 +91,10 @@ pub struct Overview {
     pub dish_offline_streak: u32,
     /// Consecutive `CloudError::Unreachable` failures (this computer cannot reach Starlink).
     pub internet_down_streak: u32,
-    /// True after 3 consecutive `CloudError::Device` failures.
+    /// True after 3 consecutive `CloudError::Device` failures on a dish that reported recently.
     pub dish_unreachable: bool,
+    /// True when the selected dish has not reported in over an hour (switched off / quiet).
+    pub dish_quiet: bool,
     /// True when Starlink itself cannot be reached from this computer.
     pub internet_unreachable: bool,
     pub signed_out: bool,
@@ -115,6 +124,7 @@ impl Default for Overview {
             dish_offline_streak: 0,
             internet_down_streak: 0,
             dish_unreachable: false,
+            dish_quiet: false,
             internet_unreachable: false,
             signed_out: false,
             finished: None,
@@ -359,7 +369,8 @@ impl Worker {
                             overview.dish_offline_streak += 1;
                             overview.internet_down_streak = 0;
                             overview.internet_unreachable = false;
-                            overview.dish_unreachable = overview.dish_offline_streak >= 3;
+                            overview.dish_unreachable =
+                                !overview.dish_quiet && overview.dish_offline_streak >= 3;
                         }
                         Err(CloudError::Unreachable(_)) => {
                             overview.failures += 1;
@@ -537,6 +548,7 @@ impl Worker {
             overview.dish_offline_streak = 0;
             overview.internet_down_streak = 0;
             overview.dish_unreachable = false;
+            overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
             overview.internet_unreachable = false;
         }
         {
@@ -549,6 +561,10 @@ impl Worker {
                 .map(|d| self.dish_name_of(&d.id))
                 .collect();
             overview.chosen = chosen;
+            overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
+            if overview.dish_quiet {
+                overview.dish_unreachable = false;
+            }
             overview.uptime_s = of("Uptime");
             overview.signal_quality = of("SignalQuality");
         }

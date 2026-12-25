@@ -1,19 +1,20 @@
 use crate::account::AccountFeed;
+use crate::activity::Activity;
 use crate::alerts::Alerts;
+use crate::dish;
 use crate::feed::{self, Shared, Source};
-use crate::history::History;
 use crate::login::{self, Outcome};
 use crate::look::{
     AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, apply_theme,
-    brand_mark, duration, nav_tab, outlined_button, primary_button, status_text, time_since,
+    brand_mark, nav_tab, outlined_button, primary_button, sample_data_note, status_text,
 };
 use crate::network::Network;
-use crate::overview::Overview;
+use crate::overview::{HomeAction, HomeContext, Overview};
 use crate::plan::Plan;
 use crate::selftest::{Failures, PreviewTour, SelfTest};
+use crate::settings::{Settings, SettingsAction};
 use crate::sky::Sky;
 use crate::speedtest::SpeedTest;
-use crate::{dish, events};
 use eframe::egui::{self, Margin, RichText, Stroke};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -21,9 +22,6 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use uplook_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
 use uplook_recorder::SkySnapshot;
-
-/// Readings newer than this are as good as live.
-const LIVE_WITHIN_MS: f64 = 20_000.0;
 
 /// What a page draws from: one moment's readings, from whichever feed is on show.
 pub struct Shown {
@@ -36,29 +34,47 @@ pub struct Shown {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Overview,
-    History,
-    Events,
-    Dish,
+pub enum Page {
+    Home,
+    Activity,
     Network,
-    SpeedTest,
+    Settings,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Activity => "Activity",
+            Self::Network => "Network",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Subview {
+    Dish,
     Plan,
+    SpeedTest,
 }
 
 pub struct App {
     pub shared: Shared,
     sky: Result<Sky, String>,
     page: Page,
+    subview: Option<(Subview, Page)>,
     overview: Overview,
-    history: History,
+    activity: Activity,
     network: Network,
     speedtest: SpeedTest,
     plan: Plan,
+    settings: Settings,
     alerts: Alerts,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
     account_error: Option<String>,
+    login_expired: bool,
     source: Source,
     fake_mode: bool,
     test: Option<SelfTest>,
@@ -89,21 +105,28 @@ impl App {
         Ok(Self {
             shared: feed::start(source, wake.clone()),
             sky: Sky::new(gl),
-            page: Page::Overview,
+            page: Page::Home,
+            subview: None,
             overview: Overview::default(),
-            history: History::default(),
+            activity: Activity::default(),
             network: Network::default(),
             speedtest: SpeedTest::default(),
             plan: Plan::default(),
+            settings: Settings::new(),
             alerts: Alerts::new(persist_prefs),
             signing_in,
             account,
             account_error: None,
+            login_expired: false,
             source,
             fake_mode,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
             tour: preview_folder.filter(|_| fake_mode).map(PreviewTour::new),
         })
+    }
+
+    pub fn sky_ready(&self) -> bool {
+        self.sky.as_ref().is_ok_and(Sky::has_points)
     }
 
     pub fn fake_ready(&self) -> bool {
@@ -112,12 +135,43 @@ impl App {
             .is_some_and(|a| a.overview().loaded_ms.is_some() && a.overview().main_router.is_ok())
     }
 
+    pub fn fake_account_loaded(&self) -> bool {
+        self.account.as_ref().is_some_and(|a| {
+            let ov = a.overview();
+            ov.loaded_ms.is_some()
+                || ov.dish_quiet
+                || ov.dish_unreachable
+                || ov.internet_unreachable
+                || ov.dish.is_some()
+        }) || self.login_expired
+    }
+
+    pub fn drop_fake_account(&mut self) {
+        if self.fake_mode {
+            self.account = None;
+            self.login_expired = false;
+        }
+    }
+
     pub fn open_alerts_popover(&mut self, open: bool) {
         self.alerts.set_open(open);
     }
 
-    pub fn show_plan_page(&mut self) {
-        self.page = Page::Plan;
+    pub fn show_page(&mut self, page: Page) {
+        self.page = page;
+        self.subview = None;
+    }
+
+    pub fn open_subview(&mut self, view: Subview, return_to: Page) {
+        self.subview = Some((view, return_to));
+    }
+
+    pub fn show_speedtest_page(&mut self) {
+        self.open_subview(Subview::SpeedTest, Page::Home);
+    }
+
+    pub fn show_network_page(&mut self) {
+        self.show_page(Page::Network);
     }
 
     pub fn has_plan(&self) -> bool {
@@ -126,8 +180,8 @@ impl App {
             .is_some_and(|a| a.overview().plan.is_some())
     }
 
-    pub fn show_speedtest_page(&mut self) {
-        self.page = Page::SpeedTest;
+    pub fn show_plan_page(&mut self) {
+        self.open_subview(Subview::Plan, Page::Home);
     }
 
     pub fn start_fake_speedtest(&mut self) -> bool {
@@ -151,10 +205,6 @@ impl App {
         self.speedtest.is_done()
     }
 
-    pub fn show_network_page(&mut self) {
-        self.page = Page::Network;
-    }
-
     pub fn has_router_status(&self) -> bool {
         self.account
             .as_ref()
@@ -164,106 +214,242 @@ impl App {
     pub fn offline_state_ready(&self) -> bool {
         self.account.as_ref().is_some_and(|a| {
             let ov = a.overview();
-            ov.dish_unreachable || ov.internet_unreachable
-        })
+            ov.dish_unreachable || ov.internet_unreachable || ov.dish_quiet
+        }) || self.login_expired
     }
 
-    pub fn sky_ready(&self) -> bool {
-        self.sky.as_ref().is_ok_and(Sky::has_points)
-    }
-
-    /// The account's readings stand in for the samples, and for a dish that cannot be
-    /// reached from here. Otherwise the dish's own are better.
     fn account_shown(&self) -> Option<&AccountFeed> {
         self.account
             .as_ref()
             .filter(|_| self.source == Source::Demo || self.shared.is_silent())
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
+    fn begin_sign_in(&mut self, ctx: &egui::Context) {
+        self.account_error = None;
+        self.login_expired = false;
+        let ctx = ctx.clone();
+        self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
+    }
+
+    fn sign_out(&mut self) {
+        self.account = None;
+        self.login_expired = false;
+        if !self.fake_mode {
+            login::sign_out();
+        }
+    }
+
+    fn current_dish_name(account: &AccountFeed) -> String {
+        let ov = account.overview();
+        ov.dish_names
+            .get(ov.chosen)
+            .and_then(|n| n.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1))
+    }
+
+    fn status_summary(&self) -> (egui::Color32, &'static str, String) {
         let error = self.shared.read().error.clone();
         let through_starlink = self.account_shown().is_some();
+        if self.login_expired {
+            return (
+                AMBER,
+                "Login expired",
+                "Your Starlink login expired and background recording has stopped.".into(),
+            );
+        }
+        if let Some(account) = self.account_shown() {
+            let ov = account.overview();
+            if ov.internet_unreachable {
+                return (
+                    AMBER,
+                    "Can't reach Starlink",
+                    "This computer cannot reach Starlink — check your internet connection.".into(),
+                );
+            }
+            if ov.dish_quiet {
+                return (
+                    AMBER,
+                    "Off or not reporting",
+                    "This dish has not reported in over an hour (switched off or quiet).".into(),
+                );
+            }
+            if ov.dish_unreachable {
+                return (
+                    CRITICAL,
+                    "Dish offline",
+                    "Your dish failed three consecutive checks through Starlink.".into(),
+                );
+            }
+        }
+        match self.source {
+            _ if through_starlink => (GOOD, "Connected", "Connected via Starlink account.".into()),
+            Source::Demo => (
+                AMBER,
+                "Sample data",
+                "Showing bundled sample data. Sign in to see your own dish.".into(),
+            ),
+            Source::Dish if error.is_none() => (
+                GOOD,
+                "Local dish",
+                "Reading directly from your dish on your home network.".into(),
+            ),
+            Source::Dish if self.account.is_some() => (
+                AMBER,
+                "Dish unreachable locally",
+                error.unwrap_or_else(|| "Could not reach dish locally.".into()),
+            ),
+            Source::Dish => (
+                CRITICAL,
+                "Dish unreachable",
+                error.unwrap_or_else(|| "Could not reach dish locally.".into()),
+            ),
+        }
+    }
+
+    fn dish_area(&mut self, ui: &mut egui::Ui) {
+        let mut switch_dish: Option<usize> = None;
+        if let Some(account) = &self.account {
+            let ov = account.overview();
+            let count = ov.reported_ms.len();
+            let chosen = ov.chosen;
+            let name_at = |at: usize| {
+                ov.dish_names
+                    .get(at)
+                    .and_then(|n| n.as_deref())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Dish {}", at + 1))
+            };
+            match count {
+                0 => {}
+                1 => {
+                    ui.label(RichText::new(name_at(0)).strong().color(TEXT).size(13.0));
+                }
+                _ => {
+                    ui.add_enabled_ui(!ov.loading, |ui| {
+                        egui::ComboBox::from_id_salt("top_dish_picker")
+                            .width(120.0)
+                            .selected_text(name_at(chosen))
+                            .show_ui(ui, |ui| {
+                                for at in 0..count {
+                                    if ui.selectable_label(at == chosen, name_at(at)).clicked() {
+                                        switch_dish = Some(at);
+                                    }
+                                }
+                            });
+                    });
+                }
+            }
+            drop(ov);
+            if let Some(dish) = switch_dish {
+                account.load(dish);
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let (dot_color, status_label, status_hover) = self.status_summary();
+        let wide = ui.available_width() >= 860.0;
+        let nav_selected = self.subview.map_or(self.page, |(_, ret)| ret);
 
         let bar = egui::Frame::new()
             .fill(SURFACE_ALT)
-            .inner_margin(Margin::symmetric(18, 10))
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    brand_mark(ui, 24.0);
-                    ui.label(RichText::new("Uplook").size(16.5).strong().color(TEXT));
-                    ui.add_space(4.0);
-
+                if wide {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (page, name) in [
-                            (Page::Overview, "Overview"),
-                            (Page::History, "History"),
-                            (Page::Events, "Events"),
-                            (Page::Dish, "Dish"),
-                            (Page::Network, "Network"),
-                            (Page::SpeedTest, "Speed test"),
-                            (Page::Plan, "Plan"),
-                        ] {
-                            if nav_tab(ui, self.page == page, name).clicked() {
-                                self.page = page;
-                            }
-                        }
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        if self.signing_in.is_some() {
-                            ui.spinner();
-                        } else if self.account.is_some() {
-                            if outlined_button(ui, "Sign out").clicked() {
-                                self.account = None;
-                                if !self.fake_mode {
-                                    login::sign_out();
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        brand_mark(ui, 24.0);
+                        ui.label(RichText::new("Uplook").size(16.0).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for p in [Page::Home, Page::Activity, Page::Network, Page::Settings] {
+                                if nav_tab(
+                                    ui,
+                                    self.subview.is_none() && nav_selected == p,
+                                    p.label(),
+                                )
+                                .clicked()
+                                {
+                                    self.show_page(p);
                                 }
                             }
-                        } else if primary_button(ui, "Sign in to Starlink").clicked() {
-                            self.account_error = None;
-                            let ctx = ui.ctx().clone();
-                            self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
-                        }
+                        });
 
-                        self.alerts.bell_button(ui, feed::now_ms());
-
-                        let (acct_dish_off, acct_inet_off) = self
-                            .account_shown()
-                            .map(|a| {
-                                let ov = a.overview();
-                                (ov.dish_unreachable, ov.internet_unreachable)
-                            })
-                            .unwrap_or((false, false));
-
-                        let (color, text) = match self.source {
-                            _ if acct_inet_off => (AMBER, "Cannot reach Starlink"),
-                            _ if acct_dish_off => (CRITICAL, "Dish offline"),
-                            _ if through_starlink => (GOOD, "Connected via Starlink"),
-                            Source::Demo => (AMBER, "Sample data"),
-                            Source::Dish if error.is_none() => (GOOD, "Local dish"),
-                            Source::Dish if self.account.is_some() => {
-                                (AMBER, "Dish unreachable locally")
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if self.signing_in.is_some() {
+                                ui.spinner();
+                            } else if self.login_expired {
+                                if primary_button(ui, "Sign in again").clicked() {
+                                    let ctx = ui.ctx().clone();
+                                    self.begin_sign_in(&ctx);
+                                }
+                            } else if self.account.is_none()
+                                && primary_button(ui, "Sign in").clicked()
+                            {
+                                let ctx = ui.ctx().clone();
+                                self.begin_sign_in(&ctx);
                             }
-                            Source::Dish => (CRITICAL, "Dish unreachable"),
-                        };
-                        let status = status_text(ui, color, text);
-                        if let Some(error) = error {
-                            status.on_hover_text(error);
-                        } else if self.source == Source::Demo && !through_starlink {
-                            status.on_hover_text(
-                                "Showing bundled sample data. Sign in to see your own dish.",
-                            );
-                        }
-                    });
-                });
 
-                if let Some(error) = &self.account_error {
+                            self.alerts.bell_button(ui, feed::now_ms());
+                            status_text(ui, dot_color, status_label).on_hover_text(&status_hover);
+                            self.dish_area(ui);
+                        });
+                    });
+                } else {
+                    // Compact 2-row layout for narrow windows (e.g. 720x520) — zero overlap!
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        brand_mark(ui, 22.0);
+                        ui.label(RichText::new("Uplook").size(15.0).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for p in [Page::Home, Page::Activity, Page::Network, Page::Settings] {
+                                if nav_tab(
+                                    ui,
+                                    self.subview.is_none() && nav_selected == p,
+                                    p.label(),
+                                )
+                                .clicked()
+                                {
+                                    self.show_page(p);
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.alerts.bell_button(ui, feed::now_ms());
+                        });
+                    });
                     ui.add_space(6.0);
-                    ui.label(RichText::new(error).color(CRITICAL).size(12.5));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        self.dish_area(ui);
+                        status_text(ui, dot_color, status_label).on_hover_text(&status_hover);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.signing_in.is_some() {
+                                ui.spinner();
+                            } else if self.login_expired {
+                                if primary_button(ui, "Sign in again").clicked() {
+                                    let ctx = ui.ctx().clone();
+                                    self.begin_sign_in(&ctx);
+                                }
+                            } else if self.account.is_none()
+                                && primary_button(ui, "Sign in").clicked()
+                            {
+                                let ctx = ui.ctx().clone();
+                                self.begin_sign_in(&ctx);
+                            }
+                        });
+                    });
+                }
+
+                if let Some(error) = &self.account_error
+                    && !self.login_expired
+                {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(error).color(CRITICAL).size(12.0));
                 }
             })
             .response;
@@ -274,41 +460,33 @@ impl App {
             Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)),
         );
     }
-}
 
-impl App {
     fn network_page(&mut self, ui: &mut egui::Ui) {
         let Some(account) = &self.account else {
+            sample_data_note(ui);
+            ui.add_space(10.0);
             empty_signin_state(
                 ui,
                 "Network & Connected Devices",
-                "Sign in to Starlink to inspect your router, connected devices, signal strength, and monthly device traffic.",
+                "Use Sign in in the top bar to inspect your router, connected devices, signal strength, and monthly device traffic.",
             );
             return;
         };
-        let router = account.overview().router.clone();
-        self.network.show(ui, &router);
-    }
-
-    fn speedtest_page(&mut self, ui: &mut egui::Ui) {
-        let Some(account) = &self.account else {
-            empty_signin_state(
-                ui,
-                "Speed test",
-                "Sign in to Starlink to run an on-demand speed test from your router. \
-                 Note: a speed test can use a few hundred MB of data.",
-            );
-            return;
+        let (router, main_router) = {
+            let ov = account.overview();
+            (ov.router.clone(), ov.main_router.clone())
         };
-        self.speedtest.show(ui, account);
+        self.network.show(ui, &router, &main_router);
     }
 
     fn plan_page(&mut self, ui: &mut egui::Ui) {
         let Some(account) = &self.account else {
+            sample_data_note(ui);
+            ui.add_space(10.0);
             empty_signin_state(
                 ui,
                 "Service Plan & Data Usage",
-                "Sign in to Starlink to view your active plan, billing cycles, and daily data usage.",
+                "Use Sign in in the top bar to view your active plan, billing cycles, and daily data usage.",
             );
             return;
         };
@@ -326,6 +504,41 @@ impl App {
             }
         }
     }
+
+    fn speedtest_page(&mut self, ui: &mut egui::Ui) {
+        let Some(account) = &self.account else {
+            sample_data_note(ui);
+            ui.add_space(10.0);
+            empty_signin_state(
+                ui,
+                "Speed test",
+                "Use Sign in in the top bar to run an on-demand speed test from your router. Note: a speed test can use a few hundred MB of data.",
+            );
+            return;
+        };
+        self.speedtest.show(ui, account);
+    }
+
+    fn show_subview(&mut self, ui: &mut egui::Ui, view: Subview, return_to: Page, shown: &Shown) {
+        let back_label = format!("< Back to {}", return_to.label());
+        if outlined_button(ui, &back_label).clicked() {
+            self.subview = None;
+            self.page = return_to;
+            return;
+        }
+        ui.add_space(10.0);
+        match view {
+            Subview::Dish => {
+                if self.account.is_none() && self.source == Source::Demo {
+                    sample_data_note(ui);
+                    ui.add_space(10.0);
+                }
+                dish::show(ui, shown);
+            }
+            Subview::Plan => self.plan_page(ui),
+            Subview::SpeedTest => self.speedtest_page(ui),
+        }
+    }
 }
 
 pub fn empty_signin_state(ui: &mut egui::Ui, title: &str, body: &str) {
@@ -341,105 +554,6 @@ pub fn empty_signin_state(ui: &mut egui::Ui, title: &str, body: &str) {
         });
 }
 
-/// What the account adds to the dashboard, and when it was read.
-fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
-    let overview = account.overview();
-    let mut load = None;
-    egui::Frame::new()
-        .fill(SURFACE)
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let chosen = overview.chosen;
-                let name = |at: usize| {
-                    let reported = overview.reported_ms[at];
-                    let when = if reported > 0.0 {
-                        format!("reported {}", time_since(reported))
-                    } else {
-                        "has not reported".into()
-                    };
-                    let label = overview
-                        .dish_names
-                        .get(at)
-                        .and_then(|n| n.as_deref())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Dish {}", at + 1));
-                    format!("{label}, {when}")
-                };
-                match overview.reported_ms.len() {
-                    0 => {}
-                    1 => {
-                        ui.label(RichText::new(name(0)).strong().color(TEXT));
-                    }
-                    count => {
-                        ui.add_enabled_ui(!overview.loading, |ui| {
-                            egui::ComboBox::from_id_salt("dish")
-                                .width(250.0)
-                                .selected_text(name(chosen))
-                                .show_ui(ui, |ui| {
-                                    for at in 0..count {
-                                        if ui.selectable_label(at == chosen, name(at)).clicked() {
-                                            load = Some(at);
-                                        }
-                                    }
-                                });
-                        });
-                    }
-                }
-                let mut fact = |label: &str, value: Option<String>| {
-                    if let Some(value) = value {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new(label).color(MUTED).size(12.5));
-                            ui.label(RichText::new(value).color(TEXT).size(12.5));
-                        });
-                    }
-                };
-                fact("Uptime", overview.uptime_s.map(duration));
-                fact(
-                    "Signal quality",
-                    overview.signal_quality.map(|q| format!("{q:.2}")),
-                );
-                let live = overview
-                    .loaded_ms
-                    .is_some_and(|at| feed::now_ms() - at < LIVE_WITHIN_MS);
-                if live {
-                    status_text(ui, GOOD, "Live").on_hover_text(
-                        "Read from your dish every five seconds while this window shows",
-                    );
-                } else if let Some(at) = overview.loaded_ms {
-                    status_text(ui, AMBER, &format!("Read {}", time_since(at)));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if overview.loading {
-                        ui.label(
-                            RichText::new("Loading from Starlink")
-                                .color(MUTED)
-                                .size(12.0),
-                        );
-                        ui.spinner();
-                    } else if outlined_button(ui, "Refresh").clicked() {
-                        load = Some(chosen);
-                    }
-                });
-            });
-            if let Some(error) = &overview.error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(error).color(CRITICAL).size(12.5));
-            }
-        });
-    drop(overview);
-    if let Some(dish) = load {
-        account.load(dish);
-    }
-    // Keeps the ages above true while nothing else is drawing.
-    ui.ctx().request_repaint_after_secs(20.0);
-}
-
-/// The recorder's events, with the dish's own fresher word on any it still lists.
 fn with_past(past: &[OutageEvent], live: &Arc<Vec<OutageEvent>>) -> Arc<Vec<OutageEvent>> {
     let listed = |event: &OutageEvent| {
         live.iter().any(|now| {
@@ -461,10 +575,10 @@ impl eframe::App for App {
             match outcome {
                 Ok(Some(mut login)) => {
                     self.account_error = login.problem.take();
+                    self.login_expired = false;
                     let ctx = ctx.clone();
                     self.account = Some(AccountFeed::start(login, move || ctx.request_repaint()));
                 }
-                // The window was closed.
                 Ok(None) => {}
                 Err(error) => self.account_error = Some(error),
             }
@@ -475,15 +589,18 @@ impl eframe::App for App {
             .is_some_and(|account| account.overview().signed_out)
         {
             self.account = None;
+            self.login_expired = true;
             if !self.fake_mode {
                 login::sign_out();
             }
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
+        // Keep any running speed test ticking even when on Home / Activity / Settings!
         self.speedtest.tick(ctx, self.account.as_ref());
+
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
-        // The router is only ever read through the account, and only to be looked at.
-        let network = self.page == Page::Network;
+        // Router is read ONLY while Network page is showing (never on subviews/other tabs).
+        let network = self.subview.is_none() && self.page == Page::Network;
         let account = self
             .account_shown()
             .or(self.account.as_ref().filter(|_| network));
@@ -521,6 +638,7 @@ impl eframe::App for App {
             router_status_read_ms,
             feed_key,
             acct_dish_off,
+            acct_dish_quiet,
             acct_inet_off,
         ) = if let Some(account) = self.account_shown() {
             let overview = account.overview();
@@ -536,6 +654,7 @@ impl eframe::App for App {
                 rs_ms,
                 key,
                 overview.dish_unreachable,
+                overview.dish_quiet,
                 overview.internet_unreachable,
             )
         } else {
@@ -543,12 +662,12 @@ impl eframe::App for App {
                 Source::Demo => "demo".to_owned(),
                 Source::Dish => "local-dish".to_owned(),
             };
-            (None, None, None, key, false, false)
+            (None, None, None, key, false, false, false)
         };
         let local_dish_unreachable = self.source == Source::Dish
             && self.account_shown().is_none()
             && self.shared.read().error.is_some();
-        let dish_unreachable = local_dish_unreachable || acct_dish_off;
+        let dish_unreachable = local_dish_unreachable || (acct_dish_off && !acct_dish_quiet);
         let now = feed::now_ms();
         self.alerts.observe(
             &feed_key,
@@ -562,31 +681,132 @@ impl eframe::App for App {
             now,
         );
 
+        let mut pending_sign_out = false;
+        let mut pending_refresh = None;
+        let mut pending_subview = None;
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 self.top_bar(ui);
                 egui::Frame::new()
-                    .inner_margin(Margin::symmetric(16, 14))
+                    .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        if let Some(account) = &self.account {
-                            account_bar(ui, account);
-                            ui.add_space(10.0);
+                        if let Some((view, ret)) = self.subview {
+                            self.show_subview(ui, view, ret, &shown);
+                            return;
                         }
                         match self.page {
-                            Page::Overview => self.overview.show(ui, &shown, &mut self.sky),
-                            Page::History => {
-                                let dish = self.account.as_ref().and_then(AccountFeed::dish);
-                                self.history.show(ui, dish.as_deref());
+                            Page::Home => {
+                                let (
+                                    loaded_ms,
+                                    loading,
+                                    uptime_s,
+                                    signal_quality,
+                                    account_error,
+                                    plan,
+                                    router_bypass,
+                                    chosen,
+                                ) = if let Some(a) = &self.account {
+                                    let ov = a.overview();
+                                    let bypass =
+                                        ov.main_router.as_ref().err().is_some_and(|m| {
+                                            m.to_ascii_lowercase().contains("bypass")
+                                        });
+                                    (
+                                        ov.loaded_ms,
+                                        ov.loading,
+                                        ov.uptime_s,
+                                        ov.signal_quality,
+                                        ov.error.clone(),
+                                        ov.plan.clone(),
+                                        bypass,
+                                        ov.chosen,
+                                    )
+                                } else {
+                                    (None, false, None, None, None, None, false, 0)
+                                };
+                                let local_err = self.shared.read().error.clone();
+                                let ctx_info = HomeContext {
+                                    signed_in: self.account.is_some(),
+                                    login_expired: self.login_expired,
+                                    local_dish_mode: self.source == Source::Dish,
+                                    local_dish_error: local_err.as_deref(),
+                                    account_shown: self.account_shown().is_some(),
+                                    dish_offline: acct_dish_off && !acct_dish_quiet,
+                                    dish_quiet: acct_dish_quiet,
+                                    internet_unreachable: acct_inet_off,
+                                    loaded_ms,
+                                    loading,
+                                    uptime_s,
+                                    signal_quality,
+                                    account_error: account_error.as_deref(),
+                                    plan: plan.as_deref(),
+                                    router_bypass,
+                                    speedtest: self.speedtest.summary(),
+                                };
+                                match self.overview.show(ui, &shown, &mut self.sky, &ctx_info) {
+                                    HomeAction::None => {}
+                                    HomeAction::Refresh => pending_refresh = Some(chosen),
+                                    HomeAction::OpenDish => {
+                                        pending_subview = Some((Subview::Dish, Page::Home));
+                                    }
+                                    HomeAction::OpenPlan => {
+                                        pending_subview = Some((Subview::Plan, Page::Home));
+                                    }
+                                    HomeAction::OpenSpeedTest => {
+                                        pending_subview = Some((Subview::SpeedTest, Page::Home));
+                                    }
+                                }
                             }
-                            Page::Events => events::show(ui, &shown),
-                            Page::Dish => dish::show(ui, &shown),
+                            Page::Activity => {
+                                let dish = self.account.as_ref().and_then(AccountFeed::dish);
+                                self.activity.show(
+                                    ui,
+                                    &shown,
+                                    dish.as_deref(),
+                                    self.account.is_some(),
+                                    self.fake_mode,
+                                );
+                            }
                             Page::Network => self.network_page(ui),
-                            Page::SpeedTest => self.speedtest_page(ui),
-                            Page::Plan => self.plan_page(ui),
+                            Page::Settings => {
+                                let dish_name = self.account.as_ref().map(Self::current_dish_name);
+                                let plan = self
+                                    .account
+                                    .as_ref()
+                                    .and_then(|a| a.overview().plan.clone());
+                                match self.settings.show(
+                                    ui,
+                                    self.account.is_some(),
+                                    self.login_expired,
+                                    dish_name.as_deref(),
+                                    plan.as_deref(),
+                                    &mut self.alerts,
+                                ) {
+                                    SettingsAction::None => {}
+                                    SettingsAction::OpenPlan => {
+                                        pending_subview = Some((Subview::Plan, Page::Settings));
+                                    }
+                                    SettingsAction::SignOutConfirmed => pending_sign_out = true,
+                                }
+                            }
                         }
                     });
             });
+
+        if pending_sign_out {
+            self.sign_out();
+        }
+        if let Some(dish) = pending_refresh
+            && let Some(account) = &self.account
+        {
+            account.load(dish);
+        }
+        if let Some((view, ret)) = pending_subview {
+            self.open_subview(view, ret);
+        }
+
         self.alerts.show_popover(ui.ctx(), now);
     }
 

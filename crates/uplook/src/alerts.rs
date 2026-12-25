@@ -330,6 +330,17 @@ impl Alerts {
         self.open = open;
     }
 
+    pub fn notification_state(&self) -> &NotificationState {
+        &self.notifications
+    }
+
+    pub fn set_notifications_enabled(&mut self, enabled: bool) {
+        self.notifications.wanted = Some(enabled);
+        if self.persist_prefs {
+            notify::save_pref(enabled);
+        }
+    }
+
     /// Draw the top-bar bell button with a severity-colored count badge (excludes stale router alerts).
     pub fn bell_button(&mut self, ui: &mut egui::Ui, now_ms: f64) {
         let (active, stale_router, _) = self.split_active(now_ms);

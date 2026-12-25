@@ -136,8 +136,246 @@ impl PreviewTour {
             "outage" => self.advance_outage(app, ctx),
             "flaky" => self.advance_flaky(app, ctx),
             "plan-small" => self.advance_plan_small(app, ctx),
+            "nav-tour" => self.advance_nav_tour(app, ctx, [1080.0, 760.0], ""),
+            "nav-narrow" => self.advance_nav_tour(app, ctx, [720.0, 520.0], "narrow_"),
+            "signed-out" => self.advance_signed_out(app, ctx),
+            "bypass" => self.advance_bypass(app, ctx),
+            "state-home" => self.advance_state_home(app, ctx),
+            "two-dishes" => self.advance_two_dishes(app, ctx),
+            "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
         }
+    }
+
+    fn advance_nav_tour(
+        &mut self,
+        app: &mut App,
+        ctx: &egui::Context,
+        size: [f32; 2],
+        prefix: &str,
+    ) {
+        use crate::app::{Page, Subview};
+        match self.step {
+            0 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size.into()));
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            1 => {
+                self.save(ctx, &format!("{prefix}home.png"));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                app.show_page(Page::Activity);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                self.save(ctx, &format!("{prefix}activity.png"));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            4 => {
+                app.show_page(Page::Network);
+                self.due = Instant::now() + Duration::from_millis(2000);
+            }
+            5 => {
+                if !app.has_router_status() && self.retries < 35 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(400);
+                    return;
+                }
+                self.save(ctx, &format!("{prefix}network.png"));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            6 => {
+                app.show_page(Page::Settings);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            7 => {
+                self.save(ctx, &format!("{prefix}settings.png"));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            8 if prefix.is_empty() => {
+                app.open_subview(Subview::Dish, Page::Home);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            9 if prefix.is_empty() => {
+                self.save(ctx, "subview_dish.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            10 if prefix.is_empty() => {
+                app.open_subview(Subview::Plan, Page::Settings);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            11 if prefix.is_empty() => {
+                self.save(ctx, "subview_plan.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_signed_out(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                app.drop_fake_account();
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(1200);
+            }
+            1 => {
+                self.save(ctx, "signed_out_home.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                app.show_page(Page::Activity);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                self.save(ctx, "signed_out_activity.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            4 => {
+                app.show_page(Page::Settings);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            5 => {
+                self.save(ctx, "signed_out_settings.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_bypass(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::{Page, Subview};
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 35 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                app.show_page(Page::Network);
+                self.due = Instant::now() + Duration::from_millis(800);
+            }
+            1 => {
+                self.save(ctx, "bypass_network.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                app.open_subview(Subview::SpeedTest, Page::Home);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                self.save(ctx, "bypass_speedtest.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_state_home(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.offline_state_ready() && self.retries < 80 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(400);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            1 => {
+                self.save(ctx, "state_home.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_two_dishes(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() && self.retries < 35 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                self.save(ctx, "two_dishes_home.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_req_count(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::{Page, Subview};
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                println!("REQ_PHASE=BASELINE");
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            1 => {
+                app.show_page(Page::Activity);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            2 => {
+                app.show_page(Page::Settings);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            3 => {
+                app.open_subview(Subview::Dish, Page::Home);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            4 => {
+                app.open_subview(Subview::Plan, Page::Settings);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            5 => {
+                app.open_subview(Subview::SpeedTest, Page::Home);
+                self.due = Instant::now() + Duration::from_millis(250);
+            }
+            6 => {
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(250);
+                println!("REQ_PHASE=DONE");
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
     }
 
     fn advance_plan_small(&mut self, app: &mut App, ctx: &egui::Context) {

@@ -2,6 +2,7 @@
 //! The desktop app: the dish's readings, its events and its owner's Starlink plan.
 
 mod account;
+mod activity;
 mod alerts;
 mod app;
 mod charts;
@@ -9,13 +10,13 @@ mod devices;
 mod dish;
 mod events;
 mod feed;
-mod history;
 mod login;
 mod look;
 mod network;
 mod overview;
 mod plan;
 mod selftest;
+mod settings;
 mod sky;
 mod speedtest;
 mod text;

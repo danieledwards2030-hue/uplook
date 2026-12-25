@@ -1,25 +1,14 @@
 //! What is wrong now, and what went wrong lately.
 
-use crate::app::Shown;
-use crate::look::{AMBER, CRITICAL, GOOD, MUTED, OUTLINE, TEXT, card, chip, dot, duration};
+use crate::look::{AMBER, CRITICAL, GOOD, MUTED, TEXT, chip, dot, duration};
 use crate::text::text;
 use chrono::{DateTime, Local};
-use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, CornerRadius, Margin, RichText};
 use serde_json::Value;
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, resolve_alerts, sort_by_severity};
 use uplook_core::telemetry::{
     EventKind, OutageEvent, Severity, canonical_cause, outage_event_kind,
 };
-
-pub fn show(ui: &mut egui::Ui, shown: &Shown) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        card(ui, "Alerts", |ui| {
-            alerts(ui, &shown.status, AlertSource::Dish)
-        });
-        ui.add_space(12.0);
-        card(ui, "Events and outages", |ui| log(ui, &shown.events));
-    });
-}
 
 pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
     let whose = match source {
@@ -83,54 +72,6 @@ fn severity_color(severity: Severity) -> egui::Color32 {
         Severity::Critical => CRITICAL,
         Severity::Warning => AMBER,
         Severity::Advisory => MUTED,
-    }
-}
-
-fn log(ui: &mut egui::Ui, events: &[OutageEvent]) {
-    if events.is_empty() {
-        ui.label(RichText::new("Your dish has none in its log.").color(MUTED));
-        return;
-    }
-    let outages: Vec<_> = events
-        .iter()
-        .filter(|event| outage_event_kind(&event.cause) == EventKind::Outage)
-        .collect();
-    let lost = outages.iter().map(|event| event.duration_ms).sum::<f64>() / 1000.0;
-    let since = events
-        .iter()
-        .map(|event| event.start_ms)
-        .fold(f64::MAX, f64::min);
-    let noun = if outages.len() == 1 {
-        "outage"
-    } else {
-        "outages"
-    };
-    ui.label(
-        RichText::new(format!(
-            "{} {noun} lasting {} in all, since {}. Older ones are missing where nothing was \
-             recording.",
-            outages.len(),
-            duration(lost),
-            local(since).format("%b %-d, %H:%M")
-        ))
-        .color(MUTED)
-        .size(12.5),
-    );
-    ui.add_space(8.0);
-    let mut newest_first: Vec<_> = events.iter().collect();
-    newest_first.sort_by(|a, b| b.start_ms.total_cmp(&a.start_ms));
-    for (idx, event) in newest_first.into_iter().enumerate() {
-        if idx > 0 {
-            let rect = ui.available_rect_before_wrap();
-            ui.painter().hline(
-                rect.x_range(),
-                rect.top(),
-                Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
-            );
-            ui.add_space(6.0);
-        }
-        row(ui, event);
-        ui.add_space(6.0);
     }
 }
 

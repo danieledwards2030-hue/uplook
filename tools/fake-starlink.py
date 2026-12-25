@@ -31,6 +31,10 @@ ROUTER_ID_2 = "Router-fake-002"
 
 SCENARIOS = (
     "normal",
+    "two-dishes",
+    "dish-quiet",
+    "bypass-mode",
+    "expired-login",
     "speedtest-already-running",
     "speedtest-stale-result",
     "speedtest-no-id",
@@ -180,7 +184,8 @@ def encode_dish_status(dish_id: str, router_id: str, scenario: str) -> bytes:
     obstruction = (
         f_float(1, 0.0085) + f_float(4, 15024.0) + f_varint(10, 4910)
     )
-    router_info = f_varint(1, 1) + f_varint(2, now_ns)  # CONTROLLER = 1
+    role = 3 if scenario == "bypass-mode" else 1  # BYPASSED = 3, CONTROLLER = 1
+    router_info = f_varint(1, role) + f_varint(2, now_ns)
     ds_entry = f_str(1, router_id) + f_bytes(2, router_info)
     status = (
         f_bytes(1, dev_info)
@@ -363,6 +368,14 @@ def make_handler(state: State):
                 self.drop_connection()
                 return
             if self.path.startswith("/auth-rp/auth/user"):
+                if state.scenario == "expired-login":
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    body = b'{"error":"unauthorized"}'
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self.send_json(
                     {"ok": True},
                     [("Set-Cookie", "Starlink.Com.Access=fake-access; Path=/")],
@@ -386,16 +399,16 @@ def make_handler(state: State):
                 self.send_json(
                     {
                         "content": {
-                            "nickname": "North Roof",
+                            "nickname": "Home",
                             "displayName": "Residential",
                             "userTerminals": [
                                 {
                                     "userTerminalId": DISH_ID.removeprefix("ut"),
-                                    "nickname": "North Roof",
+                                    "nickname": "Home",
                                 },
                                 {
                                     "userTerminalId": DISH_ID_2.removeprefix("ut"),
-                                    "nickname": "Cabin",
+                                    "nickname": "Travel",
                                 },
                             ],
                         }
@@ -480,7 +493,17 @@ def make_handler(state: State):
                 self.drop_connection()
                 return
             if self.path.startswith("/api/device-data/cache/v1/telemetry"):
-                now_ns = str(int(time.time() * 1e9))
+                now_ns = int(time.time() * 1e9)
+                quiet_ns = now_ns - int(2.5 * 3600 * 1e9)
+                if state.scenario == "dish-quiet":
+                    rows = [["u", DISH_ID_2, str(quiet_ns), 0, 0.0]]
+                elif state.scenario == "two-dishes":
+                    rows = [
+                        ["u", DISH_ID, str(now_ns), 54321, 0.96],
+                        ["u", DISH_ID_2, str(quiet_ns), 0, 0.0],
+                    ]
+                else:
+                    rows = [["u", DISH_ID, str(now_ns), 54321, 0.96]]
                 self.send_json(
                     {
                         "data": {
@@ -493,7 +516,7 @@ def make_handler(state: State):
                                     "SignalQuality",
                                 ]
                             },
-                            "values": [["u", DISH_ID, now_ns, 54321, 0.96]],
+                            "values": rows,
                         }
                     }
                 )

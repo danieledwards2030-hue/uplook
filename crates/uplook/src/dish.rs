@@ -48,7 +48,42 @@ pub fn show(ui: &mut egui::Ui, shown: &Shown) {
             |ui| aim(ui, &aim_data, status, badge_color, verdict),
         );
         ui.add_space(12.0);
-        card(ui, "Terminal", |ui| terminal(ui, status));
+        card(ui, "Terminal", |ui| {
+            let info = &status["deviceInfo"];
+            let gps = &status["gpsStats"];
+            let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
+            let (fix, fix_color) = if gps["gpsValid"] == true {
+                let seen = uplook_cloud::number(&gps["gpsSats"]).unwrap_or(0.0);
+                (format!("locked, {seen} satellites"), GOOD)
+            } else {
+                ("no fix".into(), AMBER)
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new("Firmware").color(MUTED).size(12.5));
+                    ui.label(
+                        RichText::new(owned(&info["softwareVersion"]))
+                            .color(TEXT)
+                            .size(12.5),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new("GPS").color(MUTED).size(12.5));
+                    ui.label(RichText::new(fix).color(fix_color).size(12.5));
+                });
+            });
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+                .id_salt("dish_terminal_details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    terminal(ui, status);
+                });
+        });
     });
 }
 

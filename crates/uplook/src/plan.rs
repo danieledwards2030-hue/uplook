@@ -68,23 +68,30 @@ impl Plan {
                 if active { GOOD } else { AMBER },
             );
         }
-        let since = shown(date(&subscription["startDate"]), "%B %-d, %Y");
-        fact(ui, "Active since", &since, TEXT);
-        if self.personal {
-            fact(ui, "Service line", &of(&plan["serviceLineNumber"]), TEXT);
-            fact(ui, "Account", &of(&plan["accountReferenceId"]), TEXT);
-            let address = &plan["serviceAddress"]["formattedAddress"];
-            fact(ui, "Address", &of(address), TEXT);
-        }
-        ui.add_space(4.0);
-        let label = if self.personal {
-            "Hide account and address"
-        } else {
-            "Show account and address"
-        };
-        if outlined_button(ui, label).clicked() {
-            self.personal = !self.personal;
-        }
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+            .id_salt("plan_service_details")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let since = shown(date(&subscription["startDate"]), "%B %-d, %Y");
+                fact(ui, "Active since", &since, TEXT);
+                if self.personal {
+                    fact(ui, "Service line", &of(&plan["serviceLineNumber"]), TEXT);
+                    fact(ui, "Account", &of(&plan["accountReferenceId"]), TEXT);
+                    let address = &plan["serviceAddress"]["formattedAddress"];
+                    fact(ui, "Address", &of(address), TEXT);
+                }
+                ui.add_space(4.0);
+                let label = if self.personal {
+                    "Hide account and address"
+                } else {
+                    "Show account and address"
+                };
+                if outlined_button(ui, label).clicked() {
+                    self.personal = !self.personal;
+                }
+            });
     }
 
     fn cycles(&mut self, ui: &mut egui::Ui, usage: &Value) {

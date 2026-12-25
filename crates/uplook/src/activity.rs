@@ -1,0 +1,437 @@
+//! Unified Activity page: active alerts (always shown), past events & outages,
+//! and recorded history (energy, data, latency) under one shared time range picker.
+
+use crate::app::Shown;
+use crate::charts::{BarSeries, bar_chart};
+use crate::events::{alerts, row as event_row};
+use crate::feed::now_ms;
+use crate::look::{
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, TEXT, UP, card, card_header, kpi_box,
+    outlined_button, sample_data_note, segmented_control,
+};
+use crate::plan::gb;
+use chrono::{DateTime, Local};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+use uplook_core::alert_definitions::AlertSource;
+use uplook_core::energy_summary::{EnergySummary, Range, summarize_energy};
+use uplook_core::latency_summary::{GradeColor, LatencySummary, summarize_latency};
+use uplook_core::telemetry::{EventKind, OutageEvent, outage_event_kind};
+use uplook_recorder::Store;
+
+/// Reads the disk only. The recorder adds to it every five minutes.
+const LOAD_EVERY: Duration = Duration::from_secs(60);
+const INITIAL_EVENTS: usize = 5;
+
+const RANGES: [(Range, &str); 5] = [
+    (Range::SixHours, "Last 6 hours"),
+    (Range::Today, "Today so far"),
+    (Range::Days, "Daily, last 14 days"),
+    (Range::Weeks, "Weekly, last 12 weeks"),
+    (Range::Months, "Monthly, this year"),
+];
+
+struct Loaded {
+    dish: String,
+    energy: EnergySummary,
+    latency: LatencySummary,
+}
+
+pub struct Activity {
+    range: Range,
+    show_all_events: bool,
+    folder: Option<PathBuf>,
+    loading: Option<Receiver<Result<Loaded, String>>>,
+    asked: Option<(Instant, Range, String)>,
+    shown: Option<Result<Loaded, String>>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            range: Range::Today,
+            show_all_events: false,
+            folder: uplook_recorder::folder().ok(),
+            loading: None,
+            asked: None,
+            shown: None,
+        }
+    }
+}
+
+fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
+    let why = |error| format!("Your history could not be read: {error}");
+    let store = Store::open(folder).map_err(why)?;
+    let now = now_ms() as i64;
+    let bounds = range.bounds(now);
+    let (energy, latency) = store
+        .minutes(&dish, bounds.start_sec, bounds.end_sec)
+        .map_err(why)?;
+    Ok(Loaded {
+        dish,
+        energy: summarize_energy(&energy, range, now),
+        latency: summarize_latency(&latency, range, now),
+    })
+}
+
+impl Activity {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        shown: &Shown,
+        dish: Option<&str>,
+        signed_in: bool,
+        fake_mode: bool,
+    ) {
+        let now = now_ms() as i64;
+        let bounds = self.range.bounds(now);
+        let start_ms = bounds.start_sec as f64 * 1000.0;
+        let end_ms = bounds.end_sec as f64 * 1000.0;
+
+        if !fake_mode
+            && let Some(folder) = self.folder.clone()
+            && let Some(dish_id) = dish
+        {
+            self.keep_loaded(ui.ctx(), &folder, dish_id);
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if !signed_in {
+                sample_data_note(ui);
+                ui.add_space(10.0);
+            }
+
+            // Active alerts ALWAYS show regardless of selected range.
+            card(ui, "Active alerts", |ui| {
+                alerts(ui, &shown.status, AlertSource::Dish);
+            });
+            ui.add_space(12.0);
+
+            // One shared time range picker for past events & charts.
+            ui.horizontal_wrapped(|ui| {
+                segmented_control(ui, &mut self.range, &RANGES);
+            });
+            ui.add_space(10.0);
+
+            // Filtered events & outages (5 latest + Show all / Show fewer).
+            let mut filtered: Vec<&OutageEvent> = shown
+                .events
+                .iter()
+                .filter(|e| e.start_ms >= start_ms && e.start_ms <= end_ms)
+                .collect();
+            filtered.sort_by(|a, b| b.start_ms.total_cmp(&a.start_ms));
+
+            let show_all = self.show_all_events;
+            let mut toggle_events = false;
+            card_header(
+                ui,
+                "Events and outages",
+                |ui| {
+                    if filtered.len() > INITIAL_EVENTS {
+                        let label = if show_all {
+                            "Show fewer".to_owned()
+                        } else {
+                            format!("Show all ({})", filtered.len())
+                        };
+                        if outlined_button(ui, &label).clicked() {
+                            toggle_events = true;
+                        }
+                    }
+                },
+                |ui| {
+                    events_list(ui, &filtered, show_all);
+                },
+            );
+            if toggle_events {
+                self.show_all_events = !self.show_all_events;
+            }
+
+            ui.add_space(12.0);
+
+            // Recorded history section
+            if fake_mode {
+                card(ui, "Recorded history", |ui| {
+                    ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
+                });
+            } else if let Some(dish_id) = dish {
+                match &self.shown {
+                    None => {
+                        card(ui, "Recorded history", |ui| {
+                            ui.spinner();
+                        });
+                    }
+                    Some(Err(error)) => {
+                        card(ui, "Recorded history", |ui| {
+                            ui.label(RichText::new(error).color(CRITICAL));
+                        });
+                    }
+                    Some(Ok(loaded)) if loaded.dish == dish_id => figures(ui, loaded),
+                    Some(Ok(_)) => {
+                        card(ui, "Recorded history", |ui| {
+                            ui.spinner();
+                        });
+                    }
+                }
+            } else {
+                card(ui, "Recorded history", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Sign in from the top bar to record energy, data usage, and latency \
+                             over hours, days, weeks, and months in the background.",
+                        )
+                        .color(MUTED)
+                        .size(13.0),
+                    );
+                });
+            }
+        });
+    }
+
+    fn keep_loaded(&mut self, ctx: &egui::Context, folder: &Path, dish: &str) {
+        if let Some(loaded) = self.loading.as_ref().and_then(|l| l.try_recv().ok()) {
+            self.loading = None;
+            self.shown = Some(loaded);
+        }
+        let current = self.asked.as_ref().is_some_and(|(at, range, asked)| {
+            at.elapsed() < LOAD_EVERY && *range == self.range && asked == dish
+        });
+        if self.loading.is_none() && !current {
+            let (send, loading) = channel();
+            let (folder, range) = (folder.to_owned(), self.range);
+            let (dish, ctx) = (dish.to_owned(), ctx.clone());
+            self.asked = Some((Instant::now(), range, dish.clone()));
+            std::thread::spawn(move || {
+                let _ = send.send(load(&folder, dish, range));
+                ctx.request_repaint();
+            });
+            self.loading = Some(loading);
+        }
+        ctx.request_repaint_after(LOAD_EVERY);
+    }
+}
+
+fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
+    if events.is_empty() {
+        ui.label(RichText::new("No events or outages in this time range.").color(MUTED));
+        return;
+    }
+    let outages = events
+        .iter()
+        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+        .count();
+    let lost = events
+        .iter()
+        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+        .map(|e| e.duration_ms)
+        .sum::<f64>()
+        / 1000.0;
+    let noun = if outages == 1 { "outage" } else { "outages" };
+    ui.label(
+        RichText::new(format!(
+            "{outages} {noun} lasting {} in this range. Older ones are missing where nothing \
+             was recording.",
+            crate::look::duration(lost)
+        ))
+        .color(MUTED)
+        .size(12.5),
+    );
+    ui.add_space(8.0);
+    let shown_slice = if show_all {
+        events
+    } else {
+        &events[..events.len().min(INITIAL_EVENTS)]
+    };
+    for (idx, event) in shown_slice.iter().enumerate() {
+        if idx > 0 {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().hline(
+                rect.x_range(),
+                rect.top(),
+                Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+            );
+            ui.add_space(6.0);
+        }
+        event_row(ui, event);
+        ui.add_space(6.0);
+    }
+}
+
+fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
+    let (energy, latency) = (&loaded.energy, &loaded.latency);
+    if energy.coverage.sampled_seconds == 0.0 {
+        card(ui, "Recorded history", |ui| {
+            ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
+        });
+        return;
+    }
+    let ms = |value: Option<f64>| value.map_or("—".into(), |ms| format!("{ms:.0} ms"));
+    let grade = match latency.grade.color() {
+        GradeColor::Good => GOOD,
+        GradeColor::Warm => AMBER,
+        GradeColor::Critical => CRITICAL,
+    };
+    let narrow = ui.available_width() < 760.0;
+    let cols = if narrow { 3 } else { 5 };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+        if cols == 5 {
+            ui.columns(5, |columns| {
+                kpi_box(
+                    &mut columns[0],
+                    "Energy",
+                    &format!("{:.2} kWh", energy.total_kwh),
+                    AMBER,
+                );
+                kpi_box(
+                    &mut columns[1],
+                    "Downloaded",
+                    &gb(energy.total_down_gb),
+                    DOWN,
+                );
+                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), UP);
+                kpi_box(
+                    &mut columns[3],
+                    "Typical latency",
+                    &ms(latency.dish.p50),
+                    TEXT,
+                );
+                kpi_box(
+                    &mut columns[4],
+                    "Latency rating",
+                    &format!("{:?}", latency.grade),
+                    grade,
+                );
+            });
+        } else {
+            ui.columns(3, |columns| {
+                kpi_box(
+                    &mut columns[0],
+                    "Energy",
+                    &format!("{:.2} kWh", energy.total_kwh),
+                    AMBER,
+                );
+                kpi_box(
+                    &mut columns[1],
+                    "Downloaded",
+                    &gb(energy.total_down_gb),
+                    DOWN,
+                );
+                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), UP);
+            });
+            ui.add_space(8.0);
+            ui.columns(2, |columns| {
+                kpi_box(
+                    &mut columns[0],
+                    "Typical latency",
+                    &ms(latency.dish.p50),
+                    TEXT,
+                );
+                kpi_box(
+                    &mut columns[1],
+                    "Latency rating",
+                    &format!("{:?}", latency.grade),
+                    grade,
+                );
+            });
+        }
+    });
+    ui.add_space(6.0);
+    let percent = energy.coverage.fraction * 100.0;
+    let covered = match percent {
+        99.5.. => "Recorded throughout.".into(),
+        _ => format!(
+            "Recorded {percent:.0}% of this time. The rest is missing, so real totals are higher."
+        ),
+    };
+    ui.label(RichText::new(covered).color(MUTED).size(12.5));
+    ui.add_space(10.0);
+    let range = loaded.energy.range;
+    let energy_bars: Vec<_> = energy.buckets.iter().map(|bar| (bar.t, bar.kwh)).collect();
+    card(ui, "Energy, kWh", |ui| {
+        bars(
+            ui,
+            range,
+            "Energy, kWh",
+            "kWh",
+            &[("Energy", AMBER, energy_bars)],
+        );
+    });
+    ui.add_space(10.0);
+    let down: Vec<_> = energy
+        .buckets
+        .iter()
+        .map(|bar| (bar.t, bar.down_gb))
+        .collect();
+    let up: Vec<_> = energy
+        .buckets
+        .iter()
+        .map(|bar| (bar.t, bar.up_gb))
+        .collect();
+    card(ui, "Data, GB", |ui| {
+        bars(
+            ui,
+            range,
+            "Data, GB",
+            "GB",
+            &[("Download", DOWN, down), ("Upload", UP, up)],
+        );
+    });
+    ui.add_space(10.0);
+    let slow: Vec<_> = latency.buckets.iter().map(|bar| (bar.t, bar.p95)).collect();
+    card(ui, "Latency, ms (95th percentile)", |ui| {
+        bars(
+            ui,
+            range,
+            "Latency, ms: 95 in 100 pings were faster",
+            "ms",
+            &[("Latency", DOWN, slow)],
+        );
+    });
+}
+
+type Series<'a> = (&'a str, Color32, Vec<(i64, Option<f64>)>);
+
+/// Side by side for each stretch of time. One with nothing recorded stays empty.
+fn bars(ui: &mut egui::Ui, range: Range, title: &str, unit: &str, series: &[Series<'_>]) {
+    let Some(first) = series.first() else {
+        return;
+    };
+    let format = match range {
+        Range::Days | Range::Weeks | Range::Year => "%b %-d",
+        Range::Months => "%b",
+        _ => "%H:%M",
+    };
+    let times: Vec<i64> = first.2.iter().map(|(at, _)| *at).collect();
+    let owned_values: Vec<Vec<Option<f64>>> = series
+        .iter()
+        .map(|(_, _, vals)| vals.iter().map(|(_, v)| *v).collect())
+        .collect();
+    let bar_series: Vec<BarSeries<'_>> = series
+        .iter()
+        .zip(&owned_values)
+        .map(|((label, color, _), values)| BarSeries {
+            label,
+            color: *color,
+            values,
+        })
+        .collect();
+    bar_chart(
+        ui,
+        title.to_owned(),
+        140.0,
+        None,
+        |idx| {
+            times
+                .get(idx)
+                .copied()
+                .and_then(|sec| DateTime::from_timestamp(sec, 0))
+                .map_or(String::new(), |at| {
+                    at.with_timezone(&Local).format(format).to_string()
+                })
+        },
+        |v| format!("{v:.2} {unit}"),
+        &bar_series,
+    );
+}

@@ -94,8 +94,25 @@ struct CompletedResult {
     down: DirectionResult,
     up: DirectionResult,
     elapsed_s: f64,
+    completed_ms: f64,
     id: Option<u64>,
     attached: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum SpeedTestSummary {
+    Running {
+        elapsed_s: f64,
+        down_typical: Option<f64>,
+        up_typical: Option<f64>,
+    },
+    Done {
+        completed_ms: f64,
+        down_typical: Option<f64>,
+        up_typical: Option<f64>,
+    },
+    Failed,
+    Idle,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -303,6 +320,37 @@ impl SpeedTest {
 
     pub fn is_done(&self) -> bool {
         matches!(self.phase, Phase::Done(_) | Phase::Failed { .. })
+    }
+
+    pub fn summary(&self) -> SpeedTestSummary {
+        match &self.phase {
+            Phase::Checking { started_at } => SpeedTestSummary::Running {
+                elapsed_s: started_at.elapsed().as_secs_f64(),
+                down_typical: None,
+                up_typical: None,
+            },
+            Phase::Starting { started_at, .. } => SpeedTestSummary::Running {
+                elapsed_s: started_at.elapsed().as_secs_f64(),
+                down_typical: None,
+                up_typical: None,
+            },
+            Phase::Running {
+                started_at,
+                reading,
+                ..
+            } => SpeedTestSummary::Running {
+                elapsed_s: started_at.elapsed().as_secs_f64(),
+                down_typical: reading.down.typical(),
+                up_typical: reading.up.typical(),
+            },
+            Phase::Done(res) => SpeedTestSummary::Done {
+                completed_ms: res.completed_ms,
+                down_typical: res.down.typical(),
+                up_typical: res.up.typical(),
+            },
+            Phase::Failed { .. } => SpeedTestSummary::Failed,
+            Phase::Idle { .. } => SpeedTestSummary::Idle,
+        }
     }
 
     /// Always run one `getSpeedtestStatus` check before sending `startSpeedtest`.
@@ -560,6 +608,7 @@ impl SpeedTest {
                 down: parsed.down,
                 up: parsed.up,
                 elapsed_s,
+                completed_ms: crate::feed::now_ms(),
                 id: parsed.id,
                 attached,
             });

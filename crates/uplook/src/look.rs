@@ -190,6 +190,93 @@ pub fn warning_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
+/// Crisp vector refresh icon (circular arrow arc, no emoji).
+pub fn refresh_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let center = rect.center();
+    let r = rect.width().min(rect.height()) * 0.36;
+    let stroke = Stroke::new(1.7, color);
+    let start = -0.35_f32;
+    let span = std::f32::consts::PI * 1.55;
+    let pts: Vec<Pos2> = (0..=18)
+        .map(|i| {
+            let a = start + span * (i as f32 / 18.0);
+            Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r)
+        })
+        .collect();
+    painter.line(pts, stroke);
+    let end_a = start + span;
+    let tip = Pos2::new(center.x + end_a.cos() * r, center.y + end_a.sin() * r);
+    // Tangent pointing along arc motion (clockwise in screen coords).
+    let tx = -end_a.sin();
+    let ty = end_a.cos();
+    let nx = end_a.cos();
+    let ny = end_a.sin();
+    let back = Pos2::new(tip.x - tx * 4.2, tip.y - ty * 4.2);
+    painter.line_segment(
+        [tip, Pos2::new(back.x + nx * 3.0, back.y + ny * 3.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [tip, Pos2::new(back.x - nx * 3.0, back.y - ny * 3.0)],
+        stroke,
+    );
+}
+
+/// Compact vector Refresh icon button with tooltip and keyboard focus ring.
+pub fn refresh_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Refresh");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Refresh"));
+    let p = ui.painter();
+    if response.hovered() {
+        p.rect_filled(rect, CornerRadius::same(99), RAISED);
+    }
+    if response.has_focus() {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(99),
+            Stroke::new(1.5, PRIMARY),
+            StrokeKind::Inside,
+        );
+    }
+    let color = if response.hovered() { TEXT } else { MUTED };
+    refresh_icon(p, rect, color);
+    response
+}
+
+/// Plain-language signal quality rating.
+pub fn signal_quality_label(q: Option<f64>) -> (&'static str, Color32) {
+    match q {
+        None => ("Unavailable", MUTED),
+        Some(v) if v >= 0.85 => ("Excellent", GOOD),
+        Some(v) if v >= 0.65 => ("Good", GOOD),
+        Some(v) if v >= 0.40 => ("Fair", AMBER),
+        Some(_) => ("Weak", CRITICAL),
+    }
+}
+
+/// Calm inline Sample data label shown on every page while signed out.
+pub fn sample_data_note(ui: &mut egui::Ui) {
+    egui::Frame::new()
+        .fill(AMBER.gamma_multiply(0.10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                dot(ui, AMBER);
+                ui.label(
+                    RichText::new("Sample data — sign in from the top bar to see your own dish.")
+                        .color(TEXT)
+                        .size(12.5),
+                );
+            });
+        });
+}
+
 /// Simple solid status dot (no neon halo).
 pub fn dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
@@ -229,13 +316,19 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response
     } else {
         (Color32::TRANSPARENT, MUTED)
     };
-    ui.add(
-        egui::Button::new(RichText::new(label).size(13.0).color(color))
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(99)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let resp = ui
+        .add(
+            egui::Button::new(RichText::new(label).size(13.0).color(color))
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(99)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.has_focus() {
+        ui.painter()
+            .rect_stroke(resp.rect, 99, Stroke::new(1.5, PRIMARY), StrokeKind::Inside);
+    }
+    resp
 }
 
 /// Material 3 filled primary button.

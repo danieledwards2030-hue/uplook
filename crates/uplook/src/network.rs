@@ -79,7 +79,39 @@ fn about(client: &Value) -> String {
 }
 
 impl Network {
-    pub fn show(&mut self, ui: &mut egui::Ui, router: &Router) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        router: &Router,
+        main_router: &Result<String, String>,
+    ) {
+        let is_bypass = main_router
+            .as_ref()
+            .err()
+            .is_some_and(|msg| msg.to_ascii_lowercase().contains("bypass"));
+        if is_bypass {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                card(ui, "Router is in bypass mode", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Your Starlink router is passing traffic straight through to another \
+                             router, so connected devices and Wi-Fi stats cannot be listed here.",
+                        )
+                        .color(TEXT)
+                        .size(13.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Manage devices and Wi-Fi settings on your own router instead.",
+                        )
+                        .color(MUTED)
+                        .size(12.5),
+                    );
+                });
+            });
+            return;
+        }
         if let Some(problem) = &router.problem {
             ui.label(RichText::new(problem).color(CRITICAL));
         }
@@ -98,7 +130,7 @@ impl Network {
             .and_then(|opened| router.clients.iter().find(|client| key(client) == *opened));
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(client) = opened {
-                if outlined_button(ui, "← Back to all devices").clicked() {
+                if outlined_button(ui, "< Back to Network").clicked() {
                     self.opened = None;
                 }
                 ui.add_space(10.0);
@@ -107,8 +139,6 @@ impl Network {
             }
             // It has left the network.
             self.opened = None;
-            card(ui, "Router", |ui| about_router(ui, router));
-            ui.add_space(12.0);
             let devices: Vec<_> = router.clients.iter().filter(|c| is_device(c)).collect();
             card(
                 ui,
@@ -132,6 +162,8 @@ impl Network {
                     self.list(ui, router, devices);
                 },
             );
+            ui.add_space(12.0);
+            card(ui, "Router", |ui| about_router(ui, router));
             away(ui, router);
             nodes(ui, router);
             ui.add_space(12.0);
@@ -148,14 +180,19 @@ impl Network {
             let busier = busy(b).total_cmp(&busy(a));
             busier.then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
         });
-        cells(ui, 24.0, false, |at, ui| {
-            let title = [
-                "Device",
-                "Connection",
-                "Down, Mbps",
-                "Up, Mbps",
-                "This month",
-            ][at];
+        let compact = ui.available_width() < 760.0;
+        cells(ui, 26.0, false, |at, ui| {
+            let title = if compact {
+                ["Device", "Connection", "Down", "Up", "Month"][at]
+            } else {
+                [
+                    "Device",
+                    "Connection",
+                    "Down, Mbps",
+                    "Up, Mbps",
+                    "This month",
+                ][at]
+            };
             ui.label(RichText::new(title).color(MUTED).size(11.5).strong());
         });
         for client in devices {
@@ -265,8 +302,37 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
         ui.label(RichText::new("Your router has not reported its status yet.").color(MUTED));
         return;
     }
+    // Warnings & alerts stay directly visible on the page.
     alerts(ui, status, AlertSource::Router);
-    ui.add_space(8.0);
+
+    // Radio temperatures stay directly visible on the page.
+    let mut radios = Vec::new();
+    for radio in router.radios["radioStats"].as_array().into_iter().flatten() {
+        let heat = &radio["thermalStatus"];
+        let Some(temp) = number(&heat["temp2"]).or_else(|| number(&heat["temp"])) else {
+            continue;
+        };
+        let allowed = number(&heat["dutyCycle"]).unwrap_or(100.0);
+        let (text, color) = if allowed < 100.0 {
+            (format!("{temp:.0} °C, slowed to {allowed:.0}%"), CRITICAL)
+        } else {
+            (format!("{temp:.0} °C"), TEXT)
+        };
+        let band_name = band(radio["band"].as_str().unwrap_or(""));
+        radios.push((format!("{band_name} radio"), text, color));
+    }
+    if !radios.is_empty() {
+        ui.add_space(8.0);
+        in_columns(ui, &radios);
+    }
+    if let Some(why) = &router.radios_problem {
+        ui.add_space(4.0);
+        let text = "Radio temperatures are not available through your account.";
+        ui.label(RichText::new(text).color(MUTED).size(12.0))
+            .on_hover_text(format!("The router refused: {why}"));
+    }
+
+    // Technical facts tucked neatly behind Details.
     let info = &status["deviceInfo"];
     let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
     let mut facts = vec![
@@ -279,7 +345,6 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
     }
     if let Some(ms) = number(&status["popPingLatencyMs"]).filter(|ms| *ms > 0.0) {
         facts.push(("Latency to Starlink".into(), format!("{ms:.0} ms"), TEXT));
-        // Left out of the reply means none were lost.
         let lost = number(&status["popPingDropRate5m"]).unwrap_or(0.0) * 100.0;
         let color = if lost < 1.0 { GOOD } else { AMBER };
         facts.push((
@@ -288,27 +353,14 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
             color,
         ));
     }
-    for radio in router.radios["radioStats"].as_array().into_iter().flatten() {
-        let heat = &radio["thermalStatus"];
-        let Some(temp) = number(&heat["temp2"]).or_else(|| number(&heat["temp"])) else {
-            continue;
-        };
-        // How much a hot radio may still transmit. All of it is the healthy state.
-        let allowed = number(&heat["dutyCycle"]).unwrap_or(100.0);
-        let (text, color) = if allowed < 100.0 {
-            (format!("{temp:.0} °C, slowed to {allowed:.0}%"), CRITICAL)
-        } else {
-            (format!("{temp:.0} °C"), TEXT)
-        };
-        let radio = band(radio["band"].as_str().unwrap_or(""));
-        facts.push((format!("{radio} radio"), text, color));
-    }
-    in_columns(ui, &facts);
-    if let Some(why) = &router.radios_problem {
-        let text = "Radio temperatures are not available through your account.";
-        ui.label(RichText::new(text).color(MUTED).size(12.0))
-            .on_hover_text(format!("The router refused: {why}"));
-    }
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+        .id_salt("router_details")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            in_columns(ui, &facts);
+        });
 }
 
 fn in_columns(ui: &mut egui::Ui, facts: &[(String, String, Color32)]) {
