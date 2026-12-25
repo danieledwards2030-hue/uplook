@@ -271,9 +271,37 @@ fn read_dish(
     dish: &str,
 ) -> Result<(), Problem> {
     let history = account.read(dish, Read::DishHistory);
-    // One that has not answered since the recorder started may be switched off for good.
-    if let (Err(CloudError::Device(_)), Some(kit)) = (&history, held.get_mut(dish)) {
-        notify_answered(store, folder, dish, kit, false);
+    let rec_now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
+        std::env::var("UPLOOK_FAKE_NOW_MS")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or_else(now_ms)
+    } else {
+        now_ms()
+    };
+    // One that has not answered since the recorder started may be switched off for good,
+    // unless a user-started reboot is pending (in which case track silence and alert after 10 min).
+    if let Err(CloudError::Device(_)) = &history {
+        if let Some(kit) = held.get_mut(dish) {
+            notify_answered(store, folder, dish, kit, false);
+        } else if dish_settings::load_pending_reboot(folder, dish).is_some() {
+            if dish_settings::reboot_in_grace(folder, dish, rec_now).is_some() {
+                dish_settings::mark_reboot_saw_silence(folder, dish, rec_now);
+            } else {
+                let system = SystemReading {
+                    alerts: AlertFlags::from_iter([(DISH_UNREACHABLE.to_owned(), true)]),
+                    at_ms: rec_now,
+                };
+                let obs = AlertObservation {
+                    system: Some(system),
+                    ..AlertObservation::default()
+                };
+                let mut tracker = AlertEngine::default();
+                for transition in &tracker.update(&obs) {
+                    notify::alert(store, dish, transition, true, rec_now);
+                }
+            }
+        }
     }
     let history = history?;
     let now = now_ms();
@@ -415,18 +443,21 @@ fn notify_answered(store: &Store, folder: &Path, dish: &str, kit: &mut Kit, answ
     } else {
         now_ms()
     };
-    if !answered
-        && (dish_settings::reboot_in_grace(folder, dish, now).is_some()
-            || matches!(
-                dish_settings::saved_sleep_status(folder, dish, now),
-                Some((
-                    dish_settings::SleepStatus::Asleep { .. }
-                        | dish_settings::SleepStatus::WakeGrace { .. },
-                    _
-                ))
+    if !answered {
+        if dish_settings::reboot_in_grace(folder, dish, now).is_some() {
+            dish_settings::mark_reboot_saw_silence(folder, dish, now);
+            return;
+        }
+        if matches!(
+            dish_settings::saved_sleep_status(folder, dish, now),
+            Some((
+                dish_settings::SleepStatus::Asleep { .. }
+                    | dish_settings::SleepStatus::WakeGrace { .. },
+                _
             ))
-    {
-        return;
+        ) {
+            return;
+        }
     }
     if answered {
         dish_settings::check_reboot_returned(folder, dish, None, now);

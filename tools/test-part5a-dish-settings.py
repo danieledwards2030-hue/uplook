@@ -323,6 +323,9 @@ def run_shared_overdue_past_midnight():
             assert len(n2) == 1, f"expected still 1 notice past midnight UTC, got {n2}"
 
             # 3) Real app sharing the same history.db and UPLOOK_NOTIFY_LOG against refusing dish -> STILL 1 notice total!
+            # Clear the fixed recorder timestamp so the app (using real wall-clock time) sees a recent offline dish (unreachable=true),
+            # not a hours-old quiet dish, regardless of what time/date this test runs.
+            get_json(port, "/__set_reported_ms/clear")
             app_env = os.environ.copy()
             app_env["XDG_DATA_HOME"] = tmp
             app_env["UPLOOK_PREVIEW_MODE"] = "part5a-overdue-app"

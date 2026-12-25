@@ -349,8 +349,6 @@ pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) 
 pub const PENDING_REBOOTS_FILE: &str = "pending-reboots.json";
 /// After a user-started reboot, suppress offline alerts for up to 10 minutes.
 pub const REBOOT_GRACE_MS: f64 = 10.0 * 60_000.0;
-/// Minimum elapsed time before treating a normal reply without an uptime drop as "back".
-pub const REBOOT_SETTLE_MS: f64 = 20_000.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,6 +356,8 @@ pub struct PendingReboot {
     pub started_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_uptime_s: Option<f64>,
+    #[serde(default)]
+    pub saw_silence: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -386,6 +386,7 @@ pub fn record_reboot_started(
         PendingReboot {
             started_ms,
             baseline_uptime_s,
+            saw_silence: false,
         },
     );
     write_private_json(folder, PENDING_REBOOTS_FILE, &file)
@@ -406,6 +407,19 @@ pub fn reboot_in_grace(folder: &Path, dish_id: &str, now_ms: f64) -> Option<Pend
     (0.0..REBOOT_GRACE_MS).contains(&elapsed).then_some(entry)
 }
 
+/// Records that the dish stopped answering while a user-started reboot was pending.
+/// Once silence has been observed, the next real reply clears the reboot grace period.
+pub fn mark_reboot_saw_silence(folder: &Path, dish_id: &str, now_ms: f64) {
+    let mut file = load_pending_reboots_file(folder);
+    if let Some(entry) = file.dishes.get_mut(dish_id) {
+        let elapsed = now_ms - entry.started_ms;
+        if (0.0..REBOOT_GRACE_MS).contains(&elapsed) && !entry.saw_silence {
+            entry.saw_silence = true;
+            let _ = write_private_json(folder, PENDING_REBOOTS_FILE, &file);
+        }
+    }
+}
+
 pub fn clear_reboot(folder: &Path, dish_id: &str) {
     let mut file = load_pending_reboots_file(folder);
     if file.dishes.remove(dish_id).is_some() {
@@ -413,8 +427,9 @@ pub fn clear_reboot(folder: &Path, dish_id: &str) {
     }
 }
 
-/// Clears a pending reboot when a real reading confirms the dish is back online.
-/// Returns `true` if a pending reboot was cleared.
+/// Clears a pending reboot ONLY when a new reading shows a lower uptime, or when the dish
+/// went silent during the reboot and has now answered again. Otherwise keeps the grace period
+/// active for the full 10 minutes.
 pub fn check_reboot_returned(
     folder: &Path,
     dish_id: &str,
@@ -424,11 +439,12 @@ pub fn check_reboot_returned(
     let Some(entry) = load_pending_reboot(folder, dish_id) else {
         return false;
     };
+    let _ = now_ms;
     let uptime_dropped = match (entry.baseline_uptime_s, uptime_s) {
         (Some(before), Some(now)) => now + 5.0 < before,
         _ => false,
     };
-    if uptime_dropped || now_ms - entry.started_ms >= REBOOT_SETTLE_MS {
+    if uptime_dropped || entry.saw_silence {
         clear_reboot(folder, dish_id);
         return true;
     }

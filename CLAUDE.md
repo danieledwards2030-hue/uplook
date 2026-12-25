@@ -30,7 +30,7 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   (never retried automatically).
   Only when the user clicks and confirms a maintenance action (never by the background
   recorder, never retried automatically, no new polling): `reboot` (dish or main router,
-  router under `router-write.lock`), `dishClearObstructionMap`, or `dishStow` (`unstow`).
+  router under `router-write.lock`) or `dishClearObstructionMap`.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account
@@ -42,7 +42,7 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   user has asked for, `dish_config` (`dishGetConfig`), `router_config` (`wifiGetConfig`),
   and the narrow `set_device_paused`, `rename_device`, `set_snow_melt_mode`,
   `set_sleep_schedule_changes`, `set_update_window`, `set_update_deferral`,
-  `reboot_dish`, `reboot_router`, `clear_obstruction_map`, and `set_dish_stowed` requests.
+  `reboot_dish`, `reboot_router`, and `clear_obstruction_map` requests.
   Do not add a general "send any request".
 
 ## Checking work

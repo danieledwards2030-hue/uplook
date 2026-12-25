@@ -607,21 +607,10 @@ impl Account {
         Ok(reply["dishClearObstructionMap"].take())
     }
 
-    /// Stow (`stowed = true`) or unstow (`stowed = false`) a motorized dish (`dishStow`,
-    /// field 2002). Sent at most once (never retried). Unproven through the Starlink account.
-    pub fn set_dish_stowed(&mut self, dish: &str, stowed: bool) -> Result<Value, CloudError> {
-        if dish.trim().is_empty() {
-            return Err(CloudError::Unreadable("missing dish target"));
-        }
-        let stow_req = if stowed {
-            json!({})
-        } else {
-            json!({ "unstow": true })
-        };
-        let body = json!({ "targetId": dish, "dishStow": stow_req });
-        self.mint(false)?;
-        let mut reply = self.relay_json(&body)?;
-        Ok(reply["dishStow"].take())
+    /// Ensure a fresh auth token exists before sending a user-initiated write so we can
+    /// tell whether a login expiry happened before anything was sent.
+    pub fn ensure_signed_in(&mut self) -> Result<(), CloudError> {
+        self.mint(false)
     }
 
     fn relay(&self, target: &str, request: &str) -> Result<Value, CloudError> {

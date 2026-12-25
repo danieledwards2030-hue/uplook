@@ -283,8 +283,6 @@ enum WorkerMsg {
 pub enum MaintenanceAction {
     RebootDish,
     ClearObstructionMap,
-    StowDish,
-    UnstowDish,
     RebootRouter { router_id: String },
 }
 
@@ -871,6 +869,16 @@ impl Worker {
         if self.showing.as_deref() != Some(dish_id.as_str()) {
             return DishConfigWriteOutcome::DishSwitched;
         }
+        // Check login BEFORE sending anything so we can honestly say nothing was sent.
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            return DishConfigWriteOutcome::Refused {
+                dish_id,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
         let write_result = match &change {
             DishConfigChange::SnowMelt(mode) => self.account.set_snow_melt_mode(&dish_id, *mode),
             DishConfigChange::SleepSchedule {
@@ -1105,6 +1113,17 @@ impl Worker {
             };
         }
 
+        // Check login BEFORE sending anything so we can honestly say nothing was sent.
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            return MaintenanceOutcome::Refused {
+                dish_name,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
+
         // Save pending dish reboot BEFORE sending so even a crash/lost reply suppresses alerts for 10 min.
         let is_dish_reboot = matches!(action, MaintenanceAction::RebootDish);
         if is_dish_reboot && let Some(folder) = self.saved_configs.folder() {
@@ -1119,9 +1138,13 @@ impl Worker {
         let res = match &action {
             MaintenanceAction::RebootDish => self.account.reboot_dish(&dish_id),
             MaintenanceAction::ClearObstructionMap => self.account.clear_obstruction_map(&dish_id),
-            MaintenanceAction::StowDish => self.account.set_dish_stowed(&dish_id, true),
-            MaintenanceAction::UnstowDish => self.account.set_dish_stowed(&dish_id, false),
             MaintenanceAction::RebootRouter { router_id } => self.account.reboot_router(router_id),
+        };
+
+        let clear_pending = |this: &Self| {
+            if is_dish_reboot && let Some(folder) = this.saved_configs.folder() {
+                uplook_recorder::dish_settings::clear_reboot(folder, &dish_id);
+            }
         };
 
         match res {
@@ -1132,12 +1155,6 @@ impl Worker {
                     }
                     MaintenanceAction::ClearObstructionMap => {
                         "Obstruction map reset. The dish will rebuild it over the next several hours."
-                    }
-                    MaintenanceAction::StowDish => {
-                        "Stow sent. Internet stops until you unstow this dish."
-                    }
-                    MaintenanceAction::UnstowDish => {
-                        "Unstow sent. The dish usually reconnects within 1 to 2 minutes."
                     }
                     MaintenanceAction::RebootRouter { .. } => {
                         "Router reboot sent. WiFi and wired internet will pause for about 1 to 2 minutes."
@@ -1187,15 +1204,33 @@ impl Worker {
                 dish_name,
                 message: "Uplook couldn't confirm this. The connection timed out; Uplook did not send it again.".into(),
             },
-            Err(CloudError::Device(_)) | Err(CloudError::Http { .. }) => {
-                if is_dish_reboot
-                    && let Some(folder) = self.saved_configs.folder()
-                {
-                    uplook_recorder::dish_settings::clear_reboot(folder, &dish_id);
-                }
+            // Only real permission denial (gRPC 7 / HTTP 403) or unsupported request (gRPC 12 / HTTP 405, 501).
+            Err(CloudError::Device(dev))
+                if matches!(dev.grpc_status as i64, 7 | 12)
+                    || matches!(dev.http_status, Some(403 | 405 | 501)) =>
+            {
+                clear_pending(self);
                 MaintenanceOutcome::Refused {
                     dish_name,
                     message: "Starlink doesn't allow this through your account.".into(),
+                }
+            }
+            Err(CloudError::Http {
+                status: 403 | 405 | 501,
+                ..
+            }) => {
+                clear_pending(self);
+                MaintenanceOutcome::Refused {
+                    dish_name,
+                    message: "Starlink doesn't allow this through your account.".into(),
+                }
+            }
+            Err(CloudError::Device(_)) | Err(CloudError::Http { .. }) => {
+                clear_pending(self);
+                MaintenanceOutcome::Refused {
+                    dish_name,
+                    message: "Couldn't do this right now. Nothing was saved to try again later."
+                        .into(),
                 }
             }
         }

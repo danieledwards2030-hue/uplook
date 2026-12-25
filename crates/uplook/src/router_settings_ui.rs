@@ -40,20 +40,17 @@ pub struct RouterSettingsPage {
 
 impl RouterSettingsPage {
     pub fn on_open(&mut self, dish_id: Option<&str>, dish_name: &str) {
-        if self.dish_id.as_deref() == dish_id {
-            self.dish_name = dish_name.to_owned();
-            if self.banner_seen && self.rx.is_none() {
-                self.banner = None;
-                self.banner_seen = false;
-            }
-            return;
-        }
+        let same_dish = self.dish_id.as_deref() == dish_id;
         self.dish_id = dish_id.map(str::to_owned);
         self.dish_name = dish_name.to_owned();
-        self.confirm_reboot = None;
-        self.debug_preview = None;
-        self.copied_note = false;
-        if self.rx.is_none() && self.banner_seen {
+        if !same_dish {
+            self.confirm_reboot = None;
+            self.debug_preview = None;
+            self.copied_note = false;
+        }
+        // Keep any unseen banner (or a banner from a switch while still on the page).
+        // Clear only when reopening the page with an already-seen banner.
+        if self.banner_seen && self.rx.is_none() {
             self.banner = None;
             self.banner_seen = false;
         }
@@ -134,6 +131,16 @@ impl RouterSettingsPage {
         ));
     }
 
+    fn switch_dish(&mut self, dish_id: Option<&str>, dish_name: &str) {
+        self.dish_id = dish_id.map(str::to_owned);
+        self.dish_name = dish_name.to_owned();
+        self.confirm_reboot = None;
+        self.debug_preview = None;
+        self.copied_note = false;
+        // Keep `banner` (with its dish name) visible across dish switches until the user
+        // leaves the page or starts another action.
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -152,7 +159,7 @@ impl RouterSettingsPage {
         account: Option<&AccountFeed>,
     ) {
         if self.dish_id.as_deref() != dish_id {
-            self.on_open(dish_id, dish_name);
+            self.switch_dish(dish_id, dish_name);
         } else {
             self.dish_name = dish_name.to_owned();
         }
@@ -386,7 +393,7 @@ pub fn show_debug_modal(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Login, account details, address, GPS, device IDs, serial numbers, MAC and IP addresses, WiFi names, passwords, and device names have been removed.",
+                    "Only approved technical fields from memory are included. Login, account details, address, GPS, device IDs, serial numbers, MAC and IP addresses, prefixes, ports, certificates, WiFi config, WiFi names, passwords, and device names are left out.",
                 )
                 .size(12.0)
                 .color(MUTED),

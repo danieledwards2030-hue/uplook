@@ -591,6 +591,127 @@ def encode_wifi_clients(scenario: str, client_configs=None, hide_block_cids=None
     )
 
 
+_PROTOSET_CACHE = None
+
+
+def load_protoset_messages():
+    global _PROTOSET_CACHE
+    if _PROTOSET_CACHE is not None:
+        return _PROTOSET_CACHE
+    msgs = {}
+
+    def parse_msg(buf: bytes, prefix: str):
+        name = ""
+        fields = []
+        nested = []
+        is_map = False
+        for f, wt, v in iter_proto_fields(buf):
+            if f == 1 and wt == 2:
+                name = v.decode("utf-8", "ignore")
+            elif f == 2 and wt == 2:
+                fn, num, label, ftype, tname, oneof = "", 0, 1, 0, "", None
+                for ff, _fwt, fv in iter_proto_fields(v):
+                    if ff == 1:
+                        fn = fv.decode("utf-8", "ignore")
+                    elif ff == 3:
+                        num = int(fv)
+                    elif ff == 4:
+                        label = int(fv)
+                    elif ff == 5:
+                        ftype = int(fv)
+                    elif ff == 6:
+                        tname = fv.decode("utf-8", "ignore").lstrip(".")
+                    elif ff == 9:
+                        oneof = int(fv)
+                fields.append((fn, num, label, ftype, tname, oneof))
+            elif f == 3 and wt == 2:
+                nested.append(v)
+            elif f == 7 and wt == 2:
+                for of, _owt, ov in iter_proto_fields(v):
+                    if of == 7 and ov:
+                        is_map = True
+        full = f"{prefix}.{name}" if prefix else name
+        msgs[full] = {"fields": fields, "is_map": is_map}
+        for nb in nested:
+            parse_msg(nb, full)
+
+    data = (ROOT / "assets" / "dish.protoset").read_bytes()
+    for f, wt, v in iter_proto_fields(data):
+        if f == 1 and wt == 2:
+            pkg = ""
+            mlist = []
+            for ff, fwt, fv in iter_proto_fields(v):
+                if ff == 2 and fwt == 2:
+                    pkg = fv.decode("utf-8", "ignore")
+                elif ff == 4 and fwt == 2:
+                    mlist.append(fv)
+            for mb in mlist:
+                parse_msg(mb, pkg)
+    _PROTOSET_CACHE = msgs
+    return msgs
+
+
+def _poison_string(field_name: str, target: str) -> str:
+    low = field_name.lower()
+    if "ipv6" in low:
+        return "2605:59c8:1234::/56"
+    if "ipv4" in low:
+        return "100.64.0.1/10"
+    if "domain" in low:
+        return "secret.example.com:443"
+    if low in ("id", "dish_id", "build_id", "router_id") or low.endswith("_id"):
+        return f"prefix_ut-marker-999_{target}"
+    if "mac" in low or "bssid" in low:
+        return "AA:BB:CC:DD:EE:FF"
+    if "ip" in low or "address" in low:
+        return "203.0.113.5:443"
+    if "cert" in low or "key" in low or "secret" in low or "password" in low or "token" in low:
+        return f"MARKER_SECRET_XYZ_{field_name}"
+    return f"MARKER_SECRET_XYZ_{field_name}"
+
+
+def encode_poisoned_status(msg_full_name: str, target: str) -> bytes:
+    """Walk assets/dish.protoset recursively and populate EVERY string and bytes
+    field in DishGetStatusResponse / WifiGetStatusResponse with marker values."""
+    msgs = load_protoset_messages()
+
+    def build(name: str, depth: int, seen: tuple) -> bytes:
+        info = msgs.get(name)
+        if not info or info["is_map"] or depth > 3 or name in seen:
+            return b""
+        out = b""
+        used_oneofs = set()
+        for fn, num, label, ftype, tname, oneof in info["fields"]:
+            if oneof is not None:
+                if oneof in used_oneofs:
+                    continue
+                # Prefer string/bytes/message field if present in oneof? First is deterministic.
+                used_oneofs.add(oneof)
+            if fn == "uptime_s" and ftype in (3, 4, 5, 13):
+                out += f_varint(num, 54321)
+            elif ftype == 9:  # TYPE_STRING
+                out += f_str(num, _poison_string(fn, target))
+            elif ftype == 12:  # TYPE_BYTES
+                out += f_bytes(num, f"MARKER_SECRET_XYZ_BYTES_{fn}".encode("utf-8"))
+            elif ftype == 11:  # TYPE_MESSAGE
+                sub = build(tname, depth + 1, seen + (name,))
+                if sub:
+                    out += f_bytes(num, sub)
+            elif ftype == 14 and fn == "has_actuators":
+                out += f_varint(num, 1)
+            elif ftype == 8 and label == 1 and name.endswith("Alerts"):
+                out += f_bool(num, False)
+        return out
+
+    raw = build(msg_full_name, 0, ())
+    if msg_full_name == "SpaceX.API.Device.DishGetStatusResponse":
+        # Add CONTROLLER entry so Uplook discovers the router and fetches the poisoned WifiGetStatusResponse too.
+        router_info = f_varint(1, 1)  # CONTROLLER
+        ds_entry = f_str(1, ROUTER_ID) + f_bytes(2, router_info)
+        raw += f_bytes(1050, ds_entry) + f_str(1040, ROUTER_ID)
+    return raw
+
+
 class State:
     def __init__(self, scenario: str):
         self.lock = threading.Lock()
@@ -622,10 +743,10 @@ class State:
         self.dish_write_history = []
         self.dish_config_mode = "normal"
         self.maint_mode = "normal"
+        self.debug_poison = False
         self.has_actuators = 0
         self.stow_requested = False
         self.reboot_calls = 0
-        self.stow_calls = 0
         self.clear_map_calls = 0
         self.maint_history = []
         self.sleep_outages = []
@@ -723,10 +844,9 @@ class State:
                 "dishConfigs": self.dish_configs,
                 "dishConfigMode": self.dish_config_mode,
                 "maintMode": self.maint_mode,
+                "debugPoison": self.debug_poison,
                 "hasActuators": self.has_actuators,
-                "stowRequested": self.stow_requested,
                 "rebootCalls": self.reboot_calls,
-                "stowCalls": self.stow_calls,
                 "clearMapCalls": self.clear_map_calls,
                 "maintHistory": self.maint_history,
             }
@@ -833,18 +953,18 @@ def make_handler(state: State):
                     state.maint_mode = mode
                 self.send_json({"ok": True, "maintMode": mode})
                 return
+            if self.path.startswith("/__debug_poison/"):
+                val = self.path.removeprefix("/__debug_poison/").strip() == "1"
+                with state.lock:
+                    state.debug_poison = val
+                self.send_json({"ok": True, "debugPoison": val})
+                return
             if self.path.startswith("/__set_motors/"):
                 val = self.path.removeprefix("/__set_motors/").strip().lower()
                 enum_val = {"yes": 1, "no": 2, "unknown": 0}.get(val, 0)
                 with state.lock:
                     state.has_actuators = enum_val
                 self.send_json({"ok": True, "hasActuators": enum_val})
-                return
-            if self.path.startswith("/__set_stowed/"):
-                val = self.path.removeprefix("/__set_stowed/").strip() == "1"
-                with state.lock:
-                    state.stow_requested = val
-                self.send_json({"ok": True, "stowRequested": val})
                 return
             if self.path.startswith("/__set_dish_cfg/"):
                 parts = self.path.removeprefix("/__set_dish_cfg/").strip().split("/")
@@ -876,6 +996,11 @@ def make_handler(state: State):
                 return
             if self.path.startswith("/__set_reported_ms/"):
                 raw_ms = self.path.removeprefix("/__set_reported_ms/").strip()
+                if raw_ms == "clear":
+                    with state.lock:
+                        state.custom_reported_ms = None
+                    self.send_json({"ok": True, "reportedMs": None})
+                    return
                 try:
                     ms = int(float(raw_ms))
                     with state.lock:
@@ -1032,7 +1157,10 @@ def make_handler(state: State):
                 elif state.scenario == "dish-off-quiet-return":
                     with state.lock:
                         phase = state.dish_phase
-                    if phase == "offline":
+                        custom_ms = state.custom_reported_ms
+                    if custom_ms is not None:
+                        rows = [["u", DISH_ID, str(custom_ms * 1_000_000), 54321, 0.96]]
+                    elif phase == "offline":
                         rows = [["u", DISH_ID, str(offline_ns), 54321, 0.96]]
                     elif phase == "quiet":
                         rows = [["u", DISH_ID, str(quiet_ns), 0, 0.0]]
@@ -1112,13 +1240,19 @@ def make_handler(state: State):
                 if target.startswith("Router"):
                     with st.lock:
                         st.router_status_calls += 1
+                        poison = st.debug_poison
+                    if poison:
+                        return grpc_frame(f_bytes(3004, encode_poisoned_status("SpaceX.API.Device.WifiGetStatusResponse", target)))
                     return grpc_frame(encode_wifi_status(target, sc))
                 with st.lock:
                     st.dish_status_calls += 1
                     refusing = st.is_dish_refusing()
+                    poison = st.debug_poison
                 if refusing:
                     print(f"[fake-starlink:{sc}] returning UNAVAILABLE for dish status", flush=True)
                     return grpc_frame(b"", status=14, message="dish unreachable")
+                if poison:
+                    return grpc_frame(f_bytes(2004, encode_poisoned_status("SpaceX.API.Device.DishGetStatusResponse", target)))
                 with st.lock:
                     motors = st.has_actuators
                     stowed = st.stow_requested
@@ -1130,6 +1264,12 @@ def make_handler(state: State):
                     mode = st.maint_mode
                     if mode == "refused":
                         return grpc_frame(b"", status=7, message="permission denied")
+                    if mode == "grpc-12":
+                        return grpc_frame(b"", status=12, message="unimplemented")
+                    if mode == "http-429":
+                        return ("HTTP", 429, b"rate limited")
+                    if mode == "http-500":
+                        return ("HTTP", 500, b"internal server error")
                     if mode == "lost":
                         return None
                     if mode == "http-504":
@@ -1140,28 +1280,6 @@ def make_handler(state: State):
                         st.force_expired = True
                         return grpc_frame(b"", status=16, message="unauthenticated")
                 return grpc_frame(f_bytes(1001, b""))
-            if op == 2002:  # dishStow
-                unstow = False
-                for fn, wt, val in iter_proto_fields(op_payload):
-                    if fn == 1 and wt == 0:
-                        unstow = bool(val)
-                with st.lock:
-                    st.stow_calls += 1
-                    st.maint_history.append({"op": "dishStow", "target": target, "unstow": unstow})
-                    mode = st.maint_mode
-                    if mode == "refused":
-                        return grpc_frame(b"", status=7, message="permission denied")
-                    if mode == "lost":
-                        return None
-                    if mode == "http-504":
-                        return ("HTTP", 504, b"gateway timeout")
-                    if mode == "status14":
-                        return grpc_frame(b"", status=14, message="unavailable")
-                    if mode == "expired-after-send":
-                        st.force_expired = True
-                        return grpc_frame(b"", status=16, message="unauthenticated")
-                    st.stow_requested = not unstow
-                return grpc_frame(f_bytes(2002, b""))
             if op == 2017:  # dishClearObstructionMap
                 with st.lock:
                     st.clear_map_calls += 1
@@ -1169,6 +1287,12 @@ def make_handler(state: State):
                     mode = st.maint_mode
                     if mode == "refused":
                         return grpc_frame(b"", status=7, message="permission denied")
+                    if mode == "grpc-12":
+                        return grpc_frame(b"", status=12, message="unimplemented")
+                    if mode == "http-429":
+                        return ("HTTP", 429, b"rate limited")
+                    if mode == "http-500":
+                        return ("HTTP", 500, b"internal server error")
                     if mode == "lost":
                         return None
                     if mode == "http-504":

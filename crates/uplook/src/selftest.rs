@@ -173,6 +173,9 @@ impl PreviewTour {
             "part5b-maint" => self.advance_part5b_maint(app, ctx),
             "part5b-ui" => self.advance_part5b_ui(app, ctx),
             "part5b-dish-switch" => self.advance_part5b_dish_switch(app, ctx),
+            "part5b-debug-poison" => self.advance_part5b_debug_poison(app, ctx),
+            "part5b-maint-switch-banner" => self.advance_part5b_maint_switch_banner(app, ctx),
+            "part5b-expired-before-send" => self.advance_part5b_expired_before_send(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -1860,8 +1863,6 @@ impl PreviewTour {
                 } else {
                     let action = match act_name.as_str() {
                         "clear_map" => MaintenanceAction::ClearObstructionMap,
-                        "stow" => MaintenanceAction::StowDish,
-                        "unstow" => MaintenanceAction::UnstowDish,
                         _ => MaintenanceAction::RebootDish,
                     };
                     app.fake_dish_maint_run(action);
@@ -1890,6 +1891,161 @@ impl PreviewTour {
         self.step += 1;
     }
 
+    fn advance_part5b_debug_poison(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.show_page(Page::Network);
+                self.due = Instant::now() + Duration::from_millis(1000);
+            }
+            1 => {
+                if !app.has_router_status() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                if app.fake_dish_settings_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                app.fake_open_debug_preview();
+                println!(
+                    "P5B_DEBUG_JSON={}",
+                    app.fake_debug_preview_text()
+                        .unwrap_or_default()
+                        .replace('\n', " ")
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part5b_maint_switch_banner(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::account::MaintenanceAction;
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if !app.fake_dish_settings_loaded() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_dish_maint_run(MaintenanceAction::RebootDish);
+                app.fake_switch_dish(1);
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                if app.fake_dish_maint_busy() && self.retries < 50 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                println!(
+                    "P5B_SWITCH_MAINT_BANNER={}",
+                    app.fake_dish_maint_banner().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part5b_expired_before_send(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::account::MaintenanceAction;
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if app.fake_dish_settings_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                // Tell the fake server to expire the login token BEFORE sending the action.
+                if let Ok(port_str) = std::env::var("UPLOOK_P5B_PORT")
+                    && let Ok(mut stream) =
+                        std::net::TcpStream::connect(format!("127.0.0.1:{port_str}"))
+                {
+                    use std::io::{Read, Write};
+                    let _ = stream.write_all(
+                        b"GET /__expire HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    );
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                }
+                app.trigger_fake_refresh();
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                if !app.fake_login_expired() && self.retries < 25 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_dish_maint_run(MaintenanceAction::RebootDish);
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            3 => {
+                if app.fake_dish_maint_busy() && self.retries < 50 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                println!(
+                    "P5B_BANNER={}",
+                    app.fake_dish_maint_banner().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
     fn advance_part5b_dish_switch(&mut self, app: &mut App, ctx: &egui::Context) {
         use crate::account::MaintenanceAction;
         match self.step {
@@ -1904,7 +2060,7 @@ impl PreviewTour {
                 self.due = Instant::now() + Duration::from_millis(400);
             }
             1 => {
-                app.fake_dish_open_maint_confirm(MaintenanceAction::StowDish);
+                app.fake_dish_open_maint_confirm(MaintenanceAction::RebootDish);
                 self.due = Instant::now() + Duration::from_millis(250);
             }
             2 => {
@@ -1956,7 +2112,7 @@ impl PreviewTour {
                 self.retries = 0;
                 // Scroll down to show Maintenance at the bottom of Dish settings.
                 ctx.data_mut(|d| {
-                    d.insert_temp(egui::Id::unique("preview_scroll_y"), 500.0f32);
+                    d.insert_temp(egui::Id::unique("preview_scroll_y"), 560.0f32);
                 });
                 self.due = Instant::now() + Duration::from_millis(400);
             }
@@ -1965,57 +2121,99 @@ impl PreviewTour {
                 self.due = Instant::now() + Duration::from_millis(400);
             }
             5 => {
-                app.fake_dish_open_maint_confirm(MaintenanceAction::StowDish);
-                self.due = Instant::now() + Duration::from_millis(400);
-            }
-            6 => {
-                self.save(ctx, "dish_stow_confirm_1080.png");
-                self.due = Instant::now() + Duration::from_millis(400);
-            }
-            7 => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
                 self.due = Instant::now() + Duration::from_millis(500);
             }
+            6 => {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique("preview_scroll_y"), 720.0f32);
+                });
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            7 => {
+                self.save(ctx, "dish_maint_720.png");
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
             8 => {
-                self.save(ctx, "dish_stow_confirm_720.png");
+                app.fake_dish_open_maint_confirm(MaintenanceAction::RebootDish);
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            9 => {
+                self.save(ctx, "dish_reboot_confirm_1080.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            10 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            11 => {
+                self.save(ctx, "dish_reboot_confirm_720.png");
                 ctx.data_mut(|d| {
                     d.remove::<f32>(egui::Id::unique("preview_scroll_y"));
                 });
                 self.due = Instant::now() + Duration::from_millis(400);
             }
-            9 => {
+            12 => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
                 app.fake_open_router_settings();
                 self.due = Instant::now() + Duration::from_millis(500);
             }
-            10 => {
+            13 => {
                 self.save(ctx, "router_settings_5b_1080.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }
-            11 => {
+            14 => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
                 self.due = Instant::now() + Duration::from_millis(500);
             }
-            12 => {
+            15 => {
                 self.save(ctx, "router_settings_5b_720.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }
-            13 => {
+            16 => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
                 app.fake_open_dish_settings();
                 app.fake_open_debug_preview();
                 self.due = Instant::now() + Duration::from_millis(500);
             }
-            14 => {
+            17 => {
                 self.save(ctx, "debug_preview_1080.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }
-            15 => {
+            18 => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
                 self.due = Instant::now() + Duration::from_millis(500);
             }
-            16 => {
+            19 => {
                 self.save(ctx, "debug_preview_720.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            20 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                app.fake_dish_maint_run(MaintenanceAction::RebootDish);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            21 => {
+                if app.fake_dish_maint_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            22 => {
+                self.save(ctx, "home_restarting_1080.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            23 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            24 => {
+                self.save(ctx, "home_restarting_720.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }
             _ => {

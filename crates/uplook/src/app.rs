@@ -424,11 +424,13 @@ impl App {
     }
 
     pub fn fake_dish_maint_run(&mut self, action: crate::account::MaintenanceAction) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            let uptime = uplook_cloud::number(&a.live.read().status["deviceState"]["uptimeS"]);
-            self.dish_settings.trigger_fake_maint(a, action, uptime);
+        if self.fake_mode {
+            if let Some(a) = &self.account {
+                let uptime = uplook_cloud::number(&a.live.read().status["deviceState"]["uptimeS"]);
+                self.dish_settings.trigger_fake_maint(a, action, uptime);
+            } else if self.login_expired {
+                self.dish_settings.set_maint_expired_before_send();
+            }
         }
     }
 
@@ -504,6 +506,10 @@ impl App {
 
     pub fn fake_debug_preview_text(&self) -> Option<String> {
         self.dish_settings.debug_preview_text().map(str::to_owned)
+    }
+
+    pub fn fake_login_expired(&self) -> bool {
+        self.login_expired
     }
 
     pub fn fake_dish_settings_loaded(&self) -> bool {
@@ -1493,18 +1499,25 @@ impl eframe::App for App {
         };
         let router_id = (!router_id.is_empty()).then_some(router_id);
         let now = feed::now_ms();
-        let reboot_grace = if let (Some(folder), Some(id)) = (
+        let reboot_entry = if let (Some(folder), Some(id)) = (
             self.dish_configs_folder(),
             self.account.as_ref().and_then(AccountFeed::dish),
         ) {
-            if acct_answered {
+            let acct_err = self
+                .account
+                .as_ref()
+                .is_some_and(|a| a.overview().error.is_some());
+            if acct_dish_off || (!acct_inet_off && acct_err) {
+                uplook_recorder::dish_settings::mark_reboot_saw_silence(&folder, &id, now);
+            } else if acct_answered {
                 let up = uplook_cloud::number(&shown.status["deviceState"]["uptimeS"]);
                 uplook_recorder::dish_settings::check_reboot_returned(&folder, &id, up, now);
             }
-            uplook_recorder::dish_settings::reboot_in_grace(&folder, &id, now).is_some()
+            uplook_recorder::dish_settings::reboot_in_grace(&folder, &id, now)
         } else {
-            false
+            None
         };
+        let reboot_grace = reboot_entry.is_some();
         let asleep_or_grace = reboot_grace
             || matches!(
                 self.active_dish_sleep_status(),
@@ -1617,6 +1630,12 @@ impl eframe::App for App {
                                 } else {
                                     None
                                 };
+                                let restarting_since_ms =
+                                    if self.account.is_some() && !self.login_expired {
+                                        reboot_entry.as_ref().map(|r| r.started_ms)
+                                    } else {
+                                        None
+                                    };
                                 let ctx_info = HomeContext {
                                     signed_in: self.account.is_some(),
                                     login_expired: self.login_expired,
@@ -1625,10 +1644,14 @@ impl eframe::App for App {
                                     account_shown: self.account_shown().is_some(),
                                     dish_offline: acct_dish_off
                                         && !acct_dish_quiet
-                                        && home_asleep.is_none(),
-                                    dish_quiet: acct_dish_quiet && home_asleep.is_none(),
+                                        && home_asleep.is_none()
+                                        && restarting_since_ms.is_none(),
+                                    dish_quiet: acct_dish_quiet
+                                        && home_asleep.is_none()
+                                        && restarting_since_ms.is_none(),
                                     asleep_until: home_asleep.as_ref().map(|(w, _)| w.as_str()),
                                     asleep_stale: home_asleep.as_ref().is_some_and(|(_, s)| *s),
+                                    restarting_since_ms,
                                     internet_unreachable: acct_inet_off,
                                     loaded_ms,
                                     loading,

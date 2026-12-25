@@ -243,20 +243,32 @@ impl Chart<'_> {
                         );
                     }
                     for (line, pts) in self.lines.iter().zip(all_series) {
-                        let points: PlotPoints =
-                            pts.into_iter().map(|(at, value)| [x(at), value]).collect();
                         let col = if self.dimmed {
                             line.color.gamma_multiply(0.38)
                         } else {
                             line.color
                         };
-                        plot.line(
-                            Line::new(line.name, points)
-                                .color(col)
-                                .width(1.7)
-                                .fill(0.0)
-                                .fill_alpha(if self.dimmed { 0.02 } else { 0.06 }),
-                        );
+                        let mut named = false;
+                        for run in pts.split(|(_, value)| !value.is_finite()) {
+                            if run.is_empty() {
+                                continue;
+                            }
+                            let points: PlotPoints =
+                                run.iter().map(|&(at, value)| [x(at), value]).collect();
+                            let label = if !named {
+                                named = true;
+                                line.name
+                            } else {
+                                ""
+                            };
+                            plot.line(
+                                Line::new(label, points)
+                                    .color(col)
+                                    .width(1.7)
+                                    .fill(0.0)
+                                    .fill_alpha(if self.dimmed { 0.02 } else { 0.06 }),
+                            );
+                        }
                     }
                 });
         });

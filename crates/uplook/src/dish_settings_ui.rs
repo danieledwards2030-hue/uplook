@@ -127,16 +127,8 @@ impl DishSettingsPage {
         self.draft_sleep_error = None;
         self.draft_update_hour = None;
         self.draft_defer_updates = false;
-        // Keep `write_rx` (and its target dish id/name) alive if a change is still in flight, and
-        // keep any unseen write result banner until the user actually sees it once.
-        if self.write_rx.is_none() && self.banner_seen {
-            self.banner = None;
-            self.banner_seen = false;
-        }
-        if self.maint_rx.is_none() && self.maint_banner_seen {
-            self.maint_banner = None;
-            self.maint_banner_seen = false;
-        }
+        // Keep `write_rx`, `maint_rx`, and any result banners (which always name the dish)
+        // visible across dish switches until the user leaves the page or starts another change.
     }
 
     /// Poll async reads and writes every frame (even when the user leaves this page).
@@ -371,6 +363,14 @@ impl DishSettingsPage {
                 tx,
             );
         }
+    }
+
+    pub fn set_maint_expired_before_send(&mut self) {
+        self.maint_banner_seen = false;
+        self.maint_banner = Some(Banner::Error(format!(
+            "{}: Your Starlink login expired. Nothing was sent. Sign in again.",
+            self.dish_name
+        )));
     }
 
     pub fn open_fake_maint_confirm(&mut self, action: MaintenanceAction) {
@@ -923,7 +923,6 @@ impl DishSettingsPage {
                 }
 
                 let has_motors = dish_has_motors(dish_status);
-                let is_stowed = dish_status["stowRequested"] == true;
                 let baseline_uptime = uplook_cloud::number(&dish_status["deviceState"]["uptimeS"]);
                 let can_act = signed_in
                     && !login_expired
@@ -934,11 +933,19 @@ impl DishSettingsPage {
                 ui.label(
                     RichText::new(
                         "These actions can interrupt internet service. Copy debug data uses only \
-                         information already in memory and removes personal details.",
+                         information already in memory and leaves out personal details.",
                     )
                     .color(MUTED)
                     .size(12.5),
                 );
+                if has_motors {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("To stow or unstow this dish, use the Starlink app.")
+                            .color(MUTED)
+                            .size(12.5),
+                    );
+                }
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -962,23 +969,6 @@ impl DishSettingsPage {
                                 MaintenanceAction::ClearObstructionMap,
                                 None,
                             ));
-                        }
-                        if has_motors {
-                            let (label, act) = if is_stowed {
-                                ("Unstow dish", MaintenanceAction::UnstowDish)
-                            } else {
-                                ("Stow dish", MaintenanceAction::StowDish)
-                            };
-                            if outlined_button(ui, label).clicked()
-                                && let Some(id) = self.dish_id.clone()
-                            {
-                                self.maint_confirm = Some(build_maint_confirm(
-                                    id,
-                                    self.dish_name.clone(),
-                                    act,
-                                    None,
-                                ));
-                            }
                         }
                     });
                     if outlined_button(ui, "Copy debug data").clicked() {
@@ -1103,19 +1093,26 @@ impl DishSettingsPage {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if primary_button(ui, &pending.confirm_label).clicked()
                                 && self.maint_rx.is_none()
-                                && let Some(feed) = account
                             {
-                                self.maint_banner = None;
-                                self.maint_banner_seen = false;
-                                let (tx, rx) = channel();
-                                self.maint_rx = Some(rx);
-                                feed.run_maintenance(
-                                    pending.dish_id.clone(),
-                                    pending.dish_name.clone(),
-                                    pending.action.clone(),
-                                    pending.baseline_uptime_s,
-                                    tx,
-                                );
+                                if let Some(feed) = account {
+                                    self.maint_banner = None;
+                                    self.maint_banner_seen = false;
+                                    let (tx, rx) = channel();
+                                    self.maint_rx = Some(rx);
+                                    feed.run_maintenance(
+                                        pending.dish_id.clone(),
+                                        pending.dish_name.clone(),
+                                        pending.action.clone(),
+                                        pending.baseline_uptime_s,
+                                        tx,
+                                    );
+                                } else if login_expired {
+                                    self.maint_banner_seen = false;
+                                    self.maint_banner = Some(Banner::Error(format!(
+                                        "{}: Your Starlink login expired. Nothing was sent. Sign in again.",
+                                        pending.dish_name
+                                    )));
+                                }
                                 close = true;
                             }
                             if text_button(ui, "Cancel").clicked() {
@@ -1133,7 +1130,7 @@ impl DishSettingsPage {
     }
 }
 
-/// Only show Stow / Unstow when the dish explicitly reports motors (`HAS_ACTUATORS_YES`).
+/// True when the dish explicitly reports motors (`HAS_ACTUATORS_YES`).
 pub fn dish_has_motors(status: &Value) -> bool {
     match status.get("hasActuators") {
         Some(Value::String(s)) => s == "HAS_ACTUATORS_YES",
@@ -1160,18 +1157,6 @@ fn build_maint_confirm(
             "Clears the saved sky map. Internet stays up, and the dish takes several hours to rebuild the map.".into(),
             None,
             "Reset map".into(),
-        ),
-        MaintenanceAction::StowDish => (
-            format!("Stow {dish_name}?"),
-            "The dish folds flat for transport or storage.".into(),
-            Some("Internet stops until you unstow this dish. You will need another internet connection to unstow it from Uplook.".into()),
-            "Stow dish".into(),
-        ),
-        MaintenanceAction::UnstowDish => (
-            format!("Unstow {dish_name}?"),
-            "The dish tilts back up and reconnects. This usually takes 1 to 2 minutes.".into(),
-            None,
-            "Unstow dish".into(),
         ),
         MaintenanceAction::RebootRouter { .. } => (
             format!("Reboot router for {dish_name}?"),

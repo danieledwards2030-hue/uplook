@@ -85,6 +85,7 @@ pub struct HomeContext<'a> {
     pub dish_quiet: bool,
     pub asleep_until: Option<&'a str>,
     pub asleep_stale: bool,
+    pub restarting_since_ms: Option<f64>,
     pub internet_unreachable: bool,
     pub loaded_ms: Option<f64>,
     pub loading: bool,
@@ -129,6 +130,7 @@ impl Overview {
         let stale = info.dish_quiet
             || info.dish_offline
             || info.asleep_until.is_some()
+            || info.restarting_since_ms.is_some()
             || info.login_expired;
 
         let mut scroll = egui::ScrollArea::vertical().id_salt("home_scroll");
@@ -139,7 +141,7 @@ impl Overview {
             scroll = scroll.vertical_scroll_offset(offset);
         }
         scroll.show(ui, |ui| {
-            // Sample data / expired login / offline / quiet / local dish banners
+            // Sample data / expired login / restarting / asleep / offline / quiet / local dish banners
             if info.login_expired {
                 action = expired_login_banner(ui, info.loaded_ms, action);
                 ui.add_space(10.0);
@@ -156,7 +158,12 @@ impl Overview {
                 ui.add_space(10.0);
             }
 
-            if let Some(wake) = info.asleep_until
+            if let Some(started_ms) = info.restarting_since_ms
+                && !info.login_expired
+            {
+                dish_restarting_banner(ui, started_ms);
+                ui.add_space(10.0);
+            } else if let Some(wake) = info.asleep_until
                 && !info.login_expired
             {
                 dish_asleep_banner(ui, wake, info.asleep_stale);
@@ -609,6 +616,7 @@ fn status_strip(
             });
 
             if let Some(err) = info.account_error
+                && info.restarting_since_ms.is_none()
                 && info.asleep_until.is_none()
                 && !info.dish_quiet
                 && !info.dish_offline
@@ -680,6 +688,34 @@ fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
             ui.label(
                 RichText::new(format!(
                     "This dish has not reported to Starlink in over an hour, which is normal if it is switched off. Uplook will not send repeated offline alerts for it. {last}"
+                ))
+                .color(MUTED)
+                .size(12.0),
+            );
+        });
+}
+
+fn dish_restarting_banner(ui: &mut egui::Ui, started_ms: f64) {
+    egui::Frame::new()
+        .fill(SURFACE_ALT)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                dot(ui, MUTED);
+                ui.label(
+                    RichText::new("Restarting")
+                        .strong()
+                        .color(TEXT)
+                        .size(13.0),
+                );
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "Reboot started {}. Uplook will show when it is back online. No offline alert will be sent unless it is still offline after 10 minutes.",
+                    time_since(started_ms)
                 ))
                 .color(MUTED)
                 .size(12.0),
