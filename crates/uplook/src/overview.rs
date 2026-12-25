@@ -89,6 +89,7 @@ pub struct HomeContext<'a> {
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
     pub account_error: Option<&'a str>,
+    pub account_error_detail: Option<&'a str>,
     pub plan: Option<&'a ServiceLine>,
     pub router_bypass: bool,
     pub speedtest: SpeedTestSummary,
@@ -123,129 +124,151 @@ impl Overview {
         let samples = &shown.samples[..];
         let newest = samples.last();
         let wide = ui.available_width() >= 860.0;
+        let stale = info.dish_quiet || info.dish_offline || info.login_expired;
 
-        egui::ScrollArea::vertical()
-            .id_salt("home_scroll")
-            .show(ui, |ui| {
-                // Sample data / expired login / offline / quiet / local dish banners
-                if info.login_expired {
-                    action = expired_login_banner(ui, action);
-                    ui.add_space(10.0);
-                } else if !info.signed_in && !info.local_dish_mode {
-                    sample_data_note(ui);
-                    ui.add_space(10.0);
-                }
+        let mut scroll = egui::ScrollArea::vertical().id_salt("home_scroll");
+        if let Some(offset) = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(egui::Id::unique("preview_scroll_y")))
+        {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show(ui, |ui| {
+            // Sample data / expired login / offline / quiet / local dish banners
+            if info.login_expired {
+                action = expired_login_banner(ui, info.loaded_ms, action);
+                ui.add_space(10.0);
+            } else if !info.signed_in && !info.local_dish_mode {
+                sample_data_note(ui);
+                ui.add_space(10.0);
+            }
 
-                if info.signed_in {
-                    action = status_strip(ui, info, action);
-                    ui.add_space(10.0);
-                } else if info.local_dish_mode {
-                    local_dish_banner(ui, info);
-                    ui.add_space(10.0);
-                }
+            if info.signed_in || (info.login_expired && info.loaded_ms.is_some()) {
+                action = status_strip(ui, info, stale, action);
+                ui.add_space(10.0);
+            } else if info.local_dish_mode && !info.login_expired {
+                local_dish_banner(ui, info);
+                ui.add_space(10.0);
+            }
 
-                if info.dish_quiet {
-                    quiet_dish_banner(ui);
-                    ui.add_space(10.0);
-                } else if info.dish_offline {
-                    dish_offline_banner(ui, info.loaded_ms);
-                    ui.add_space(10.0);
-                } else if info.internet_unreachable {
-                    internet_banner(ui);
-                    ui.add_space(10.0);
-                }
+            if info.dish_quiet && !info.login_expired {
+                quiet_dish_banner(ui, info.loaded_ms);
+                ui.add_space(10.0);
+            } else if info.dish_offline && !info.login_expired {
+                dish_offline_banner(ui, info.loaded_ms);
+                ui.add_space(10.0);
+            } else if info.internet_unreachable && !info.login_expired {
+                internet_banner(ui);
+                ui.add_space(10.0);
+            }
 
-                // 6 KPI tiles (6x1 when wide, 3x2 when narrow like 720x520)
-                let tiles = [
-                    (DOWNLOAD, newest.and_then(DOWNLOAD.of)),
-                    (UPLOAD, newest.and_then(UPLOAD.of)),
-                    (LATENCY, newest.and_then(LATENCY.of)),
-                    (POWER, newest.and_then(POWER.of)),
-                    (PINGS, ping_success(samples)),
-                    (OBSTRUCTED, obstructed_percent(&shown.status)),
-                ];
-                if wide {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.columns(6, |columns| {
-                            for (ui, (metric, value)) in columns.iter_mut().zip(tiles) {
-                                if tile(ui, &metric, value, samples).clicked() {
-                                    self.detail = Some(metric);
-                                }
+            // 6 KPI tiles (6x1 when wide, 3x2 when narrow like 720x520)
+            let tiles = [
+                (DOWNLOAD, newest.and_then(DOWNLOAD.of)),
+                (UPLOAD, newest.and_then(UPLOAD.of)),
+                (LATENCY, newest.and_then(LATENCY.of)),
+                (POWER, newest.and_then(POWER.of)),
+                (PINGS, ping_success(samples)),
+                (OBSTRUCTED, obstructed_percent(&shown.status)),
+            ];
+            if wide {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.columns(6, |columns| {
+                        for (ui, (metric, value)) in columns.iter_mut().zip(tiles) {
+                            if tile(ui, &metric, value, samples, stale).clicked() {
+                                self.detail = Some(metric);
                             }
-                        });
+                        }
                     });
-                } else {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                        ui.columns(3, |columns| {
-                            for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[..3]) {
-                                if tile(ui, metric, *value, samples).clicked() {
-                                    self.detail = Some(*metric);
-                                }
+                });
+            } else {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                    ui.columns(3, |columns| {
+                        for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[..3]) {
+                            if tile(ui, metric, *value, samples, stale).clicked() {
+                                self.detail = Some(*metric);
                             }
-                        });
-                        ui.add_space(8.0);
-                        ui.columns(3, |columns| {
-                            for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[3..]) {
-                                if tile(ui, metric, *value, samples).clicked() {
-                                    self.detail = Some(*metric);
-                                }
-                            }
-                        });
+                        }
                     });
-                }
-
-                ui.add_space(12.0);
-
-                // 3 summary cards directly UNDER the tiles, ABOVE charts & sky view.
-                if ui.available_width() >= 680.0 {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.columns(3, |cols| {
-                            if dish_summary_card(&mut cols[0], &shown.status) {
-                                action = HomeAction::OpenDish;
-                            }
-                            if data_summary_card(&mut cols[1], info) {
-                                action = HomeAction::OpenPlan;
-                            }
-                            if speedtest_summary_card(&mut cols[2], info) {
-                                action = HomeAction::OpenSpeedTest;
-                            }
-                        });
-                    });
-                } else {
-                    if dish_summary_card(ui, &shown.status) {
-                        action = HomeAction::OpenDish;
-                    }
                     ui.add_space(8.0);
-                    if data_summary_card(ui, info) {
-                        action = HomeAction::OpenPlan;
-                    }
-                    ui.add_space(8.0);
-                    if speedtest_summary_card(ui, info) {
-                        action = HomeAction::OpenSpeedTest;
-                    }
-                }
-
-                ui.add_space(12.0);
-
-                // Telemetry charts & Sky view
-                if wide {
-                    let panel_height = (ui.available_height() - 4.0).clamp(290.0, 420.0);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        ui.columns(2, |columns| {
-                            self.show_telemetry_card(&mut columns[0], shown, panel_height);
-                            self.show_sky_card(&mut columns[1], shown, sky, panel_height);
-                        });
+                    ui.columns(3, |columns| {
+                        for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[3..]) {
+                            if tile(ui, metric, *value, samples, stale).clicked() {
+                                self.detail = Some(*metric);
+                            }
+                        }
                     });
-                } else {
-                    self.show_telemetry_card(ui, shown, 340.0);
-                    ui.add_space(12.0);
-                    self.show_sky_card(ui, shown, sky, 320.0);
+                });
+            }
+
+            ui.add_space(12.0);
+
+            // 3 summary cards directly UNDER the tiles, ABOVE charts & sky view.
+            if ui.available_width() >= 680.0 {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.columns(3, |cols| {
+                        if dish_summary_card(&mut cols[0], &shown.status, stale) {
+                            action = HomeAction::OpenDish;
+                        }
+                        if data_summary_card(&mut cols[1], info, info.login_expired) {
+                            action = HomeAction::OpenPlan;
+                        }
+                        if speedtest_summary_card(&mut cols[2], info) {
+                            action = HomeAction::OpenSpeedTest;
+                        }
+                    });
+                });
+            } else {
+                if dish_summary_card(ui, &shown.status, stale) {
+                    action = HomeAction::OpenDish;
                 }
-            });
+                ui.add_space(8.0);
+                if data_summary_card(ui, info, info.login_expired) {
+                    action = HomeAction::OpenPlan;
+                }
+                ui.add_space(8.0);
+                if speedtest_summary_card(ui, info) {
+                    action = HomeAction::OpenSpeedTest;
+                }
+            }
+
+            ui.add_space(12.0);
+
+            // Telemetry charts & Sky view
+            if wide {
+                let panel_height = (ui.available_height() - 4.0).clamp(320.0, 440.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.columns(2, |columns| {
+                        self.show_telemetry_card(&mut columns[0], shown, panel_height, stale);
+                        self.show_sky_card(
+                            &mut columns[1],
+                            shown,
+                            sky,
+                            panel_height,
+                            stale,
+                            info.loaded_ms,
+                            info.login_expired,
+                        );
+                    });
+                });
+            } else {
+                self.show_telemetry_card(ui, shown, 360.0, stale);
+                ui.add_space(12.0);
+                self.show_sky_card(
+                    ui,
+                    shown,
+                    sky,
+                    320.0,
+                    stale,
+                    info.loaded_ms,
+                    info.login_expired,
+                );
+            }
+        });
 
         if let Some(metric) = self.detail
             && self.show_detail(ui.ctx(), &metric, shown)
@@ -255,7 +278,13 @@ impl Overview {
         action
     }
 
-    fn show_telemetry_card(&mut self, ui: &mut egui::Ui, shown: &Shown, panel_height: f32) {
+    fn show_telemetry_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        shown: &Shown,
+        panel_height: f32,
+        dimmed: bool,
+    ) {
         let mut next_range = self.range;
         let range = self.range;
         let samples = &shown.samples[..];
@@ -267,7 +296,8 @@ impl Overview {
                 |ui| {
                     let inner_h = ui.available_height();
                     ui.set_min_height(inner_h);
-                    let height = ((inner_h - 118.0) / 3.0).max(60.0);
+                    // Reserve space for 3 title rows, 3 X-axis rows, and gaps so nothing clips.
+                    let height = ((inner_h - 144.0) / 3.0).max(58.0);
                     let chart = Chart {
                         title: "Throughput, Mbps",
                         height,
@@ -277,9 +307,10 @@ impl Overview {
                         events: &[],
                         gap_ms: GAP_MS,
                         at_least: 0.0,
+                        dimmed,
                     };
                     chart.show(ui, samples);
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     let latency = Chart {
                         title: "Latency, ms",
                         reduce: Reduce::Max,
@@ -288,7 +319,7 @@ impl Overview {
                         ..chart
                     };
                     latency.show(ui, samples);
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     let power = Chart {
                         title: "Power, W",
                         lines: &[POWER],
@@ -301,12 +332,16 @@ impl Overview {
         self.range = next_range;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_sky_card(
         &mut self,
         ui: &mut egui::Ui,
         shown: &Shown,
         sky: &mut Result<Sky, String>,
         panel_height: f32,
+        dimmed: bool,
+        loaded_ms: Option<f64>,
+        login_expired: bool,
     ) {
         let can_reset = sky.as_ref().is_ok_and(Sky::is_moved);
         let mut reset = false;
@@ -337,23 +372,36 @@ impl Overview {
                     self.time_lapse(ui, &shown.skies);
                     let past = self.past_sky.as_ref().map(|(_, map)| map);
                     let sky_height = (ui.available_height() - 26.0).max(180.0);
-                    ui.allocate_ui(
-                        egui::vec2(ui.available_width(), sky_height),
-                        |ui| match sky {
-                            Ok(sky) => {
-                                sky.show(ui, past.or(shown.map.as_ref()), &shown.status);
+                    let map_to_show = past.or(shown.map.as_ref());
+                    ui.allocate_ui(egui::vec2(ui.available_width(), sky_height), |ui| {
+                        if map_to_show.is_none() && (login_expired || dimmed) {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("No sky map received yet.")
+                                        .color(MUTED)
+                                        .size(12.5),
+                                );
+                            });
+                        } else {
+                            match sky {
+                                Ok(sky) => {
+                                    sky.show(ui, map_to_show, &shown.status);
+                                }
+                                Err(error) => {
+                                    ui.label(RichText::new(error.as_str()).color(CRITICAL));
+                                }
                             }
-                            Err(error) => {
-                                ui.label(RichText::new(error.as_str()).color(CRITICAL));
-                            }
-                        },
-                    );
+                        }
+                    });
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Drag to orbit  ·  Scroll to zoom")
-                            .color(MUTED)
-                            .size(11.5),
-                    );
+                    let foot = if dimmed && map_to_show.is_some() {
+                        loaded_ms.map_or("Last sky map  ·  Drag to orbit".to_owned(), |at| {
+                            format!("Last sky map ({})  ·  Drag to orbit", time_since(at))
+                        })
+                    } else {
+                        "Drag to orbit  ·  Scroll to zoom".into()
+                    };
+                    ui.label(RichText::new(foot).color(MUTED).size(11.5));
                 },
             );
         });
@@ -430,6 +478,7 @@ impl Overview {
                 events: &shown.events,
                 gap_ms: GAP_MS,
                 at_least: 0.0,
+                dimmed: false,
             };
             chart.show(ui, &shown.samples);
             ui.add_space(12.0);
@@ -461,9 +510,18 @@ impl Overview {
     }
 }
 
-fn status_strip(ui: &mut egui::Ui, info: &HomeContext<'_>, mut action: HomeAction) -> HomeAction {
+fn status_strip(
+    ui: &mut egui::Ui,
+    info: &HomeContext<'_>,
+    stale: bool,
+    mut action: HomeAction,
+) -> HomeAction {
     const LIVE_WITHIN_MS: f64 = 20_000.0;
-    let (sig_word, sig_color) = signal_quality_label(info.signal_quality);
+    let (sig_word, sig_color) = if stale {
+        ("Unavailable", MUTED)
+    } else {
+        signal_quality_label(info.signal_quality)
+    };
 
     egui::Frame::new()
         .fill(SURFACE)
@@ -473,15 +531,24 @@ fn status_strip(ui: &mut egui::Ui, info: &HomeContext<'_>, mut action: HomeActio
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                let live = info
-                    .loaded_ms
-                    .is_some_and(|at| crate::feed::now_ms() - at < LIVE_WITHIN_MS);
-                if info.dish_quiet {
-                    status_text(ui, AMBER, "Off or not reporting");
-                } else if info.dish_offline {
-                    status_text(ui, CRITICAL, "Dish offline");
+                let live = !stale
+                    && info
+                        .loaded_ms
+                        .is_some_and(|at| crate::feed::now_ms() - at < LIVE_WITHIN_MS);
+                if stale {
+                    let age = info
+                        .loaded_ms
+                        .map_or("No readings received yet".to_owned(), |at| {
+                            format!("Last readings {}", time_since(at))
+                        });
+                    status_text(ui, MUTED, &age);
                 } else if info.internet_unreachable {
-                    status_text(ui, AMBER, "Can't reach Starlink");
+                    let age = info
+                        .loaded_ms
+                        .map_or("Waiting for Starlink".to_owned(), |at| {
+                            format!("Last readings {}", time_since(at))
+                        });
+                    status_text(ui, AMBER, &age);
                 } else if live {
                     status_text(ui, GOOD, "Live").on_hover_text(
                         "Read from your dish every five seconds while this window shows",
@@ -492,25 +559,22 @@ fn status_strip(ui: &mut egui::Ui, info: &HomeContext<'_>, mut action: HomeActio
                     status_text(ui, MUTED, "Connecting…");
                 }
 
-                if info.dish_quiet {
-                    // Calm quiet state: don't alarm with "Weak" or "Uptime 0.0s".
-                } else {
-                    if let Some(up) = info.uptime_s.filter(|&u| u > 0.0) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(RichText::new("Uptime").color(MUTED).size(12.5));
-                            ui.label(RichText::new(duration(up)).color(TEXT).size(12.5));
-                        });
-                    }
-
+                // Never present last uptime as current when offline, quiet, or expired.
+                if !stale && let Some(up) = info.uptime_s.filter(|&u| u > 0.0) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Signal:").color(MUTED).size(12.5));
-                        ui.label(RichText::new(sig_word).color(sig_color).size(12.5));
+                        ui.label(RichText::new("Uptime").color(MUTED).size(12.5));
+                        ui.label(RichText::new(duration(up)).color(TEXT).size(12.5));
                     });
                 }
 
-                if let Some(raw) = info.signal_quality.filter(|_| !info.dish_quiet) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("Signal:").color(MUTED).size(12.5));
+                    ui.label(RichText::new(sig_word).color(sig_color).size(12.5));
+                });
+
+                if !stale && let Some(raw) = info.signal_quality {
                     egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(11.5))
                         .id_salt("home_status_details")
                         .default_open(false)
@@ -523,28 +587,42 @@ fn status_strip(ui: &mut egui::Ui, info: &HomeContext<'_>, mut action: HomeActio
                         });
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if info.loading {
-                        ui.spinner();
-                    } else if refresh_button(ui).clicked() {
-                        action = HomeAction::Refresh;
-                    }
-                });
+                if info.signed_in {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if info.loading {
+                            ui.spinner();
+                        } else if refresh_button(ui).clicked() {
+                            action = HomeAction::Refresh;
+                        }
+                    });
+                }
             });
 
             if let Some(err) = info.account_error
+                && !info.dish_quiet
                 && !info.dish_offline
                 && !info.internet_unreachable
+                && !info.login_expired
             {
                 ui.add_space(4.0);
-                ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                let resp = ui.label(RichText::new(err).color(AMBER).size(12.0));
+                if let Some(detail) = info.account_error_detail {
+                    resp.on_hover_text(detail);
+                }
             }
         });
     ui.ctx().request_repaint_after_secs(20.0);
     action
 }
 
-fn expired_login_banner(ui: &mut egui::Ui, action: HomeAction) -> HomeAction {
+fn expired_login_banner(
+    ui: &mut egui::Ui,
+    loaded_ms: Option<f64>,
+    action: HomeAction,
+) -> HomeAction {
+    let last = loaded_ms.map_or("No readings received yet.".to_owned(), |at| {
+        format!("Showing last readings from {}.", time_since(at))
+    });
     egui::Frame::new()
         .fill(AMBER.gamma_multiply(0.12))
         .corner_radius(CornerRadius::same(12))
@@ -558,9 +636,9 @@ fn expired_login_banner(ui: &mut egui::Ui, action: HomeAction) -> HomeAction {
                     .size(13.0),
             );
             ui.label(
-                RichText::new(
-                    "Background recording has stopped. Use Sign in again in the top bar to resume live readings and history.",
-                )
+                RichText::new(format!(
+                    "Background recording has stopped. {last} Use Sign in again in the top bar to resume live readings and history."
+                ))
                 .color(TEXT)
                 .size(12.5),
             );
@@ -568,7 +646,10 @@ fn expired_login_banner(ui: &mut egui::Ui, action: HomeAction) -> HomeAction {
     action
 }
 
-fn quiet_dish_banner(ui: &mut egui::Ui) {
+fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
+    let last = loaded_ms.map_or("No readings received yet.".to_owned(), |at| {
+        format!("Last readings {}.", time_since(at))
+    });
     egui::Frame::new()
         .fill(SURFACE_ALT)
         .corner_radius(CornerRadius::same(12))
@@ -586,9 +667,9 @@ fn quiet_dish_banner(ui: &mut egui::Ui) {
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new(
-                    "This dish has not reported to Starlink in over an hour, which is normal if it is switched off. Uplook will not send repeated offline alerts for it.",
-                )
+                RichText::new(format!(
+                    "This dish has not reported to Starlink in over an hour, which is normal if it is switched off. Uplook will not send repeated offline alerts for it. {last}"
+                ))
                 .color(MUTED)
                 .size(12.0),
             );
@@ -707,36 +788,48 @@ fn summary_card(
     resp.clicked()
 }
 
-fn dish_summary_card(ui: &mut egui::Ui, status: &Value) -> bool {
+fn dish_summary_card(ui: &mut egui::Ui, status: &Value, dimmed: bool) -> bool {
     summary_card(ui, "dish", "Dish", |ui| {
         if !status.is_object() {
-            ui.label(RichText::new("Not reported yet").color(MUTED).size(12.5));
+            ui.label(RichText::new("—").color(MUTED).size(13.5));
+            ui.label(
+                RichText::new("No readings received yet")
+                    .color(MUTED)
+                    .size(11.5),
+            );
             return;
         }
         let aim = alignment(status);
-        let (color, verdict) = if !aim.is_valid {
+        let (mut color, verdict) = if !aim.is_valid {
             (AMBER, "Calibrating")
         } else if aim.is_aligned {
             (GOOD, "Aligned")
         } else {
             (CRITICAL, "Needs adjustment")
         };
-        status_text(ui, color, verdict);
+        if dimmed {
+            color = MUTED.gamma_multiply(0.75);
+        }
+        status_text(ui, color, if dimmed { "Last reading" } else { verdict });
         let fw = status["deviceInfo"]["softwareVersion"]
             .as_str()
             .unwrap_or("—");
         ui.add_space(3.0);
         ui.label(
             RichText::new(format!("Tilt {:.1}°  ·  {fw}", aim.tilt_deg))
-                .color(MUTED)
+                .color(if dimmed {
+                    MUTED.gamma_multiply(0.7)
+                } else {
+                    MUTED
+                })
                 .size(11.5),
         );
     })
 }
 
-fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
+fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) -> bool {
     summary_card(ui, "data", "Data this cycle", |ui| {
-        if !info.signed_in {
+        if !info.signed_in && !info.login_expired {
             ui.label(RichText::new("Sample data").color(MUTED).size(12.5));
             ui.label(
                 RichText::new("Sign in to view billing cycle usage")
@@ -746,12 +839,21 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
             return;
         }
         let Some(line) = info.plan else {
-            let msg = if info.loading {
+            let msg = if info.login_expired {
+                "—"
+            } else if info.loading {
                 "Loading plan…"
             } else {
                 "No plan reported"
             };
             ui.label(RichText::new(msg).color(MUTED).size(12.5));
+            if info.login_expired {
+                ui.label(
+                    RichText::new("Sign in again to view billing cycle usage")
+                        .color(MUTED)
+                        .size(11.5),
+                );
+            }
             return;
         };
         let usage = &line.usage;
@@ -775,7 +877,11 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
         };
         ui.label(
             RichText::new(format!("{} {allowance}", gb(used)))
-                .color(TEXT)
+                .color(if dimmed {
+                    TEXT.gamma_multiply(0.5)
+                } else {
+                    TEXT
+                })
                 .strong()
                 .size(13.5),
         );
@@ -787,17 +893,31 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
                 .or_else(|| s.get(..10)?.parse::<NaiveDate>().ok())
         };
         if let (Some(s), Some(e)) = (parse_d(&cycle["startDate"]), parse_d(&cycle["endDate"])) {
-            ui.label(
-                RichText::new(format!("{} – {}", s.format("%b %-d"), e.format("%b %-d")))
-                    .color(MUTED)
-                    .size(11.5),
-            );
+            let note = if dimmed {
+                format!(
+                    "Last reading · {} – {}",
+                    s.format("%b %-d"),
+                    e.format("%b %-d")
+                )
+            } else {
+                format!("{} – {}", s.format("%b %-d"), e.format("%b %-d"))
+            };
+            ui.label(RichText::new(note).color(MUTED).size(11.5));
         }
     })
 }
 
 fn speedtest_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
     summary_card(ui, "speedtest", "Speed test", |ui| {
+        if info.login_expired {
+            ui.label(
+                RichText::new("Sign in again to run")
+                    .color(MUTED)
+                    .size(12.5),
+            );
+            ui.label(RichText::new("Login expired").color(MUTED).size(11.5));
+            return;
+        }
         if !info.signed_in {
             ui.label(RichText::new("Sign in to run").color(MUTED).size(12.5));
             ui.label(

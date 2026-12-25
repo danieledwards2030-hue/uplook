@@ -563,6 +563,7 @@ fn device(ui: &mut egui::Ui, router: &Router, client: &Value) {
             events: &[],
             gap_ms: GAP_MS,
             at_least: 1.0,
+            dimmed: false,
         }
         .show(ui, speeds);
     });

@@ -77,12 +77,15 @@ fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
 }
 
 impl Activity {
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         shown: &Shown,
         dish: Option<&str>,
         signed_in: bool,
+        login_expired: bool,
+        last_read_ms: Option<f64>,
         fake_mode: bool,
     ) {
         let now = now_ms() as i64;
@@ -98,14 +101,48 @@ impl Activity {
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if !signed_in {
+            if login_expired {
+                let last = last_read_ms.map_or("No readings received yet.".to_owned(), |at| {
+                    format!("Showing last readings from {}.", crate::look::time_since(at))
+                });
+                egui::Frame::new()
+                    .fill(AMBER.gamma_multiply(0.12))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Your Starlink login expired")
+                                .strong()
+                                .color(AMBER)
+                                .size(13.0),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Background recording has stopped. {last} Use Sign in again in the top bar to reconnect."
+                            ))
+                            .color(TEXT)
+                            .size(12.5),
+                        );
+                    });
+                ui.add_space(10.0);
+            } else if !signed_in {
                 sample_data_note(ui);
                 ui.add_space(10.0);
             }
 
             // Active alerts ALWAYS show regardless of selected range.
-            card(ui, "Active alerts", |ui| {
-                alerts(ui, &shown.status, AlertSource::Dish);
+            ui.scope(|ui| {
+                if login_expired {
+                    ui.set_opacity(0.6);
+                }
+                card(ui, "Active alerts", |ui| {
+                    if login_expired && !shown.status.is_object() {
+                        ui.label(RichText::new("No readings received yet.").color(MUTED));
+                    } else {
+                        alerts(ui, &shown.status, AlertSource::Dish);
+                    }
+                });
             });
             ui.add_space(12.0);
 
@@ -176,14 +213,13 @@ impl Activity {
                 }
             } else {
                 card(ui, "Recorded history", |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Sign in from the top bar to record energy, data usage, and latency \
-                             over hours, days, weeks, and months in the background.",
-                        )
-                        .color(MUTED)
-                        .size(13.0),
-                    );
+                    let msg = if login_expired {
+                        "Background recording has stopped. Sign in again from the top bar to resume recording."
+                    } else {
+                        "Sign in from the top bar to record energy, data usage, and latency \
+                         over hours, days, weeks, and months in the background."
+                    };
+                    ui.label(RichText::new(msg).color(MUTED).size(13.0));
                 });
             }
         });

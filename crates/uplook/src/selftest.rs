@@ -141,6 +141,9 @@ impl PreviewTour {
             "signed-out" => self.advance_signed_out(app, ctx),
             "bypass" => self.advance_bypass(app, ctx),
             "state-home" => self.advance_state_home(app, ctx),
+            "state-pair" => self.advance_state_pair(app, ctx),
+            "expired-after" => self.advance_expired_after(app, ctx),
+            "off-quiet-return" => self.advance_off_quiet_return(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -303,6 +306,190 @@ impl PreviewTour {
             1 => {
                 self.save(ctx, "state_home.png");
                 self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_state_pair(&mut self, app: &mut App, ctx: &egui::Context) {
+        let wait_ready = std::env::var("UPLOOK_PAIR_WAIT").unwrap_or_default();
+        let ready = if wait_ready == "live" {
+            app.fake_ready()
+        } else {
+            app.offline_state_ready()
+        };
+        let prefix = std::env::var("UPLOOK_PAIR_PREFIX").unwrap_or_else(|_| "state".into());
+        match self.step {
+            0 => {
+                if !ready && self.retries < 120 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            1 => {
+                self.save(ctx, &format!("{prefix}_full.png"));
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            3 => {
+                self.save(ctx, &format!("{prefix}_small.png"));
+                if wait_ready == "live" {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::unique("preview_scroll_y"), 620.0_f32)
+                    });
+                    self.due = Instant::now() + Duration::from_millis(600);
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+            }
+            4 => {
+                self.save(ctx, &format!("{prefix}_bottom_small.png"));
+                ctx.data_mut(|d| d.remove::<f32>(egui::Id::unique("preview_scroll_y")));
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_expired_after(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                // Signal external harness to trigger /__expire on fake-starlink.
+                println!("PHASE_EVENT=LOADED_READY");
+                self.due = Instant::now() + Duration::from_millis(800);
+            }
+            1 => {
+                app.trigger_fake_refresh();
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                if !app.is_login_expired() && self.retries < 60 {
+                    self.retries += 1;
+                    if self.retries.is_multiple_of(5) {
+                        app.trigger_fake_refresh();
+                    }
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                println!("PHASE_EVENT=EXPIRED={}", app.is_login_expired());
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            3 => {
+                self.save(ctx, "expired_with_data_full.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            4 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            5 => {
+                self.save(ctx, "expired_with_data_small.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_off_quiet_return(&mut self, app: &mut App, ctx: &egui::Context) {
+        let log_state = |tag: &str, app: &App| {
+            let (unreach, quiet, loaded) = app.account_status_flags();
+            println!(
+                "OQR_STATE={tag} unreachable={unreach} quiet={quiet} loaded={loaded} bell_red={}",
+                app.bell_is_red()
+            );
+            for (kind, src, msg) in app.alert_transition_log() {
+                println!("OQR_EVENT={tag} {kind} {src}: {msg}");
+            }
+            if let Ok(store_dir) = std::env::var("UPLOOK_PREVIEW_STORE_DIR")
+                && let Ok(store) = uplook_recorder::Store::open(std::path::Path::new(&store_dir))
+                && let Ok(keys) = store.notices("alert-")
+            {
+                println!("OQR_NOTIFIED={tag} {keys:?}");
+            }
+        };
+        match self.step {
+            0 => {
+                if let Ok(store_dir) = std::env::var("UPLOOK_PREVIEW_STORE_DIR") {
+                    app.use_temp_alert_store(std::path::Path::new(&store_dir));
+                }
+                if !app.has_loaded_once() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                log_state("ONLINE", app);
+                println!("PHASE_EVENT=SET_OFFLINE");
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                let (unreach, _, _) = app.account_status_flags();
+                if !unreach && self.retries < 40 {
+                    self.retries += 1;
+                    app.trigger_fake_refresh();
+                    self.due = Instant::now() + Duration::from_millis(450);
+                    return;
+                }
+                log_state("OFFLINE", app);
+                self.save(ctx, "oqr_offline.png");
+                println!("PHASE_EVENT=SET_QUIET");
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            2 => {
+                let (_, quiet, _) = app.account_status_flags();
+                if !quiet && self.retries < 30 {
+                    self.retries += 1;
+                    app.trigger_fake_refresh();
+                    self.due = Instant::now() + Duration::from_millis(450);
+                    return;
+                }
+                // Extra refresh while still quiet to confirm no spurious recovery fires.
+                app.trigger_fake_refresh();
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            3 => {
+                log_state("QUIET", app);
+                self.save(ctx, "oqr_quiet.png");
+                println!("PHASE_EVENT=SET_RETURNED");
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            4 => {
+                let (unreach, quiet, _) = app.account_status_flags();
+                if (unreach || quiet) && self.retries < 30 {
+                    self.retries += 1;
+                    app.trigger_fake_refresh();
+                    self.due = Instant::now() + Duration::from_millis(450);
+                    return;
+                }
+                log_state("RETURNED", app);
+                self.due = Instant::now() + Duration::from_millis(400);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

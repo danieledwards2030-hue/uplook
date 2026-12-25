@@ -1,4 +1,4 @@
-use crate::account::AccountFeed;
+use crate::account::{AccountFeed, Router};
 use crate::activity::Activity;
 use crate::alerts::Alerts;
 use crate::dish;
@@ -6,7 +6,8 @@ use crate::feed::{self, Shared, Source};
 use crate::login::{self, Outcome};
 use crate::look::{
     AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, apply_theme,
-    brand_mark, nav_tab, outlined_button, primary_button, sample_data_note, status_text,
+    brand_mark, dish_icon, nav_tab, outlined_button, primary_button, sample_data_note, status_text,
+    time_since,
 };
 use crate::network::Network;
 use crate::overview::{HomeAction, HomeContext, Overview};
@@ -20,10 +21,12 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use uplook_cloud::ServiceLine;
 use uplook_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
 use uplook_recorder::SkySnapshot;
 
 /// What a page draws from: one moment's readings, from whichever feed is on show.
+#[derive(Clone, Default)]
 pub struct Shown {
     pub samples: Arc<Vec<TelemetrySample>>,
     pub events: Arc<Vec<OutageEvent>>,
@@ -31,6 +34,18 @@ pub struct Shown {
     pub map: Option<Arc<Value>>,
     /// Hourly copies of the map, oldest first.
     pub skies: Arc<Vec<SkySnapshot>>,
+}
+
+/// Last real account state held across an expired login so we never fall back to sample data.
+#[derive(Clone)]
+struct ExpiredSnapshot {
+    shown: Shown,
+    loaded_ms: Option<f64>,
+    dish_name: Option<String>,
+    plan: Option<Arc<ServiceLine>>,
+    router: Arc<Router>,
+    main_router: Result<String, String>,
+    router_bypass: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +90,7 @@ pub struct App {
     account: Option<AccountFeed>,
     account_error: Option<String>,
     login_expired: bool,
+    expired: Option<ExpiredSnapshot>,
     source: Source,
     fake_mode: bool,
     test: Option<SelfTest>,
@@ -118,6 +134,7 @@ impl App {
             account,
             account_error: None,
             login_expired: false,
+            expired: None,
             source,
             fake_mode,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
@@ -150,7 +167,50 @@ impl App {
         if self.fake_mode {
             self.account = None;
             self.login_expired = false;
+            self.expired = None;
         }
+    }
+
+    pub fn alert_transition_log(&self) -> Vec<(String, String, String)> {
+        self.alerts.transition_log()
+    }
+
+    pub fn bell_is_red(&self) -> bool {
+        self.alerts.bell_is_red(feed::now_ms())
+    }
+
+    pub fn account_status_flags(&self) -> (bool, bool, bool) {
+        if let Some(a) = &self.account {
+            let ov = a.overview();
+            (ov.dish_unreachable, ov.dish_quiet, ov.loaded_ms.is_some())
+        } else {
+            (false, false, false)
+        }
+    }
+
+    pub fn is_login_expired(&self) -> bool {
+        self.login_expired
+    }
+
+    pub fn trigger_fake_refresh(&self) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            let chosen = a.overview().chosen;
+            a.load(chosen);
+        }
+    }
+
+    pub fn use_temp_alert_store(&mut self, folder: &std::path::Path) {
+        if self.fake_mode {
+            self.alerts.use_temp_store(folder);
+        }
+    }
+
+    pub fn has_loaded_once(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.overview().loaded_ms.is_some())
     }
 
     pub fn open_alerts_popover(&mut self, open: bool) {
@@ -227,6 +287,7 @@ impl App {
     fn begin_sign_in(&mut self, ctx: &egui::Context) {
         self.account_error = None;
         self.login_expired = false;
+        self.expired = None;
         let ctx = ctx.clone();
         self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
     }
@@ -234,6 +295,7 @@ impl App {
     fn sign_out(&mut self) {
         self.account = None;
         self.login_expired = false;
+        self.expired = None;
         if !self.fake_mode {
             login::sign_out();
         }
@@ -320,16 +382,26 @@ impl App {
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("Dish {}", at + 1))
             };
+            if count > 0 {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                dish_icon(ui.painter(), icon_rect, MUTED);
+            }
             match count {
                 0 => {}
                 1 => {
-                    ui.label(RichText::new(name_at(0)).strong().color(TEXT).size(13.0));
+                    ui.label(
+                        RichText::new(format!("Dish: {}", name_at(0)))
+                            .strong()
+                            .color(TEXT)
+                            .size(13.0),
+                    );
                 }
                 _ => {
                     ui.add_enabled_ui(!ov.loading, |ui| {
                         egui::ComboBox::from_id_salt("top_dish_picker")
-                            .width(120.0)
-                            .selected_text(name_at(chosen))
+                            .width(136.0)
+                            .selected_text(format!("Dish: {}", name_at(chosen)))
                             .show_ui(ui, |ui| {
                                 for at in 0..count {
                                     if ui.selectable_label(at == chosen, name_at(at)).clicked() {
@@ -344,6 +416,17 @@ impl App {
             if let Some(dish) = switch_dish {
                 account.load(dish);
             }
+        } else if self.login_expired
+            && let Some(name) = self.expired.as_ref().and_then(|e| e.dish_name.as_deref())
+        {
+            let (icon_rect, _) =
+                ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+            dish_icon(ui.painter(), icon_rect, MUTED.gamma_multiply(0.65));
+            ui.label(
+                RichText::new(format!("Dish: {name}"))
+                    .color(MUTED)
+                    .size(13.0),
+            );
         }
     }
 
@@ -461,7 +544,56 @@ impl App {
         );
     }
 
+    fn expired_banner_inline(&self, ui: &mut egui::Ui) {
+        let last = self
+            .expired
+            .as_ref()
+            .and_then(|e| e.loaded_ms)
+            .map_or("No readings received yet.".to_owned(), |at| {
+                format!("Showing last readings from {}.", time_since(at))
+            });
+        egui::Frame::new()
+            .fill(AMBER.gamma_multiply(0.12))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Your Starlink login expired")
+                        .strong()
+                        .color(AMBER)
+                        .size(13.0),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Background recording has stopped. {last} Use Sign in again in the top bar to reconnect."
+                    ))
+                    .color(TEXT)
+                    .size(12.5),
+                );
+            });
+    }
+
     fn network_page(&mut self, ui: &mut egui::Ui) {
+        if self.login_expired {
+            self.expired_banner_inline(ui);
+            ui.add_space(10.0);
+            if let Some(snap) = &self.expired
+                && snap.router.read_ms.is_some()
+            {
+                ui.scope(|ui| {
+                    ui.set_opacity(0.6);
+                    self.network.show(ui, &snap.router, &snap.main_router);
+                });
+            } else {
+                empty_signin_state(
+                    ui,
+                    "Network & Connected Devices",
+                    "Use Sign in again in the top bar to view your router, connected devices, signal strength, and monthly device traffic.",
+                );
+            }
+            return;
+        }
         let Some(account) = &self.account else {
             sample_data_note(ui);
             ui.add_space(10.0);
@@ -480,6 +612,23 @@ impl App {
     }
 
     fn plan_page(&mut self, ui: &mut egui::Ui) {
+        if self.login_expired {
+            self.expired_banner_inline(ui);
+            ui.add_space(10.0);
+            if let Some(line) = self.expired.as_ref().and_then(|e| e.plan.clone()) {
+                ui.scope(|ui| {
+                    ui.set_opacity(0.6);
+                    self.plan.show(ui, &line);
+                });
+            } else {
+                empty_signin_state(
+                    ui,
+                    "Service Plan & Data Usage",
+                    "No plan data was loaded before your login expired. Use Sign in again in the top bar to view your active plan and billing cycles.",
+                );
+            }
+            return;
+        }
         let Some(account) = &self.account else {
             sample_data_note(ui);
             ui.add_space(10.0);
@@ -506,6 +655,16 @@ impl App {
     }
 
     fn speedtest_page(&mut self, ui: &mut egui::Ui) {
+        if self.login_expired {
+            self.expired_banner_inline(ui);
+            ui.add_space(10.0);
+            empty_signin_state(
+                ui,
+                "Speed test",
+                "Use Sign in again in the top bar to run an on-demand speed test from your router. Note: a speed test can use a few hundred MB of data.",
+            );
+            return;
+        }
         let Some(account) = &self.account else {
             sample_data_note(ui);
             ui.add_space(10.0);
@@ -529,11 +688,20 @@ impl App {
         ui.add_space(10.0);
         match view {
             Subview::Dish => {
-                if self.account.is_none() && self.source == Source::Demo {
-                    sample_data_note(ui);
+                if self.login_expired {
+                    self.expired_banner_inline(ui);
                     ui.add_space(10.0);
+                    ui.scope(|ui| {
+                        ui.set_opacity(0.6);
+                        dish::show(ui, shown);
+                    });
+                } else {
+                    if self.account.is_none() && self.source == Source::Demo {
+                        sample_data_note(ui);
+                        ui.add_space(10.0);
+                    }
+                    dish::show(ui, shown);
                 }
-                dish::show(ui, shown);
             }
             Subview::Plan => self.plan_page(ui),
             Subview::SpeedTest => self.speedtest_page(ui),
@@ -576,6 +744,7 @@ impl eframe::App for App {
                 Ok(Some(mut login)) => {
                     self.account_error = login.problem.take();
                     self.login_expired = false;
+                    self.expired = None;
                     let ctx = ctx.clone();
                     self.account = Some(AccountFeed::start(login, move || ctx.request_repaint()));
                 }
@@ -588,7 +757,33 @@ impl eframe::App for App {
             .as_ref()
             .is_some_and(|account| account.overview().signed_out)
         {
-            self.account = None;
+            if let Some(account) = self.account.take() {
+                let dish_name = Self::current_dish_name(&account);
+                let live = account.live.read();
+                let ov = account.overview();
+                let has_dish = !ov.reported_ms.is_empty();
+                let bypass = ov
+                    .main_router
+                    .as_ref()
+                    .err()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("bypass"));
+                let snap_shown = Shown {
+                    samples: live.samples.clone(),
+                    events: with_past(&ov.past_events, &live.events),
+                    status: live.status.clone(),
+                    map: live.obstruction.clone(),
+                    skies: ov.skies.clone(),
+                };
+                self.expired = Some(ExpiredSnapshot {
+                    shown: snap_shown,
+                    loaded_ms: ov.loaded_ms,
+                    dish_name: has_dish.then_some(dish_name),
+                    plan: ov.plan.clone(),
+                    router: ov.router.clone(),
+                    main_router: ov.main_router.clone(),
+                    router_bypass: bypass,
+                });
+            }
             self.login_expired = true;
             if !self.fake_mode {
                 login::sign_out();
@@ -618,11 +813,16 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let shared = self
-            .account_shown()
-            .map_or(&self.shared, |account| &account.live)
-            .clone();
-        let mut shown = {
+        let mut shown = if self.login_expired {
+            // Never fall back to sample data after a login expires.
+            self.expired
+                .as_ref()
+                .map_or_else(Shown::default, |e| e.shown.clone())
+        } else {
+            let shared = self
+                .account_shown()
+                .map_or(&self.shared, |account| &account.live)
+                .clone();
             let live = shared.read();
             Shown {
                 samples: live.samples.clone(),
@@ -640,7 +840,19 @@ impl eframe::App for App {
             acct_dish_off,
             acct_dish_quiet,
             acct_inet_off,
-        ) = if let Some(account) = self.account_shown() {
+            acct_answered,
+        ) = if self.login_expired {
+            (
+                "expired".to_owned(),
+                None,
+                None,
+                "expired".to_owned(),
+                false,
+                false,
+                false,
+                false,
+            )
+        } else if let Some(account) = self.account_shown() {
             let overview = account.overview();
             shown.skies = overview.skies.clone();
             shown.events = with_past(&overview.past_events, &shown.events);
@@ -648,26 +860,40 @@ impl eframe::App for App {
             let rid = overview.main_router.as_ref().ok().cloned();
             let rs_ms = overview.router.status_read_ms;
             let key = format!("account:{}", overview.dish.as_deref().unwrap_or("none"));
+            let answered = overview.loaded_ms.is_some()
+                && overview.dish_offline_streak == 0
+                && !overview.dish_unreachable
+                && !overview.dish_quiet
+                && !overview.internet_unreachable;
             (
-                rid,
+                rid.unwrap_or_default(),
                 rs.is_object().then_some(rs),
                 rs_ms,
                 key,
                 overview.dish_unreachable,
                 overview.dish_quiet,
                 overview.internet_unreachable,
+                answered,
             )
         } else {
             let key = match self.source {
                 Source::Demo => "demo".to_owned(),
                 Source::Dish => "local-dish".to_owned(),
             };
-            (None, None, None, key, false, false, false)
+            (String::new(), None, None, key, false, false, false, false)
         };
-        let local_dish_unreachable = self.source == Source::Dish
-            && self.account_shown().is_none()
-            && self.shared.read().error.is_some();
-        let dish_unreachable = local_dish_unreachable || (acct_dish_off && !acct_dish_quiet);
+        let router_id = (!router_id.is_empty()).then_some(router_id);
+        let dish_unreachable: Option<bool> = if self.login_expired {
+            None
+        } else if self.source == Source::Dish && self.account_shown().is_none() {
+            Some(self.shared.read().error.is_some())
+        } else if acct_dish_off {
+            Some(true)
+        } else if acct_answered {
+            Some(false)
+        } else {
+            None
+        };
         let now = feed::now_ms();
         self.alerts.observe(
             &feed_key,
@@ -677,6 +903,7 @@ impl eframe::App for App {
             router_status_read_ms,
             &shown.events,
             dish_unreachable,
+            acct_dish_quiet,
             acct_inet_off,
             now,
         );
@@ -704,10 +931,27 @@ impl eframe::App for App {
                                     uptime_s,
                                     signal_quality,
                                     account_error,
+                                    account_error_detail,
                                     plan,
                                     router_bypass,
                                     chosen,
-                                ) = if let Some(a) = &self.account {
+                                ) = if self.login_expired {
+                                    if let Some(snap) = &self.expired {
+                                        (
+                                            snap.loaded_ms,
+                                            false,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            snap.plan.clone(),
+                                            snap.router_bypass,
+                                            0,
+                                        )
+                                    } else {
+                                        (None, false, None, None, None, None, None, false, 0)
+                                    }
+                                } else if let Some(a) = &self.account {
                                     let ov = a.overview();
                                     let bypass =
                                         ov.main_router.as_ref().err().is_some_and(|m| {
@@ -719,12 +963,13 @@ impl eframe::App for App {
                                         ov.uptime_s,
                                         ov.signal_quality,
                                         ov.error.clone(),
+                                        ov.error_detail.clone(),
                                         ov.plan.clone(),
                                         bypass,
                                         ov.chosen,
                                     )
                                 } else {
-                                    (None, false, None, None, None, None, false, 0)
+                                    (None, false, None, None, None, None, None, false, 0)
                                 };
                                 let local_err = self.shared.read().error.clone();
                                 let ctx_info = HomeContext {
@@ -741,6 +986,7 @@ impl eframe::App for App {
                                     uptime_s,
                                     signal_quality,
                                     account_error: account_error.as_deref(),
+                                    account_error_detail: account_error_detail.as_deref(),
                                     plan: plan.as_deref(),
                                     router_bypass,
                                     speedtest: self.speedtest.summary(),
@@ -761,11 +1007,14 @@ impl eframe::App for App {
                             }
                             Page::Activity => {
                                 let dish = self.account.as_ref().and_then(AccountFeed::dish);
+                                let last_read_ms = self.expired.as_ref().and_then(|e| e.loaded_ms);
                                 self.activity.show(
                                     ui,
                                     &shown,
                                     dish.as_deref(),
                                     self.account.is_some(),
+                                    self.login_expired,
+                                    last_read_ms,
                                     self.fake_mode,
                                 );
                             }

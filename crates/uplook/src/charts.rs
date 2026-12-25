@@ -3,7 +3,8 @@
 use crate::look::{CRITICAL, MUTED, Metric, TEXT, dot, segmented_control};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{
-    Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_spacer,
+    AxisHints, Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Span,
+    uniform_grid_spacer,
 };
 use uplook_core::telemetry::{EventKind, OutageEvent, TelemetrySample, outage_event_kind};
 
@@ -107,6 +108,39 @@ pub struct Chart<'a> {
     pub gap_ms: f64,
     /// The axis reaches this high even when no reading does.
     pub at_least: f64,
+    /// Draws stale readings dimmed (offline / quiet / expired).
+    pub dimmed: bool,
+}
+
+/// Picks a clean round Y-axis ceiling and tick marks so there is always at least
+/// one round label strictly above 0, without overlapping even on compact Home charts.
+fn nice_y_scale(max_y: f64, height: f32) -> (f64, Vec<GridMark>) {
+    let target = if max_y > 0.0 { max_y } else { 1.0 };
+    let rough = target / 2.0;
+    let power = 10f64.powf(rough.log10().floor());
+    let step = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|n| n * power)
+        .find(|&s| (target / s).ceil() <= 2.0)
+        .unwrap_or(10.0 * power);
+    let top = (target / step).ceil().max(1.0) * step;
+    let show_mid = (top - 2.0 * step).abs() < step * 0.01 && height >= 64.0;
+    let spacing = if show_mid { step } else { top };
+    let mut marks = vec![GridMark {
+        value: 0.0,
+        step_size: spacing,
+    }];
+    if show_mid {
+        marks.push(GridMark {
+            value: step,
+            step_size: spacing,
+        });
+    }
+    marks.push(GridMark {
+        value: top,
+        step_size: spacing,
+    });
+    (top, marks)
 }
 
 impl Chart<'_> {
@@ -128,15 +162,25 @@ impl Chart<'_> {
             .filter(|v| v.is_finite())
             .fold(0.0_f64, f64::max)
             .max(self.at_least);
-        let y_top = if max_y > 0.0 { max_y * 1.12 } else { 1.0 };
+        let (y_top, y_marks) = nice_y_scale(max_y, self.height);
+        let title_color = if self.dimmed {
+            TEXT.gamma_multiply(0.6)
+        } else {
+            TEXT
+        };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.title).color(TEXT).size(12.5));
+            ui.label(RichText::new(self.title).color(title_color).size(12.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for line in self.lines.iter().rev() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        dot(ui, line.color);
+                        let c = if self.dimmed {
+                            line.color.gamma_multiply(0.4)
+                        } else {
+                            line.color
+                        };
+                        dot(ui, c);
                         ui.label(RichText::new(line.name).color(MUTED).size(11.5));
                     });
                 }
@@ -145,8 +189,15 @@ impl Chart<'_> {
         ui.scope(|ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+            let y_axis = AxisHints::new_y()
+                .formatter(|mark, _| plain(mark.value))
+                .min_thickness(32.0)
+                .label_spacing(egui::Rangef::new(14.0, 20.0));
             Plot::new(self.title.to_owned())
                 .height(self.height)
+                .y_axis_min_width(32.0)
+                .custom_y_axes(vec![y_axis])
+                .grid_spacing(egui::Rangef::new(10.0, 20.0))
                 .allow_drag(false)
                 .allow_zoom(false)
                 .allow_scroll(false)
@@ -156,6 +207,7 @@ impl Chart<'_> {
                 .include_y(0.0)
                 .include_y(y_top)
                 .show_background(false)
+                .y_grid_spacer(move |_| y_marks.clone())
                 .x_axis_formatter(move |mark, _| match mark.value {
                     v if v > -0.01 => "now".into(),
                     v => format!("{v:.0} {unit}"),
@@ -173,19 +225,28 @@ impl Chart<'_> {
                         let to = x(outage.start_ms + outage.duration_ms).max(from + across / 300.0);
                         plot.span(
                             Span::new("", from..=to.min(0.0).max(from))
-                                .fill(CRITICAL.gamma_multiply(0.28))
+                                .fill(CRITICAL.gamma_multiply(if self.dimmed {
+                                    0.12
+                                } else {
+                                    0.28
+                                }))
                                 .border_width(0.0),
                         );
                     }
                     for (line, pts) in self.lines.iter().zip(all_series) {
                         let points: PlotPoints =
                             pts.into_iter().map(|(at, value)| [x(at), value]).collect();
+                        let col = if self.dimmed {
+                            line.color.gamma_multiply(0.38)
+                        } else {
+                            line.color
+                        };
                         plot.line(
                             Line::new(line.name, points)
-                                .color(line.color)
+                                .color(col)
                                 .width(1.7)
                                 .fill(0.0)
-                                .fill_alpha(0.06),
+                                .fill_alpha(if self.dimmed { 0.02 } else { 0.06 }),
                         );
                     }
                 });

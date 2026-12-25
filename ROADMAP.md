@@ -22,7 +22,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | Done on macOS and Linux, each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering, dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. Windows to do |
+| Alert bell and system notifications | Done on macOS and Linux, each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. Windows to do |
 | Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
 | Light, dark and system themes | To do; Material 3 dark only |
 
@@ -32,7 +32,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | :-- | :-- |
 | Plan, billing cycles, daily data use, allowance and overage | Done |
 | Amounts charged and invoices | No known source, in the original either |
-| Remembering the sign-in, encrypted | Done |
+| Remembering the sign-in, encrypted | Done; expired login preserves last real readings (or `—`) without falling back to sample data |
 
 ## Network
 

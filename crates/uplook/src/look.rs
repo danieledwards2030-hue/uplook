@@ -85,33 +85,88 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
-/// A crisp minimal mark in the top app bar.
+/// Renders the exact app icon (`assets/icon.png`, exported from `assets/icon.svg`)
+/// cropped to the squircle bounds so the top bar matches the app icon cleanly.
 pub fn brand_mark(ui: &mut egui::Ui, size: f32) {
+    let id = egui::Id::unique("brand_mark_tex");
+    let tex = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let decoded = image::load_from_memory(include_bytes!("../../../assets/icon.png"))
+                .expect("bundled icon.png is valid PNG");
+            // Crop to the SVG squircle bounds (96..928 in 1024x1024) so it fills the top-bar slot.
+            let (w, h) = (decoded.width(), decoded.height());
+            let pad_x = (w * 96) / 1024;
+            let pad_y = (h * 96) / 1024;
+            let crop_w = w.saturating_sub(pad_x * 2).max(1);
+            let crop_h = h.saturating_sub(pad_y * 2).max(1);
+            let cropped = decoded.crop_imm(pad_x, pad_y, crop_w, crop_h);
+            let resized = cropped.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+            let rgba = resized.to_rgba8();
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let handle = ui.ctx().load_texture(
+                "uplook_brand_mark",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let r = size * 0.28;
-    p.rect_filled(rect, r, SECONDARY_CONTAINER);
+    ui.painter().image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
 
+/// Small crisp vector dish icon for labeling the dish picker in the top bar.
+pub fn dish_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let cx = rect.center().x;
-    let cy = rect.top() + size * 0.68;
-
-    for (radius, width) in [(size * 0.30, 1.8), (size * 0.18, 1.6)] {
-        let points: Vec<Pos2> = (0..=14)
-            .map(|i| {
-                let t = i as f32 / 14.0;
-                let angle = -std::f32::consts::PI * (0.78 - t * 0.56);
-                Pos2::new(cx + angle.cos() * radius, cy + angle.sin() * radius)
-            })
-            .collect();
-        p.line(points, Stroke::new(width, PRIMARY));
-    }
-
-    let sat = Pos2::new(rect.left() + size * 0.58, rect.top() + size * 0.27);
-    p.circle_filled(sat, size * 0.075, AMBER);
-
-    let left = Pos2::new(rect.left() + size * 0.26, rect.top() + size * 0.72);
-    let right = Pos2::new(rect.left() + size * 0.74, rect.top() + size * 0.77);
-    p.line_segment([left, right], Stroke::new(2.4, ON_SECONDARY_CONTAINER));
+    let cy = rect.center().y;
+    let w = rect.width();
+    let h = rect.height();
+    let stroke = Stroke::new((w * 0.11).max(1.3), color);
+    // Flat panel tilted slightly upward to the right
+    painter.line_segment(
+        [
+            Pos2::new(cx - w * 0.34, cy + h * 0.04),
+            Pos2::new(cx + w * 0.32, cy + h * 0.22),
+        ],
+        Stroke::new((w * 0.14).max(1.8), color),
+    );
+    // Stem + flat base
+    painter.line_segment(
+        [Pos2::new(cx, cy + h * 0.14), Pos2::new(cx, cy + h * 0.40)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(cx - w * 0.22, cy + h * 0.40),
+            Pos2::new(cx + w * 0.22, cy + h * 0.40),
+        ],
+        stroke,
+    );
+    // One clean signal arc above boresight
+    let arc_pts: Vec<Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let angle = -std::f32::consts::FRAC_PI_2 + 0.24 + (t - 0.5) * 1.15;
+            Pos2::new(
+                cx + angle.cos() * w * 0.34,
+                cy + h * 0.12 + angle.sin() * h * 0.38,
+            )
+        })
+        .collect();
+    painter.line(
+        arc_pts,
+        Stroke::new((w * 0.09).max(1.1), color.gamma_multiply(0.8)),
+    );
 }
 
 /// Crisp vector bell icon drawn in the top bar (no emoji).
@@ -545,6 +600,7 @@ pub fn tile(
     metric: &Metric,
     value: Option<f64>,
     samples: &[TelemetrySample],
+    dimmed: bool,
 ) -> egui::Response {
     let digits = metric.digits;
     let id = ui.scope_id().with(("tile", metric.name));
@@ -555,6 +611,16 @@ pub fn tile(
     });
 
     let fill = if hovered { SURFACE_ALT } else { SURFACE };
+    let val_color = if dimmed {
+        TEXT.gamma_multiply(0.45)
+    } else {
+        TEXT
+    };
+    let label_color = if dimmed {
+        MUTED.gamma_multiply(0.65)
+    } else {
+        MUTED
+    };
 
     let shown = egui::Frame::new()
         .fill(fill)
@@ -562,19 +628,19 @@ pub fn tile(
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(metric.name).color(MUTED).size(12.0));
+            ui.label(RichText::new(metric.name).color(label_color).size(12.0));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let text = value.map_or("—".into(), |v| format!("{v:.digits$}"));
-                ui.label(RichText::new(text).size(24.0).strong().color(TEXT));
-                ui.label(RichText::new(metric.unit).color(MUTED).size(12.5));
+                ui.label(RichText::new(text).size(24.0).strong().color(val_color));
+                ui.label(RichText::new(metric.unit).color(label_color).size(12.5));
             });
             ui.add_space(4.0);
             if metric.name == "Obstructed" {
-                obstruction_bar(ui, value);
+                obstruction_bar(ui, value, dimmed);
             } else {
-                sparkline(ui, metric, samples);
+                sparkline(ui, metric, samples, dimmed);
             }
         });
 
@@ -590,17 +656,20 @@ pub fn tile(
     response
 }
 
-fn obstruction_bar(ui: &mut egui::Ui, percent: Option<f64>) {
+fn obstruction_bar(ui: &mut egui::Ui, percent: Option<f64>, dimmed: bool) {
     let size = egui::vec2(ui.available_width(), 24.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let Some(pct) = percent else {
         return;
     };
-    let (color, caption) = match pct {
+    let (mut color, caption) = match pct {
         ..0.5 => (GOOD, "Clear sky"),
         ..3.0 => (AMBER, "Minor"),
         _ => (CRITICAL, "Obstructed"),
     };
+    if dimmed {
+        color = MUTED.gamma_multiply(0.5);
+    }
     let bar_rect = Rect::from_min_size(
         Pos2::new(rect.left(), rect.top() + 3.0),
         egui::vec2(rect.width(), 4.0),
@@ -615,13 +684,17 @@ fn obstruction_bar(ui: &mut egui::Ui, percent: Option<f64>) {
     ui.painter().text(
         Pos2::new(rect.left(), rect.bottom() - 1.0),
         egui::Align2::LEFT_BOTTOM,
-        caption,
+        if dimmed { "Last reading" } else { caption },
         egui::FontId::proportional(11.0),
-        MUTED,
+        if dimmed {
+            MUTED.gamma_multiply(0.6)
+        } else {
+            MUTED
+        },
     );
 }
 
-fn sparkline(ui: &mut egui::Ui, metric: &Metric, samples: &[TelemetrySample]) {
+fn sparkline(ui: &mut egui::Ui, metric: &Metric, samples: &[TelemetrySample], dimmed: bool) {
     let size = egui::vec2(ui.available_width(), 24.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let Some(newest) = samples.last().map(|s| s.timestamp_ms) else {
@@ -636,6 +709,11 @@ fn sparkline(ui: &mut egui::Ui, metric: &Metric, samples: &[TelemetrySample]) {
     if low > high {
         return;
     }
+    let line_color = if dimmed {
+        metric.color.gamma_multiply(0.35)
+    } else {
+        metric.color
+    };
     // A steady reading is drawn through the middle, not along an edge.
     let span = (high - low).max(1e-6);
     let place = |sample: &TelemetrySample| {
@@ -654,8 +732,7 @@ fn sparkline(ui: &mut egui::Ui, metric: &Metric, samples: &[TelemetrySample]) {
     let mut segment: Vec<Pos2> = Vec::new();
     let flush = |ui: &egui::Ui, pts: &mut Vec<Pos2>| {
         if pts.len() >= 2 {
-            ui.painter()
-                .line(pts.clone(), Stroke::new(1.5, metric.color));
+            ui.painter().line(pts.clone(), Stroke::new(1.5, line_color));
         }
         pts.clear();
     };

@@ -55,6 +55,7 @@ pub struct Alerts {
     last_router_status: Option<Value>,
     router_status_read_ms: Option<f64>,
     last_dish_unreachable: Option<bool>,
+    dish_quiet: bool,
     internet_unreachable: bool,
     persist_prefs: bool,
 }
@@ -97,9 +98,40 @@ impl Alerts {
             last_router_status: None,
             router_status_read_ms: None,
             last_dish_unreachable: None,
+            dish_quiet: false,
             internet_unreachable: false,
             persist_prefs,
         }
+    }
+
+    pub fn transition_log(&self) -> Vec<(String, String, String)> {
+        self.history
+            .iter()
+            .rev()
+            .map(|e| {
+                let kind = match e.kind {
+                    TransitionKind::Fired => "Fired",
+                    TransitionKind::Cleared => "Cleared",
+                };
+                (
+                    kind.to_owned(),
+                    source_label(e.source).to_owned(),
+                    e.message.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn bell_is_red(&self, now_ms: f64) -> bool {
+        let (active, _, _, _) = self.split_active(now_ms);
+        active
+            .first()
+            .is_some_and(|a| a.spec.severity == Severity::Critical)
+    }
+
+    /// Used by preview tours to exercise the real `Store`/`notify` path in a temp folder.
+    pub fn use_temp_store(&mut self, folder: &std::path::Path) {
+        self.store = Store::open(folder).ok();
     }
 
     /// Feed already-fetched dish, router, event, and system state into `AlertEngine`.
@@ -113,7 +145,8 @@ impl Alerts {
         router_status: Option<&Value>,
         router_status_read_ms: Option<f64>,
         events: &[OutageEvent],
-        dish_unreachable: bool,
+        dish_unreachable: Option<bool>,
+        dish_quiet: bool,
         internet_unreachable: bool,
         now_ms: f64,
     ) {
@@ -132,6 +165,7 @@ impl Alerts {
             self.last_router_status = None;
             self.router_status_read_ms = None;
             self.last_dish_unreachable = None;
+            self.dish_quiet = false;
         }
 
         if self.last_router_id.as_deref() != router_id {
@@ -141,6 +175,7 @@ impl Alerts {
             self.router_status_read_ms = None;
         }
 
+        self.dish_quiet = dish_quiet;
         self.internet_unreachable = internet_unreachable;
         if router_status_read_ms.is_some() {
             self.router_status_read_ms = router_status_read_ms;
@@ -174,10 +209,15 @@ impl Alerts {
             changed = true;
         }
 
-        if self.last_dish_unreachable != Some(dish_unreachable) {
-            self.last_dish_unreachable = Some(dish_unreachable);
+        // Only update dishUnreachable when we have a real determination:
+        // Some(true) after 3 consecutive Device errors, Some(false) on a real dish reply.
+        // None (quiet from launch, internet down, waiting) leaves AlertEngine untouched.
+        if let Some(unreachable) = dish_unreachable
+            && self.last_dish_unreachable != Some(unreachable)
+        {
+            self.last_dish_unreachable = Some(unreachable);
             let mut sys_flags = AlertFlags::new();
-            sys_flags.insert("dishUnreachable".into(), dish_unreachable);
+            sys_flags.insert("dishUnreachable".into(), unreachable);
             observation.system = Some(SystemReading {
                 alerts: sys_flags,
                 at_ms: now_ms,
@@ -190,8 +230,10 @@ impl Alerts {
             .strip_prefix("account:")
             .or(dish_status["deviceInfo"]["id"].as_str())
             .unwrap_or(feed_key);
-        // Samples are not news.
-        let store = self.store.take_if(|_| feed_key != "demo");
+        // Samples and expired snapshots are not live news.
+        let store = self
+            .store
+            .take_if(|_| feed_key != "demo" && feed_key != "expired");
 
         if changed {
             let transitions = self.engine.update(&observation);
@@ -203,7 +245,9 @@ impl Alerts {
                 let notify_live = match transition.source {
                     AlertSource::Dish => self.dish_baseline_taken,
                     AlertSource::Router => self.router_baseline_taken,
-                    AlertSource::System => self.system_baseline_taken,
+                    // dishUnreachable only fires after 3 failures (never from a status dump),
+                    // matching the recorder; history.db prevents duplicates.
+                    AlertSource::System => true,
                 };
                 let wording_key = match transition.kind {
                     TransitionKind::Fired => &transition.spec.spec.firing,
@@ -225,8 +269,8 @@ impl Alerts {
 
             if let Some(store) = &store {
                 let active = self.engine.active_alerts();
-                // Until the dish has answered, whether it is reachable is not known.
-                let answers = dish_status.is_object() && !dish_unreachable;
+                // Only a real dish reply may settle/release a claimed dishUnreachable notice.
+                let answers = dish_status.is_object() && dish_unreachable == Some(false);
                 for (source, read) in [
                     (AlertSource::Dish, had_dish),
                     (AlertSource::Router, had_router),
@@ -250,7 +294,9 @@ impl Alerts {
             }
         }
 
-        self.observe_outages(store.as_ref(), dish, events, now_ms);
+        if feed_key != "expired" {
+            self.observe_outages(store.as_ref(), dish, events, now_ms);
+        }
         self.store = self.store.take().or(store);
     }
 
@@ -307,20 +353,28 @@ impl Alerts {
         }
     }
 
-    fn split_active(&self, now_ms: f64) -> (Vec<AlertState>, Vec<AlertState>, bool) {
+    fn split_active(&self, now_ms: f64) -> (Vec<AlertState>, Vec<AlertState>, bool, bool) {
         let router_stale = self
             .router_status_read_ms
             .is_some_and(|at| now_ms - at > ROUTER_STALE_MS);
         let mut current = Vec::new();
         let mut stale_router = Vec::new();
+        let mut quiet_dish = self.dish_quiet;
         for alert in self.engine.active_alerts() {
-            if alert.source == AlertSource::Router && router_stale {
+            if alert.source == AlertSource::System
+                && alert.spec.key == "dishUnreachable"
+                && self.dish_quiet
+            {
+                // Keep dishUnreachable held in AlertEngine so returning sends recovery once,
+                // but present it calmly (never as a red active alert) while the dish is quiet.
+                quiet_dish = true;
+            } else if alert.source == AlertSource::Router && router_stale {
                 stale_router.push(alert);
             } else {
                 current.push(alert);
             }
         }
-        (current, stale_router, router_stale)
+        (current, stale_router, router_stale, quiet_dish)
     }
 
     pub fn set_open(&mut self, open: bool) {
@@ -343,7 +397,7 @@ impl Alerts {
 
     /// Draw the top-bar bell button with a severity-colored count badge (excludes stale router alerts).
     pub fn bell_button(&mut self, ui: &mut egui::Ui, now_ms: f64) {
-        let (active, stale_router, _) = self.split_active(now_ms);
+        let (active, stale_router, _, quiet_dish) = self.split_active(now_ms);
         let count = active.len();
         let worst = active.first().map(|a| a.spec.severity);
         let badge_color = worst.map(severity_color);
@@ -407,11 +461,12 @@ impl Alerts {
             );
         }
 
-        let hover = match (count, stale_router.len()) {
-            (0, 0) => "Alerts — all healthy".into(),
-            (0, s) => format!("No active alerts ({s} stale router alert(s))"),
-            (1, _) => "1 active alert".into(),
-            (n, _) => format!("{n} active alerts"),
+        let hover = match (count, stale_router.len(), quiet_dish) {
+            (0, 0, true) => "Off or not reporting".into(),
+            (0, 0, false) => "Alerts — all healthy".into(),
+            (0, s, _) => format!("No active alerts ({s} stale router alert(s))"),
+            (1, _, _) => "1 active alert".into(),
+            (n, _, _) => format!("{n} active alerts"),
         };
         if response.on_hover_text(hover).clicked() {
             self.set_open(!self.open);
@@ -423,7 +478,7 @@ impl Alerts {
         if !self.open {
             return;
         }
-        let (active, stale_router, router_stale) = self.split_active(now_ms);
+        let (active, stale_router, router_stale, quiet_dish) = self.split_active(now_ms);
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("alerts_popover"))
             .frame(
@@ -442,6 +497,7 @@ impl Alerts {
                     ui.add_space(6.0);
                     match active.len() {
                         0 if self.internet_unreachable => chip(ui, AMBER, "Offline"),
+                        0 if quiet_dish => chip(ui, MUTED, "Not reporting"),
                         0 => chip(ui, GOOD, "All healthy"),
                         1 => chip(ui, severity_color(active[0].spec.severity), "1 active"),
                         n => chip(
@@ -458,6 +514,34 @@ impl Alerts {
                 });
 
                 ui.add_space(10.0);
+
+                if quiet_dish {
+                    egui::Frame::new()
+                        .fill(SURFACE_ALT)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                dot(ui, AMBER);
+                                ui.label(
+                                    RichText::new("Off or not reporting")
+                                        .strong()
+                                        .color(TEXT)
+                                        .size(13.0),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "This dish hasn't reported in over an hour. Uplook will let you know once when it answers again.",
+                                )
+                                .color(MUTED)
+                                .size(12.0),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
 
                 if self.internet_unreachable {
                     egui::Frame::new()

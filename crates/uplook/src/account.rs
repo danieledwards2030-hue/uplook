@@ -87,11 +87,14 @@ pub struct Overview {
     pub plan: Option<Arc<ServiceLine>>,
     pub loaded_ms: Option<f64>,
     pub error: Option<String>,
+    /// Technical error detail shown on hover only (dish id redacted).
+    pub error_detail: Option<String>,
     /// Consecutive `CloudError::Device` failures (dish unreachable through Starlink relay).
     pub dish_offline_streak: u32,
     /// Consecutive `CloudError::Unreachable` failures (this computer cannot reach Starlink).
     pub internet_down_streak: u32,
     /// True after 3 consecutive `CloudError::Device` failures on a dish that reported recently.
+    /// Cleared only by a real reply from the dish (never merely by becoming quiet).
     pub dish_unreachable: bool,
     /// True when the selected dish has not reported in over an hour (switched off / quiet).
     pub dish_quiet: bool,
@@ -121,6 +124,7 @@ impl Default for Overview {
             plan: None,
             loaded_ms: None,
             error: None,
+            error_detail: None,
             dish_offline_streak: 0,
             internet_down_streak: 0,
             dish_unreachable: false,
@@ -362,6 +366,8 @@ impl Worker {
                             overview.dish_offline_streak = 0;
                             overview.internet_down_streak = 0;
                             overview.dish_unreachable = false;
+                            // A real reply from the dish supersedes a stale telemetry cache timestamp.
+                            overview.dish_quiet = false;
                             overview.internet_unreachable = false;
                         }
                         Err(CloudError::Device(_)) => {
@@ -369,19 +375,20 @@ impl Worker {
                             overview.dish_offline_streak += 1;
                             overview.internet_down_streak = 0;
                             overview.internet_unreachable = false;
-                            overview.dish_unreachable =
-                                !overview.dish_quiet && overview.dish_offline_streak >= 3;
+                            // Do not newly alarm for a dish that was already quiet at launch,
+                            // and never clear dish_unreachable just because it crossed the 1h mark.
+                            if !overview.dish_quiet && overview.dish_offline_streak >= 3 {
+                                overview.dish_unreachable = true;
+                            }
                         }
                         Err(CloudError::Unreachable(_)) => {
                             overview.failures += 1;
                             overview.internet_down_streak += 1;
                             overview.dish_offline_streak = 0;
-                            overview.dish_unreachable = false;
                             overview.internet_unreachable = true;
                         }
                         Err(CloudError::Http { .. }) => {
                             overview.failures += 1;
-                            overview.dish_unreachable = false;
                             overview.internet_unreachable = false;
                         }
                         Err(_) => {
@@ -390,14 +397,30 @@ impl Worker {
                     }
                     overview.finished = Some(Instant::now());
                     overview.signed_out = outcome == Err(CloudError::SignedOut);
-                    overview.error = match &outcome {
-                        Err(CloudError::Unreachable(_)) => Some(
-                            "This computer cannot reach Starlink — check your internet connection."
-                                .into(),
+                    let (plain, detail) = match &outcome {
+                        Ok(()) => (None, None),
+                        Err(CloudError::Unreachable(_)) => (
+                            Some(
+                                "This computer cannot reach Starlink — check your internet connection."
+                                    .into(),
+                            ),
+                            Some(self.describe(outcome.as_ref().unwrap_err())),
                         ),
-                        Err(error) => Some(self.describe(error)),
-                        Ok(()) => None,
+                        Err(CloudError::Device(_)) => (
+                            Some("Your dish isn't answering right now.".into()),
+                            Some(self.describe(outcome.as_ref().unwrap_err())),
+                        ),
+                        Err(CloudError::SignedOut) => (
+                            Some("Starlink did not accept the login. Sign in again.".into()),
+                            None,
+                        ),
+                        Err(error) => (
+                            Some("Couldn't refresh data from Starlink right now.".into()),
+                            Some(self.describe(error)),
+                        ),
                     };
+                    overview.error = plain;
+                    overview.error_detail = detail;
                     drop(overview);
                     wake();
                 }
@@ -562,9 +585,6 @@ impl Worker {
                 .collect();
             overview.chosen = chosen;
             overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
-            if overview.dish_quiet {
-                overview.dish_unreachable = false;
-            }
             overview.uptime_s = of("Uptime");
             overview.signal_quality = of("SignalQuality");
         }

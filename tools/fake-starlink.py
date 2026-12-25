@@ -33,8 +33,10 @@ SCENARIOS = (
     "normal",
     "two-dishes",
     "dish-quiet",
+    "dish-off-quiet-return",
     "bypass-mode",
     "expired-login",
+    "expired-after-data",
     "speedtest-already-running",
     "speedtest-stale-result",
     "speedtest-no-id",
@@ -317,11 +319,23 @@ class State:
         self.router_clients_calls = 0
         self.test_id = 42
         self.started = False
+        # Dynamic controls for multi-phase scenarios (127.0.0.1 only).
+        self.dish_phase = "online"
+        self.force_expired = False
+
+    def is_dish_refusing(self) -> bool:
+        if self.scenario in ("dish-offline", "dish-quiet"):
+            return True
+        if self.scenario == "dish-off-quiet-return":
+            return self.dish_phase in ("offline", "quiet")
+        return False
 
     def stats(self):
         with self.lock:
             return {
                 "scenario": self.scenario,
+                "dishPhase": self.dish_phase,
+                "forceExpired": self.force_expired,
                 "startSpeedtest": self.start_calls,
                 "getSpeedtestStatus": self.speedtest_polls,
                 "getPing1009": self.get_ping_1009,
@@ -367,8 +381,25 @@ def make_handler(state: State):
                 print("[fake-starlink] dropping GET to simulate no-internet", flush=True)
                 self.drop_connection()
                 return
+            if self.path.startswith("/__phase/"):
+                phase = self.path.removeprefix("/__phase/").strip()
+                if phase not in ("online", "offline", "quiet", "returned"):
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                with state.lock:
+                    state.dish_phase = phase
+                print(f"[fake-starlink:{state.scenario}] phase -> {phase}", flush=True)
+                self.send_json({"ok": True, "dishPhase": phase})
+                return
+            if self.path == "/__expire":
+                with state.lock:
+                    state.force_expired = True
+                print(f"[fake-starlink:{state.scenario}] login -> expired (401)", flush=True)
+                self.send_json({"ok": True, "forceExpired": True})
+                return
             if self.path.startswith("/auth-rp/auth/user"):
-                if state.scenario == "expired-login":
+                if state.scenario == "expired-login" or state.force_expired:
                     self.send_response(401)
                     self.send_header("Content-Type", "application/json")
                     body = b'{"error":"unauthorized"}'
@@ -401,6 +432,11 @@ def make_handler(state: State):
                         "content": {
                             "nickname": "Home",
                             "displayName": "Residential",
+                            "subscription": {
+                                "productDescription": "Residential",
+                                "active": True,
+                                "startDate": "2025-01-15T00:00:00Z",
+                            },
                             "userTerminals": [
                                 {
                                     "userTerminalId": DISH_ID.removeprefix("ut"),
@@ -492,11 +528,29 @@ def make_handler(state: State):
                 print("[fake-starlink] dropping POST to simulate no-internet", flush=True)
                 self.drop_connection()
                 return
+            if state.force_expired and self.path.startswith("/api/"):
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                body = b'{"error":"unauthorized"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.startswith("/api/device-data/cache/v1/telemetry"):
                 now_ns = int(time.time() * 1e9)
                 quiet_ns = now_ns - int(2.5 * 3600 * 1e9)
+                offline_ns = now_ns - int(120 * 1e9)
                 if state.scenario == "dish-quiet":
                     rows = [["u", DISH_ID_2, str(quiet_ns), 0, 0.0]]
+                elif state.scenario == "dish-off-quiet-return":
+                    with state.lock:
+                        phase = state.dish_phase
+                    if phase == "offline":
+                        rows = [["u", DISH_ID, str(offline_ns), 54321, 0.96]]
+                    elif phase == "quiet":
+                        rows = [["u", DISH_ID, str(quiet_ns), 0, 0.0]]
+                    else:
+                        rows = [["u", DISH_ID, str(now_ns), 54321, 0.96]]
                 elif state.scenario == "two-dishes":
                     rows = [
                         ["u", DISH_ID, str(now_ns), 54321, 0.96],
@@ -556,8 +610,9 @@ def make_handler(state: State):
                     return grpc_frame(encode_wifi_status(target, sc))
                 with st.lock:
                     st.dish_status_calls += 1
-                if sc == "dish-offline":
-                    print("[fake-starlink] dish-offline: returning UNAVAILABLE", flush=True)
+                    refusing = st.is_dish_refusing()
+                if refusing:
+                    print(f"[fake-starlink:{sc}] returning UNAVAILABLE for dish status", flush=True)
                     return grpc_frame(b"", status=14, message="dish unreachable")
                 return grpc_frame(encode_dish_status(target, router_id, sc))
             if op == 1007:  # getHistory
@@ -566,7 +621,8 @@ def make_handler(state: State):
                 with st.lock:
                     st.dish_history_calls += 1
                     polls = st.dish_history_calls
-                if sc == "dish-offline":
+                    refusing = st.is_dish_refusing()
+                if refusing:
                     return grpc_frame(b"", status=14, message="dish unreachable")
                 return grpc_frame(encode_dish_history(sc, polls, st.base_gps_ns))
             if op == 2008:  # dishGetObstructionMap
