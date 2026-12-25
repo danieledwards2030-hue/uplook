@@ -11,18 +11,20 @@ use crate::look::{
 use crate::network;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
-use uplook_core::data_meter::{MeterCycle, MeterRule, format_allowance, format_duration};
+use uplook_core::data_meter::{
+    MeterCycle, MeterRule, format_allowance, format_duration, shared_usage_by_group,
+};
 use uplook_core::device_group::{DeviceGroup, GroupAllowance};
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
 use uplook_recorder::autostart;
 use uplook_recorder::rules::{
     DishRules, PAUSE_STOPPED_MESSAGE, ReleaseBatchResult, RulePausedDevice, countdown_explanation,
-    delete_group, delete_rule, format_schedule_summary, load_rules, paused_by_rules, restart_rule,
-    retry_rule_pause, set_rule_enabled, upsert_device_rule, upsert_group_rule,
-    would_pause_immediately,
+    delete_group, delete_rule, format_next_apply, format_schedule_summary, load_rules,
+    paused_by_rules, restart_group, restart_rule, retry_rule_pause, set_group_enabled,
+    set_rule_enabled, upsert_device_rule, upsert_group_rule, would_pause_immediately,
 };
 
 const WEEKDAYS: [&str; 7] = [
@@ -72,6 +74,8 @@ pub struct RuleForm {
     pub group_name: String,
     pub group_mode: GroupAllowance,
     pub selected_members: HashSet<String>,
+    /// Preserved `(client_id, label, mac_address)` for existing (possibly offline) group members.
+    pub saved_member_meta: BTreeMap<String, (Option<u64>, String, Option<String>)>,
     pub client_key: String,
     pub client_id: Option<u64>,
     pub label: String,
@@ -104,6 +108,7 @@ impl RuleForm {
             group_name: String::new(),
             group_mode: GroupAllowance::Pooled,
             selected_members: HashSet::new(),
+            saved_member_meta: BTreeMap::new(),
             client_key: String::new(),
             client_id: None,
             label: String::new(),
@@ -196,13 +201,36 @@ impl RuleForm {
         form
     }
 
-    pub fn from_existing_group(group: &DeviceGroup) -> Self {
+    pub fn from_existing_group(group: &DeviceGroup, dish_rules: &DishRules) -> Self {
         let mut form = Self::base();
         form.is_group = true;
         form.editing_group_id = Some(group.group_id.clone());
         form.group_name = group.name.clone();
         form.group_mode = group.mode;
         form.selected_members = group.member_keys.iter().cloned().collect();
+        for mk in &group.member_keys {
+            let rk = uplook_core::data_meter::rule_key(mk, Some(&group.group_id));
+            let meta = dish_rules.meta.get(&rk).or_else(|| {
+                dish_rules
+                    .meta
+                    .get(&uplook_core::data_meter::rule_key(mk, None))
+            });
+            let own = dish_rules.ownership.get(mk);
+            let label = meta
+                .map(|m| m.label.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| own.map(|o| o.label.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or(mk.as_str())
+                .to_owned();
+            let client_id = meta
+                .and_then(|m| m.client_id)
+                .or_else(|| own.and_then(|o| o.client_id));
+            let mac = meta
+                .and_then(|m| m.mac_address.clone())
+                .or_else(|| own.and_then(|o| o.mac_address.clone()));
+            form.saved_member_meta
+                .insert(mk.clone(), (client_id, label, mac));
+        }
         form.auto_pause = group.auto_pause;
         if group.allocation_bytes > 0.0 {
             form.data_enabled = true;
@@ -658,27 +686,97 @@ impl RulesPanel {
             ui.add_space(8.0);
         }
 
-        // Group cards (item 11).
+        let shared_usage = shared_usage_by_group(&dish_rules.rules);
+        let status_for = |rule: &MeterRule, enabled: bool, is_online: bool| -> (Color32, String) {
+            let own = dish_rules.ownership.get(&rule.client_key);
+            let overridden = dish_rules
+                .pauses
+                .get(&rule.client_key)
+                .is_some_and(|p| p.overridden == Some(true));
+            if !enabled {
+                (MUTED, "Off".to_owned())
+            } else if own.is_some_and(|o| o.pause_stopped()) {
+                (CRITICAL, PAUSE_STOPPED_MESSAGE.to_owned())
+            } else if own.is_some_and(|o| o.still_paused) {
+                (CRITICAL, "Still paused".to_owned())
+            } else if own.is_some_and(|o| o.rule_paused) {
+                (AMBER, "Paused by rule".to_owned())
+            } else if own.is_some_and(|o| o.by_hand) {
+                (AMBER, "Paused by hand".to_owned())
+            } else if overridden {
+                (
+                    AMBER,
+                    format!("Unpaused by you — {}", format_next_apply(rule, now_ms)),
+                )
+            } else if !is_online {
+                (MUTED, "Will apply when it reconnects".to_owned())
+            } else if !rule.auto_pause {
+                (GOOD, "Notify only".to_owned())
+            } else {
+                (GOOD, "Active".to_owned())
+            }
+        };
+
+        // Group cards (items 3, 4, 11).
         if !dish_rules.groups.is_empty() && self.form.is_none() {
             for group in &dish_rules.groups {
+                let group_rules: Vec<&MeterRule> = dish_rules
+                    .rules
+                    .iter()
+                    .filter(|r| r.group_id.as_deref() == Some(group.group_id.as_str()))
+                    .collect();
+                let group_enabled = group_rules.is_empty()
+                    || group_rules
+                        .iter()
+                        .any(|r| dish_rules.meta.get(&r.key()).is_none_or(|m| m.enabled));
+                let paused_count = group
+                    .member_keys
+                    .iter()
+                    .filter(|mk| {
+                        dish_rules
+                            .ownership
+                            .get(*mk)
+                            .is_some_and(|o| o.rule_paused || o.still_paused)
+                    })
+                    .count();
                 card(ui, &format!("Group: {}", group.name), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mode_lbl = match group.mode {
                             GroupAllowance::Pooled => "Shared allowance",
                             GroupAllowance::PerMember => "Per device",
                         };
-                        ui.label(
-                            RichText::new(format!(
-                                "{} device(s) · {mode_lbl}",
-                                group.member_keys.len()
-                            ))
-                            .color(GOOD)
-                            .size(12.5)
-                            .strong(),
-                        );
+                        let (hdr_color, hdr_text) = if !group_enabled {
+                            (MUTED, format!("Off · {mode_lbl}"))
+                        } else if paused_count > 0 {
+                            (
+                                AMBER,
+                                format!(
+                                    "{paused_count} of {} paused · {mode_lbl}",
+                                    group.member_keys.len()
+                                ),
+                            )
+                        } else {
+                            (
+                                GOOD,
+                                format!("{} device(s) · {mode_lbl}", group.member_keys.len()),
+                            )
+                        };
+                        ui.label(RichText::new(hdr_text).color(hdr_color).size(12.5).strong());
                         if text_button(ui, "Edit").clicked() {
-                            self.form = Some(RuleForm::from_existing_group(group));
+                            self.form = Some(RuleForm::from_existing_group(group, &dish_rules));
                             self.form_error = None;
+                        }
+                        // Item 4: Restart button for group countdowns.
+                        if group.countdown_ms.is_some()
+                            && group_enabled
+                            && text_button(ui, "Restart").clicked()
+                        {
+                            let _ = restart_group(dir, dish, &group.group_id, now_ms);
+                        }
+                        // Item 4: Turn off / Turn on for the whole group.
+                        let toggle_lbl = if group_enabled { "Turn off" } else { "Turn on" };
+                        if text_button(ui, toggle_lbl).clicked() {
+                            let _ = set_group_enabled(dir, dish, &group.group_id, !group_enabled);
                         }
                         if text_button(ui, "Delete").clicked() {
                             let paused_list: Vec<RulePausedDevice> = group
@@ -709,21 +807,40 @@ impl RulesPanel {
                         }
                     });
                     if group.allocation_bytes > 0.0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Data limit: {}",
-                                format_allowance(group.allocation_bytes)
-                            ))
-                            .color(MUTED)
-                            .size(12.5),
-                        );
+                        let usage_line = match group.mode {
+                            GroupAllowance::Pooled => {
+                                let used =
+                                    shared_usage.get(&group.group_id).copied().unwrap_or(0.0);
+                                format!(
+                                    "Data limit: {} / {} (shared)",
+                                    format_allowance(used),
+                                    format_allowance(group.allocation_bytes)
+                                )
+                            }
+                            GroupAllowance::PerMember => {
+                                format!(
+                                    "Data limit: {} per device",
+                                    format_allowance(group.allocation_bytes)
+                                )
+                            }
+                        };
+                        ui.label(RichText::new(usage_line).color(MUTED).size(12.5));
                     }
                     if let Some(cd) = group.countdown_ms {
-                        ui.label(
-                            RichText::new(countdown_explanation(cd))
-                                .color(MUTED)
-                                .size(12.5),
-                        );
+                        let cd_text = if group_enabled {
+                            let left = group_rules
+                                .first()
+                                .and_then(|r| r.countdown_left_ms(now_ms))
+                                .unwrap_or(cd);
+                            format!(
+                                "{} ({} left)",
+                                countdown_explanation(cd),
+                                format_duration(left)
+                            )
+                        } else {
+                            countdown_explanation(cd)
+                        };
+                        ui.label(RichText::new(cd_text).color(MUTED).size(12.5));
                     }
                     if let Some(sched) = &group.schedule {
                         ui.label(
@@ -731,6 +848,70 @@ impl RulesPanel {
                                 .color(MUTED)
                                 .size(12.5),
                         );
+                    }
+                    // Item 3: list each member with its state (and per-device usage if PerMember).
+                    if !group.member_keys.is_empty() {
+                        ui.add_space(4.0);
+                        for mk in &group.member_keys {
+                            let rk = uplook_core::data_meter::rule_key(mk, Some(&group.group_id));
+                            let meta = dish_rules.meta.get(&rk);
+                            let member_rule = group_rules.iter().find(|r| r.client_key == *mk);
+                            let member_label = meta
+                                .map(|m| m.label.as_str())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    dish_rules
+                                        .ownership
+                                        .get(mk)
+                                        .map(|o| o.label.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .unwrap_or(mk.as_str());
+                            let is_online = live_devices.iter().any(|c| network::key(c) == *mk);
+                            let (m_color, m_status) = match member_rule {
+                                Some(r) => {
+                                    let m_enabled = meta.is_none_or(|m| m.enabled);
+                                    status_for(r, m_enabled, is_online)
+                                }
+                                None => (
+                                    MUTED,
+                                    if group_enabled {
+                                        if is_online {
+                                            "Active".to_owned()
+                                        } else {
+                                            "Will apply when it reconnects".to_owned()
+                                        }
+                                    } else {
+                                        "Off".to_owned()
+                                    },
+                                ),
+                            };
+                            let usage_suffix = if group.mode == GroupAllowance::PerMember
+                                && group.allocation_bytes > 0.0
+                                && let Some(r) = member_rule
+                            {
+                                format!(
+                                    " · {} / {}",
+                                    format_allowance(r.usage_bytes()),
+                                    format_allowance(group.allocation_bytes)
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let offline_tag = if !is_online { " (offline)" } else { "" };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("• {member_label}{offline_tag}:"))
+                                        .color(TEXT)
+                                        .size(12.0),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{m_status}{usage_suffix}"))
+                                        .color(m_color)
+                                        .size(12.0),
+                                );
+                            });
+                        }
                     }
                 });
                 ui.add_space(8.0);
@@ -759,32 +940,7 @@ impl RulesPanel {
 
                 card(ui, label, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let status_color = if !enabled {
-                            MUTED
-                        } else if own.is_some_and(|o| o.pause_stopped() || o.still_paused) {
-                            CRITICAL
-                        } else if own.is_some_and(|o| o.rule_paused) {
-                            AMBER
-                        } else {
-                            GOOD
-                        };
-                        let status_label = if !enabled {
-                            "Off"
-                        } else if own.is_some_and(|o| o.pause_stopped()) {
-                            PAUSE_STOPPED_MESSAGE
-                        } else if own.is_some_and(|o| o.still_paused) {
-                            "Still paused"
-                        } else if own.is_some_and(|o| o.rule_paused) {
-                            "Paused by rule"
-                        } else if own.is_some_and(|o| o.by_hand) {
-                            "Paused by hand"
-                        } else if !is_online {
-                            "Will apply when it reconnects"
-                        } else if !rule.auto_pause {
-                            "Notify only"
-                        } else {
-                            "Active"
-                        };
+                        let (status_color, status_label) = status_for(rule, enabled, is_online);
                         ui.label(
                             RichText::new(status_label)
                                 .color(status_color)
@@ -949,9 +1105,11 @@ impl RulesPanel {
                     });
                     ui.add_space(4.0);
                     ui.label(RichText::new("Devices in group").color(TEXT).size(12.5));
+                    let mut live_keys = HashSet::new();
                     for c in live_devices {
                         let ck = network::key(c);
                         let nm = crate::devices::name(c);
+                        live_keys.insert(ck.clone());
                         if host_keys.contains(&ck) {
                             // Item 13: show This Mac as protected and not selectable.
                             ui.label(
@@ -963,10 +1121,44 @@ impl RulesPanel {
                             let mut checked = form.selected_members.contains(&ck);
                             if ui.checkbox(&mut checked, nm).changed() {
                                 if checked {
-                                    form.selected_members.insert(ck);
+                                    form.selected_members.insert(ck.clone());
+                                    form.saved_member_meta.insert(
+                                        ck,
+                                        (
+                                            c["clientId"].as_u64(),
+                                            nm.to_owned(),
+                                            c["macAddress"].as_str().map(str::to_owned),
+                                        ),
+                                    );
                                 } else {
                                     form.selected_members.remove(&ck);
                                 }
+                            }
+                        }
+                    }
+                    // Item 5: keep offline members visible so they can be kept or removed without losing details.
+                    let offline_keys: Vec<String> = form
+                        .saved_member_meta
+                        .keys()
+                        .filter(|k| !live_keys.contains(*k))
+                        .cloned()
+                        .collect();
+                    for ck in offline_keys {
+                        let nm = form
+                            .saved_member_meta
+                            .get(&ck)
+                            .map(|(_, lbl, _)| lbl.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(ck.as_str());
+                        let mut checked = form.selected_members.contains(&ck);
+                        if ui
+                            .checkbox(&mut checked, format!("{nm} (offline)"))
+                            .changed()
+                        {
+                            if checked {
+                                form.selected_members.insert(ck);
+                            } else {
+                                form.selected_members.remove(&ck);
                             }
                         }
                     }
@@ -1267,15 +1459,45 @@ impl RulesPanel {
                             let member_meta: Vec<_> = member_keys
                                 .iter()
                                 .map(|ck| {
-                                    let c = live_devices.iter().find(|d| network::key(d) == *ck);
+                                    if let Some(c) =
+                                        live_devices.iter().find(|d| network::key(d) == *ck)
+                                    {
+                                        return (
+                                            ck.clone(),
+                                            c["clientId"].as_u64(),
+                                            crate::devices::name(c).to_owned(),
+                                            c["macAddress"].as_str().map(str::to_owned),
+                                        );
+                                    }
+                                    if let Some((cid, lbl, mac)) = form.saved_member_meta.get(ck) {
+                                        return (ck.clone(), *cid, lbl.clone(), mac.clone());
+                                    }
+                                    let rk = form.editing_group_id.as_deref().map(|gid| {
+                                        uplook_core::data_meter::rule_key(ck, Some(gid))
+                                    });
+                                    let meta = rk
+                                        .as_deref()
+                                        .and_then(|k| dish_rules.meta.get(k))
+                                        .or_else(|| {
+                                            dish_rules
+                                                .meta
+                                                .get(&uplook_core::data_meter::rule_key(ck, None))
+                                        });
+                                    let own = dish_rules.ownership.get(ck);
                                     (
                                         ck.clone(),
-                                        c.and_then(|d| d["clientId"].as_u64()),
-                                        c.map_or_else(
-                                            || ck.clone(),
-                                            |d| crate::devices::name(d).to_owned(),
-                                        ),
-                                        c.and_then(|d| d["macAddress"].as_str().map(str::to_owned)),
+                                        meta.and_then(|m| m.client_id)
+                                            .or_else(|| own.and_then(|o| o.client_id)),
+                                        meta.map(|m| m.label.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| {
+                                                own.map(|o| o.label.as_str())
+                                                    .filter(|s| !s.is_empty())
+                                            })
+                                            .unwrap_or(ck.as_str())
+                                            .to_owned(),
+                                        meta.and_then(|m| m.mac_address.clone())
+                                            .or_else(|| own.and_then(|o| o.mac_address.clone())),
                                     )
                                 })
                                 .collect();

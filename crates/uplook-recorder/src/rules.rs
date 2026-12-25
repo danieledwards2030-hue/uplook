@@ -55,8 +55,30 @@ pub const RELEASE_SLOW_RETRY_MS: f64 = 60.0 * 60_000.0;
 pub const PAUSE_RETRY_MS: f64 = 5.0 * 60_000.0;
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
-/// Human-readable schedule summary with days, times, and next change (item 15).
+/// Format a local timestamp as `Fri 22:00`, or `Jan 1 00:00` if more than 6 days away.
+pub fn format_local_day_time(ms: i64, now_ms: f64) -> String {
+    let dt = wall(ms);
+    let diff_days = ((ms as f64) - now_ms).abs() / 86_400_000.0;
+    if diff_days >= 6.0 {
+        let mon = SHORT_MONTHS
+            .get((dt.month() as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or("");
+        format!("{mon} {} {:02}:{:02}", dt.day(), dt.hour(), dt.minute())
+    } else {
+        let day = SHORT_DAYS
+            .get(dt.weekday().to_sunday_zero_offset() as usize)
+            .copied()
+            .unwrap_or("");
+        format!("{day} {:02}:{:02}", dt.hour(), dt.minute())
+    }
+}
+
+/// Human-readable schedule summary with days, times, and next change (items 6, 7, 15).
 pub fn format_schedule_summary(schedule: &Schedule, now_ms: f64) -> String {
     let verb = match schedule.mode {
         ScheduleMode::Block => "Pause",
@@ -89,21 +111,49 @@ pub fn format_schedule_summary(schedule: &Schedule, now_ms: f64) -> String {
         })
         .collect();
     let seg = schedule.segment(now_ms as i64);
-    let next_verb = if seg.blocked { "resumes" } else { "pauses" };
-    let next_dt = wall(seg.end_ms);
-    let next_day = format!(
-        "{} {:02}:{:02}",
-        SHORT_DAYS
-            .get(next_dt.weekday().to_sunday_zero_offset() as usize)
-            .copied()
-            .unwrap_or(""),
-        next_dt.hour(),
-        next_dt.minute()
-    );
+    if schedule.blocked_at(seg.end_ms) == seg.blocked {
+        return format!("{verb}: {} · No change scheduled", windows.join("; "));
+    }
+    let next_verb = if seg.blocked {
+        "allowed again"
+    } else {
+        "pauses"
+    };
+    let next_day = format_local_day_time(seg.end_ms, now_ms);
     format!(
         "{verb}: {} · Next: {next_verb} {next_day}",
         windows.join("; ")
     )
+}
+
+/// Explain when an overridden rule will next apply (item 2).
+pub fn format_next_apply(rule: &MeterRule, now_ms: f64) -> String {
+    if let Some(sched) = rule.schedule.as_ref().filter(|s| s.active())
+        && rule.window_shut()
+    {
+        let seg = sched.segment(now_ms as i64);
+        if sched.blocked_at(seg.end_ms) == seg.blocked {
+            return "no change scheduled".to_owned();
+        }
+        let after = sched.segment(seg.end_ms);
+        if !after.blocked && sched.blocked_at(after.end_ms) {
+            return format!(
+                "rule next applies {}",
+                format_local_day_time(after.end_ms, now_ms)
+            );
+        }
+        return "won't pause again until the next scheduled window".to_owned();
+    }
+    if rule.allocation_bytes > 0.0 && rule.period_end_ms.is_finite() {
+        return format!(
+            "rule next applies {}",
+            format_local_day_time(rule.period_end_ms as i64, now_ms)
+        );
+    }
+    if rule.countdown_ms.is_some() {
+        return "won't pause again until you restart it".to_owned();
+    }
+    "won't pause again until the next period".to_owned()
 }
 
 /// Compute the next release retry timestamp (5m for first 3 tries, then hourly).
@@ -628,6 +678,18 @@ pub fn upsert_group_rule(
             .iter()
             .find(|g| g.group_id == group_id)
             .map_or(now_ms, |g| g.created_ms);
+        let existing_enabled = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(&group_id))
+            .find_map(|r| dish.meta.get(&r.key()).map(|m| m.enabled))
+            .unwrap_or(true);
+        let old_group_rule_keys: HashSet<String> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(&group_id))
+            .map(MeterRule::key)
+            .collect();
         let group = DeviceGroup {
             group_id: group_id.clone(),
             name: name.to_owned(),
@@ -655,15 +717,33 @@ pub fn upsert_group_rule(
             })
             .collect();
         dish.rules = project_group_rules(&dish.groups, &dish.rules, &counters, now_ms);
+        let new_group_rule_keys: HashSet<String> = member_keys
+            .iter()
+            .map(|ck| uplook_core::data_meter::rule_key(ck, Some(&group_id)))
+            .collect();
+        for stale_rk in old_group_rule_keys.difference(&new_group_rule_keys) {
+            dish.meta.remove(stale_rk);
+            for own in dish.ownership.values_mut() {
+                own.rule_keys.retain(|k| k != stale_rk);
+            }
+        }
         for (ck, cid, lbl, mac) in member_meta {
             let rk = uplook_core::data_meter::rule_key(ck, Some(&group_id));
+            let prev = dish.meta.get(&rk);
+            let enabled = prev.map_or(existing_enabled, |m| m.enabled);
             dish.meta.insert(
                 rk,
                 RuleMeta {
-                    label: lbl.clone(),
-                    client_id: *cid,
-                    mac_address: mac.clone(),
-                    enabled: true,
+                    label: if lbl.is_empty() || lbl == ck {
+                        prev.map_or_else(|| lbl.clone(), |m| m.label.clone())
+                    } else {
+                        lbl.clone()
+                    },
+                    client_id: cid.or_else(|| prev.and_then(|m| m.client_id)),
+                    mac_address: mac
+                        .clone()
+                        .or_else(|| prev.and_then(|m| m.mac_address.clone())),
+                    enabled,
                 },
             );
             if let Some(own) = dish.ownership.get_mut(ck) {
@@ -674,6 +754,67 @@ pub fn upsert_group_rule(
             }
         }
         group_id
+    })
+}
+
+/// Enable or disable an entire group rule without deleting it (item 4).
+pub fn set_group_enabled(
+    folder: &Path,
+    dish_id: &str,
+    group_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        let keys: Vec<(String, String)> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+            .map(|r| (r.key(), r.client_key.clone()))
+            .collect();
+        for (rk, ck) in keys {
+            let meta = dish.meta.entry(rk.clone()).or_default();
+            meta.enabled = enabled;
+            if !enabled && let Some(own) = dish.ownership.get_mut(&ck) {
+                own.rule_keys.retain(|k| k != &rk);
+                own.next_retry_ms = None;
+            }
+        }
+    })
+}
+
+/// Restart a group's countdown / data period now for the whole group (item 4).
+pub fn restart_group(
+    folder: &Path,
+    dish_id: &str,
+    group_id: &str,
+    now_ms: f64,
+) -> Result<(), String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        let mut target_cks = Vec::new();
+        for rule in dish
+            .rules
+            .iter_mut()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+        {
+            rule.restart(now_ms);
+            rule.updated_ms = Some(now_ms);
+            target_cks.push(rule.client_key.clone());
+        }
+        for ck in target_cks {
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.pause_attempts = 0;
+                own.notified_pause_stopped = false;
+                own.last_error = None;
+                own.next_retry_ms = None;
+            }
+            dish.pauses.shift_remove(&ck);
+        }
     })
 }
 
@@ -742,13 +883,14 @@ pub fn restart_rule(
             rule.updated_ms = Some(now_ms);
             target_ck = Some(rule.client_key.clone());
         }
-        if let Some(ck) = target_ck
-            && let Some(own) = dish.ownership.get_mut(&ck)
-        {
-            own.pause_attempts = 0;
-            own.notified_pause_stopped = false;
-            own.last_error = None;
-            own.next_retry_ms = None;
+        if let Some(ck) = target_ck {
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.pause_attempts = 0;
+                own.notified_pause_stopped = false;
+                own.last_error = None;
+                own.next_retry_ms = None;
+            }
+            dish.pauses.shift_remove(&ck);
         }
     })
 }
@@ -996,34 +1138,48 @@ pub fn evaluate_and_apply_dish(
             dish.rules = updated_rules;
             dish.last_eval_ms = Some(now_ms);
 
-            // Item 4: if a client read shows a hand-paused device is now unblocked, clear `by_hand`
-            // and apply "don't pause again until the next period" (`overridden = Some(true)`).
+            // Items 1 & 2: protobuf JSON omits false booleans, so a device present in the client
+            // read without `blocked: true` is unblocked. Clear `by_hand` always; clear
+            // `rule_paused` (when not `in_doubt`) only if an enabled rule still holds it so
+            // Uplook marks it `overridden` instead of re-pausing it. When no rule holds it, let
+            // the release path verify the authoritative `wifiGetConfig` state first (item 3).
             if let Some(clients) = fresh_clients {
                 for client in clients {
                     let ck = usage_key(client["clientId"].as_u64(), client["macAddress"].as_str());
-                    if client["blocked"] == false
-                        && let Some(own) = dish.ownership.get_mut(&ck)
-                        && own.by_hand
-                    {
-                        own.by_hand = false;
-                        own.rule_paused = false;
-                        own.still_paused = false;
-                        own.in_doubt = false;
-                        own.rule_keys.clear();
+                    let is_blocked = client["blocked"] == true;
+                    if !is_blocked {
                         let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
-                        if !held.is_empty() {
-                            note_pause(
-                                &mut dish.pauses,
-                                DevicePause {
-                                    client_key: ck.clone(),
-                                    state: PauseState::None,
-                                    checked_ms: Some(now_ms),
-                                    attempted: None,
-                                    error: None,
-                                    confirmed_ms: None,
-                                    overridden: Some(true),
-                                },
-                            );
+                        if let Some(own) = dish.ownership.get_mut(&ck)
+                            && (own.by_hand
+                                || (own.rule_paused && !own.in_doubt && !held.is_empty()))
+                        {
+                            own.by_hand = false;
+                            own.rule_paused = false;
+                            own.still_paused = false;
+                            own.in_doubt = false;
+                            own.rule_keys.clear();
+                            own.pause_attempts = 0;
+                            own.release_attempts = 0;
+                            own.next_retry_ms = None;
+                            own.last_error = None;
+                            own.notified_pause_stopped = false;
+                            own.notified_release_stuck = false;
+                            if !held.is_empty() {
+                                note_pause(
+                                    &mut dish.pauses,
+                                    DevicePause {
+                                        client_key: ck.clone(),
+                                        state: PauseState::None,
+                                        checked_ms: Some(now_ms),
+                                        attempted: None,
+                                        error: None,
+                                        confirmed_ms: None,
+                                        overridden: Some(true),
+                                    },
+                                );
+                            } else {
+                                dish.pauses.shift_remove(&ck);
+                            }
                         }
                     }
                 }

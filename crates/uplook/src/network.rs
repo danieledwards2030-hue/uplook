@@ -221,6 +221,24 @@ impl Network {
         }
     }
 
+    pub fn fake_edit_first_group(&mut self, dish_id: &str) {
+        self.show_rules = true;
+        if let Some(dir) = &self.prefs_folder {
+            let dish_rules = uplook_recorder::rules::load_rules(dir)
+                .dishes
+                .get(dish_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(group) = dish_rules.groups.first() {
+                self.rules_panel.form = Some(crate::rules_ui::RuleForm::from_existing_group(
+                    group,
+                    &dish_rules,
+                ));
+                self.rules_panel.form_error = None;
+            }
+        }
+    }
+
     pub fn open_pause_confirm(&mut self, client: &Value) {
         if let Some(client_id) = client["clientId"].as_u64() {
             self.confirm_pause = Some(PendingPause {

@@ -5,14 +5,16 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use uplook_cloud::{Account, Session};
 use uplook_core::data_meter::{MeterCycle, MeterRuleTerms};
+use uplook_core::device_group::GroupAllowance;
 use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
 use uplook_recorder::host::DevicePrefs;
 use uplook_recorder::rules::{
     MAX_PAUSE_ATTEMPTS, PAUSE_RETRY_MS, PAUSE_STOPPED_MESSAGE, RELEASE_FAST_RETRY_MS,
     RELEASE_SLOW_RETRY_MS, any_rule_due, check_host_for_pause, countdown_explanation, delete_rule,
-    evaluate_and_apply_dish, load_rules, note_manual_pause, paused_by_rules, release_devices_now,
-    set_rule_enabled, update_rules, upsert_device_rule, would_pause_immediately,
+    evaluate_and_apply_dish, format_schedule_summary, load_rules, note_manual_pause,
+    paused_by_rules, release_devices_now, restart_group, set_group_enabled, set_rule_enabled,
+    update_rules, upsert_device_rule, upsert_group_rule, would_pause_immediately,
 };
 
 const DISH: &str = "ut00000000-00000000-00000000";
@@ -24,6 +26,7 @@ fn fake_account(port: u16) -> Account {
 }
 
 fn live_clients() -> Vec<Value> {
+    // Match real protobuf JSON: `blocked` is omitted when false.
     vec![
         json!({
             "clientId": 101,
@@ -31,7 +34,6 @@ fn live_clients() -> Vec<Value> {
             "ipAddress": "192.168.1.10",
             "givenName": "Desk Laptop",
             "role": "CLIENT",
-            "blocked": false,
             "rxStats": { "bytes": 1_000_000 },
             "txStats": { "bytes": 200_000 },
         }),
@@ -41,7 +43,6 @@ fn live_clients() -> Vec<Value> {
             "ipAddress": "192.168.1.11",
             "givenName": "Porch Lamp",
             "role": "CLIENT",
-            "blocked": false,
             "rxStats": { "bytes": 500_000 },
             "txStats": { "bytes": 100_000 },
         }),
@@ -765,6 +766,128 @@ fn main() {
             assert_eq!(res.still_paused[0].0, "Porch Lamp");
             println!("pass: batch-release-failure");
         }
+        "group-controls-and-offline-edit" => {
+            // Create a group with 102 (online) and 103 (offline later).
+            let gid = upsert_group_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                None,
+                "Kids devices",
+                vec!["102".into(), "103".into()],
+                &[
+                    (
+                        "102".into(),
+                        Some(102),
+                        "Porch Lamp".into(),
+                        Some("AA:BB:CC:00:00:02".into()),
+                    ),
+                    (
+                        "103".into(),
+                        Some(103),
+                        "Kids Tablet".into(),
+                        Some("AA:BB:CC:00:00:03".into()),
+                    ),
+                ],
+                10e9,
+                true,
+                MeterCycle::Daily,
+                GroupAllowance::Pooled,
+                Some(2.0 * 3_600_000.0),
+                None,
+                &clients,
+                t0,
+            )
+            .unwrap();
+            // Turn off whole group -> both member rules disabled.
+            set_group_enabled(&folder, DISH, &gid, false).unwrap();
+            let d = load_rules(&folder).dishes[DISH].clone();
+            assert!(!d.meta[&format!("{gid}:102")].enabled);
+            assert!(!d.meta[&format!("{gid}:103")].enabled);
+
+            // Edit group while 103 is offline -> enabled stays false, 103 keeps label/id/mac.
+            upsert_group_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                Some(&gid),
+                "Kids devices",
+                vec!["102".into(), "103".into()],
+                &[
+                    (
+                        "102".into(),
+                        Some(102),
+                        "Porch Lamp".into(),
+                        Some("AA:BB:CC:00:00:02".into()),
+                    ),
+                    (
+                        "103".into(),
+                        Some(103),
+                        "Kids Tablet".into(),
+                        Some("AA:BB:CC:00:00:03".into()),
+                    ),
+                ],
+                15e9,
+                true,
+                MeterCycle::Daily,
+                GroupAllowance::Pooled,
+                Some(2.0 * 3_600_000.0),
+                None,
+                &clients,
+                t0 + 1000.0,
+            )
+            .unwrap();
+            let d = load_rules(&folder).dishes[DISH].clone();
+            assert!(!d.meta[&format!("{gid}:103")].enabled);
+            assert_eq!(d.meta[&format!("{gid}:103")].label, "Kids Tablet");
+            assert_eq!(d.meta[&format!("{gid}:103")].client_id, Some(103));
+            assert_eq!(
+                d.meta[&format!("{gid}:103")].mac_address.as_deref(),
+                Some("AA:BB:CC:00:00:03")
+            );
+
+            // Turn group back on and restart countdown for whole group.
+            set_group_enabled(&folder, DISH, &gid, true).unwrap();
+            restart_group(&folder, DISH, &gid, t0 + 3_600_000.0).unwrap();
+            let d = load_rules(&folder).dishes[DISH].clone();
+            assert!(d.meta[&format!("{gid}:102")].enabled);
+            assert!(d.meta[&format!("{gid}:103")].enabled);
+            for r in d
+                .rules
+                .iter()
+                .filter(|r| r.group_id.as_deref() == Some(&gid))
+            {
+                assert_eq!(r.countdown_started_ms(), t0 + 3_600_000.0);
+            }
+
+            // Removing 103 cleans up its stale meta entry.
+            upsert_group_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                Some(&gid),
+                "Kids devices",
+                vec!["102".into()],
+                &[(
+                    "102".into(),
+                    Some(102),
+                    "Porch Lamp".into(),
+                    Some("AA:BB:CC:00:00:02".into()),
+                )],
+                15e9,
+                true,
+                MeterCycle::Daily,
+                GroupAllowance::Pooled,
+                Some(2.0 * 3_600_000.0),
+                None,
+                &clients,
+                t0 + 4_000_000.0,
+            )
+            .unwrap();
+            let d = load_rules(&folder).dishes[DISH].clone();
+            assert!(!d.meta.contains_key(&format!("{gid}:103")));
+            println!("pass: group-controls-and-offline-edit");
+        }
         "wording-checks" => {
             assert_eq!(
                 PAUSE_STOPPED_MESSAGE,
@@ -786,6 +909,41 @@ fn main() {
                 None,
                 t0
             ));
+            // Item 6: all-day every-day pause must say "No change scheduled".
+            let always_summary = format_schedule_summary(&always_block_schedule(), t0);
+            assert!(
+                always_summary.contains("No change scheduled"),
+                "expected 'No change scheduled', got {always_summary}"
+            );
+            // Item 7: Allow-only schedule must say "Next: allowed again" or "Next: pauses".
+            let allow_sched = Schedule {
+                mode: ScheduleMode::Allow,
+                windows: vec![ScheduleWindow {
+                    weekdays: vec![0, 1, 2, 3, 4, 5, 6],
+                    start_minute: 8 * 60,
+                    end_minute: 20 * 60,
+                    from_date: None,
+                    to_date: None,
+                }],
+            };
+            let allow_summary = format_schedule_summary(&allow_sched, t0);
+            assert!(
+                allow_summary.contains("Next: allowed again ")
+                    || allow_summary.contains("Next: pauses "),
+                "unexpected allow summary: {allow_summary}"
+            );
+            assert!(
+                !allow_summary.contains("resumes"),
+                "must not say resumes: {allow_summary}"
+            );
+            // Verify both states explicitly by picking timestamps inside and outside 08:00-20:00.
+            let s1 = format_schedule_summary(&allow_sched, t0);
+            let s2 = format_schedule_summary(&allow_sched, t0 + 12.0 * 3_600_000.0);
+            assert!(
+                (s1.contains("Next: allowed again ") && s2.contains("Next: pauses "))
+                    || (s2.contains("Next: allowed again ") && s1.contains("Next: pauses ")),
+                "expected both transitions across 12h: s1={s1}, s2={s2}"
+            );
             println!("pass: wording-checks");
         }
         other => {

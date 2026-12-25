@@ -665,6 +665,28 @@ def make_handler(state: State):
                 print(f"[fake-starlink:{state.scenario}] login -> expired (401)", flush=True)
                 self.send_json({"ok": True, "forceExpired": True})
                 return
+            if self.path.startswith("/__block/"):
+                parts = self.path.removeprefix("/__block/").strip().split("/")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1] in ("0", "1"):
+                    cid = int(parts[0])
+                    blocked = parts[1] == "1"
+                    with state.lock:
+                        for c in state.client_configs:
+                            if c["clientId"] == cid:
+                                scheds = [s for s in c["weeklyBlockSchedules"] if s["groupId"] != "_permanent"]
+                                if blocked:
+                                    scheds.append(
+                                        {
+                                            "groupId": "_permanent",
+                                            "blockRanges": [{"startMinutes": 0, "endMinutes": 10080}],
+                                        }
+                                    )
+                                c["weeklyBlockSchedules"] = scheds
+                    self.send_json({"ok": True, "clientId": cid, "blocked": blocked})
+                    return
+                self.send_response(400)
+                self.end_headers()
+                return
             if self.path.startswith("/auth-rp/auth/user"):
                 if state.scenario == "expired-login" or state.force_expired:
                     self.send_response(401)

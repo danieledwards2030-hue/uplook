@@ -1163,17 +1163,6 @@ impl PreviewTour {
                     return;
                 }
                 self.retries = 0;
-                app.fake_show_rules(false);
-                self.due = Instant::now() + Duration::from_millis(500);
-            }
-            1 => {
-                self.save(ctx, "rules_empty_1080.png");
-                app.fake_show_rules(true);
-                self.due = Instant::now() + Duration::from_millis(500);
-            }
-            2 => {
-                self.save(ctx, "rules_form_1080.png");
-                // Seed a rule + group + Still paused warning so the list screen shows everything.
                 if let (Some(store_dir), Some((dish, router, clients))) = (
                     std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from),
                     app.fake_router_clients(),
@@ -1181,83 +1170,145 @@ impl PreviewTour {
                     clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
                 {
                     let now = crate::feed::now_ms();
-                    let sched = uplook_core::schedule::Schedule {
-                        mode: uplook_core::schedule::ScheduleMode::Block,
+                    let allow_sched = uplook_core::schedule::Schedule {
+                        mode: uplook_core::schedule::ScheduleMode::Allow,
                         windows: vec![uplook_core::schedule::ScheduleWindow {
-                            weekdays: vec![1, 2, 3, 4, 5],
-                            start_minute: 22 * 60,
-                            end_minute: 7 * 60,
+                            weekdays: vec![0, 1, 2, 3, 4, 5, 6],
+                            start_minute: 8 * 60,
+                            end_minute: 20 * 60,
                             from_date: None,
                             to_date: None,
                         }],
                     };
-                    let _ = uplook_recorder::rules::upsert_device_rule(
-                        &store_dir,
-                        &dish,
-                        Some(&router),
-                        &crate::network::key(c102),
-                        c102["clientId"].as_u64(),
-                        crate::devices::name(c102),
-                        c102["macAddress"].as_str(),
-                        5e9,
-                        true,
-                        uplook_core::data_meter::MeterCycle::Weekly { weekday: 1.0 },
-                        Some(2.0 * 3_600_000.0),
-                        Some(sched.clone()),
-                        true,
-                        0.0,
-                        0.0,
-                        now,
-                    );
-                    let _ = uplook_recorder::rules::update_rules(&store_dir, |f| {
-                        if let Some(d) = f.dishes.get_mut(&dish) {
-                            let own = d.ownership.entry(crate::network::key(c102)).or_default();
-                            own.client_key = crate::network::key(c102);
-                            own.client_id = c102["clientId"].as_u64();
-                            own.label = crate::devices::name(c102).to_owned();
-                            own.still_paused = true;
-                            own.pause_attempts = 3;
-                        }
-                    });
-                    let _ = uplook_recorder::rules::upsert_group_rule(
+                    let always_block = uplook_core::schedule::Schedule {
+                        mode: uplook_core::schedule::ScheduleMode::Block,
+                        windows: vec![uplook_core::schedule::ScheduleWindow {
+                            weekdays: vec![0, 1, 2, 3, 4, 5, 6],
+                            start_minute: 0,
+                            end_minute: 1440,
+                            from_date: None,
+                            to_date: None,
+                        }],
+                    };
+                    let gid = uplook_recorder::rules::upsert_group_rule(
                         &store_dir,
                         &dish,
                         Some(&router),
                         None,
                         "Kids devices",
-                        vec![crate::network::key(c102)],
-                        &[(
-                            crate::network::key(c102),
-                            c102["clientId"].as_u64(),
-                            crate::devices::name(c102).to_owned(),
-                            c102["macAddress"].as_str().map(str::to_owned),
-                        )],
+                        vec![crate::network::key(c102), "999".to_owned()],
+                        &[
+                            (
+                                crate::network::key(c102),
+                                c102["clientId"].as_u64(),
+                                crate::devices::name(c102).to_owned(),
+                                c102["macAddress"].as_str().map(str::to_owned),
+                            ),
+                            (
+                                "999".to_owned(),
+                                Some(999),
+                                "Away Tablet".to_owned(),
+                                Some("AA:BB:CC:00:09:99".to_owned()),
+                            ),
+                        ],
                         10e9,
                         true,
                         uplook_core::data_meter::MeterCycle::Daily,
                         uplook_core::device_group::GroupAllowance::Pooled,
-                        None,
-                        Some(sched),
+                        Some(2.0 * 3_600_000.0),
+                        Some(allow_sched),
                         &clients,
                         now,
-                    );
+                    )
+                    .ok();
+                    let _ = uplook_recorder::rules::update_rules(&store_dir, |f| {
+                        if let Some(d) = f.dishes.get_mut(&dish) {
+                            let ck102 = crate::network::key(c102);
+                            let own102 = d.ownership.entry(ck102.clone()).or_default();
+                            own102.client_key = ck102.clone();
+                            own102.client_id = c102["clientId"].as_u64();
+                            own102.label = crate::devices::name(c102).to_owned();
+                            own102.rule_paused = true;
+                            if let Some(g) = &gid {
+                                own102.rule_keys = vec![format!("{g}:{ck102}")];
+                                if let Some(r) = d.rules.iter_mut().find(|r| {
+                                    r.group_id.as_deref() == Some(g) && r.client_key == ck102
+                                }) {
+                                    r.observed_rx = r.anchor_rx + 3.0e9;
+                                    r.observed_tx = r.anchor_tx + 1.2e9;
+                                }
+                            }
+                        }
+                    });
+                    if let Some(c103) = clients.iter().find(|c| c["clientId"].as_u64() == Some(103))
+                    {
+                        let ck103 = crate::network::key(c103);
+                        let _ = uplook_recorder::rules::upsert_device_rule(
+                            &store_dir,
+                            &dish,
+                            Some(&router),
+                            &ck103,
+                            c103["clientId"].as_u64(),
+                            crate::devices::name(c103),
+                            c103["macAddress"].as_str(),
+                            5e9,
+                            true,
+                            uplook_core::data_meter::MeterCycle::Weekly { weekday: 1.0 },
+                            None,
+                            Some(always_block),
+                            true,
+                            0.0,
+                            0.0,
+                            now,
+                        );
+                        let _ = uplook_recorder::rules::update_rules(&store_dir, |f| {
+                            if let Some(d) = f.dishes.get_mut(&dish) {
+                                d.pauses.insert(
+                                    ck103.clone(),
+                                    uplook_core::device_pause::DevicePause {
+                                        client_key: ck103,
+                                        state: uplook_core::device_pause::PauseState::None,
+                                        checked_ms: Some(now),
+                                        attempted: None,
+                                        error: None,
+                                        confirmed_ms: None,
+                                        overridden: Some(true),
+                                    },
+                                );
+                            }
+                        });
+                    }
                 }
                 app.fake_show_rules(false);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                self.save(ctx, "rules_group_list_1080.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                app.fake_edit_first_group();
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             3 => {
-                self.save(ctx, "rules_list_1080.png");
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
-                self.due = Instant::now() + Duration::from_millis(600);
+                self.save(ctx, "rules_group_edit_1080.png");
+                self.due = Instant::now() + Duration::from_millis(500);
             }
             4 => {
-                self.save(ctx, "rules_list_720.png");
-                app.fake_show_rules(true);
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             5 => {
-                self.save(ctx, "rules_form_720.png");
-                self.due = Instant::now() + Duration::from_millis(300);
+                self.save(ctx, "rules_group_edit_720.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            6 => {
+                app.fake_show_rules(false);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            7 => {
+                self.save(ctx, "rules_group_list_720.png");
+                self.due = Instant::now() + Duration::from_millis(500);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

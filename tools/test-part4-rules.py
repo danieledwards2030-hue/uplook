@@ -231,6 +231,123 @@ def run_host_picked_manual_pause():
             srv.wait(timeout=5)
 
 
+def run_real_recorder_starlink_app_unpause():
+    """Item 1: real `uplook --record` with real protobuf replies (field 42 omitted when unblocked)."""
+    assert UPLOOK.exists(), f"missing {UPLOOK}"
+    with tempfile.TemporaryDirectory(prefix="uplook-rec-app-unpause-") as tmp:
+        xdg = Path(tmp)
+        data_dir = xdg / "uplook"
+        data_dir.mkdir(mode=0o700)
+        seed_rule(data_dir, "102", 102, "Porch Lamp", "AA:BB:CC:00:00:02")
+
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "fake-starlink.py"),
+                "--port",
+                "0",
+                "--scenario",
+                "router-writes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            line = srv.stdout.readline()
+            port = int(line.split("PORT=")[1].split()[0])
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(xdg)
+            env["UPLOOK_ACCOUNT_PORT"] = str(port)
+            env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
+            env["HOST_LAN_IP"] = "192.168.1.41"
+
+            # 1) Paused in Starlink app -> recorder sets byHand=true.
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__block/102/1", timeout=5).read()
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            assert rj["dishes"][DISH]["ownership"]["102"]["byHand"] is True, rj
+
+            # 2) Unpaused in Starlink app (protobuf omits field 42!) -> clears byHand & sets overridden=true.
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__block/102/0", timeout=5).read()
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"].get("102", {})
+            stats = get_stats(port)
+            assert own["byHand"] is False, f"byHand did not clear on omitted blocked field: {own}"
+            assert pause.get("overridden") is True, f"expected overridden=True: {pause}"
+            assert stats["getPing1009"] == 0
+            assert stats["routerSetConfig"] == 0, f"expected 0 writes, got {stats['routerSetConfig']}"
+            print(
+                f"pass: real --record starlink-app-byhand-pause-unpause "
+                f"(configReads={stats['routerGetConfig']}, writes={stats['routerSetConfig']}, getPing1009=0)"
+            )
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
+def run_real_recorder_rule_unpause_in_app():
+    """Item 1 & 2: rule pauses 102, user unpauses in Starlink app (omitted blocked field), Uplook clears rulePaused and marks overridden."""
+    assert UPLOOK.exists(), f"missing {UPLOOK}"
+    with tempfile.TemporaryDirectory(prefix="uplook-rec-rule-unpause-") as tmp:
+        xdg = Path(tmp)
+        data_dir = xdg / "uplook"
+        data_dir.mkdir(mode=0o700)
+        seed_rule(data_dir, "102", 102, "Porch Lamp", "AA:BB:CC:00:00:02")
+
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "fake-starlink.py"),
+                "--port",
+                "0",
+                "--scenario",
+                "router-writes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            line = srv.stdout.readline()
+            port = int(line.split("PORT=")[1].split()[0])
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(xdg)
+            env["UPLOOK_ACCOUNT_PORT"] = str(port)
+            env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
+            env["HOST_LAN_IP"] = "192.168.1.41"
+
+            # 1) Rule pauses 102.
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            assert rj["dishes"][DISH]["ownership"]["102"]["rulePaused"] is True, rj
+
+            # 2) User unpauses 102 in Starlink app (protobuf omits field 42!).
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__block/102/0", timeout=5).read()
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"].get("102", {})
+            stats = get_stats(port)
+            assert own["rulePaused"] is False, f"rulePaused did not clear: {own}"
+            assert pause.get("overridden") is True, f"expected overridden=True: {pause}"
+            assert stats["getPing1009"] == 0
+            assert stats["routerSetConfig"] == 1, f"expected 1 write (initial pause only), got {stats['routerSetConfig']}"
+            print(
+                f"pass: real --record rule-paused-then-unpaused-in-app "
+                f"(configReads={stats['routerGetConfig']}, writes={stats['routerSetConfig']}, getPing1009=0)"
+            )
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
 def main():
     # Direct rules engine + fake router cases
     run_case("pause-stops-after-3", "write-refused", expected_writes=3)
@@ -247,9 +364,12 @@ def main():
     run_case("host-picked-disconnected", "router-writes", expected_writes=0)
     run_case("countdown-sleep-offline", "router-writes", expected_writes=1)
     run_case("batch-release-failure", "write-refused-paused", expected_writes=1)
+    run_case("group-controls-and-offline-edit", "router-writes", expected_writes=0)
     run_case("wording-checks", "router-writes", expected_writes=0)
 
     # Real `uplook --record` end-to-end against fake-starlink.py
+    run_real_recorder_starlink_app_unpause()
+    run_real_recorder_rule_unpause_in_app()
     run_real_recorder_case(
         "detected-not-picked-protects-self",
         "router-writes",

@@ -310,6 +310,19 @@ impl App {
         }
     }
 
+    pub fn fake_edit_first_group(&mut self) {
+        if self.fake_mode
+            && let Some((dish, _, _)) = self.fake_router_clients()
+        {
+            if let Some(dir) =
+                std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(std::path::PathBuf::from)
+            {
+                self.network.use_temp_prefs_folder(Some(dir));
+            }
+            self.network.fake_edit_first_group(&dish);
+        }
+    }
+
     pub fn fake_trigger_rename(
         &mut self,
         dish_id: &str,
