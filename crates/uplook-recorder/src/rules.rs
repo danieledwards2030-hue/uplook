@@ -1,7 +1,8 @@
-//! Persistent network rules (data limits, countdowns, schedules), pause ownership
-//! records, retry policy, and shared evaluation/execution used by both the desktop
-//! app and the background recorder.
+//! Persistent network rules (data limits, countdowns, schedules, groups), pause
+//! ownership records, retry policy, and shared evaluation/execution used by both
+//! the desktop app and the background recorder.
 
+use crate::host::{DevicePrefs, detect_host_identity, joined_component};
 use crate::store::Store;
 use crate::{notify, usage};
 use serde::{Deserialize, Serialize};
@@ -11,21 +12,22 @@ use std::fs::{self, File};
 use std::path::Path;
 use uplook_cloud::{
     Account, CloudError, DeviceWriteOutcome, DeviceWriteRequest, LOCK_TIMEOUT, Read,
-    SavedRouterConfigs, WriteHooks, execute_device_write, is_permanently_blocked,
-    write_private_json,
+    SavedRouterConfigs, WriteHooks, execute_device_write, find_missing_configs,
+    is_permanently_blocked, router_config_is_complete, write_private_json,
 };
 use uplook_core::client_rates::usage_key;
 use uplook_core::data_meter::{
     MeterCycle, MeterEvent, MeterReading, MeterRule, MeterRuleTerms, evaluate_meters,
     format_allowance, format_duration,
 };
-use uplook_core::device_group::DeviceGroup;
+use uplook_core::device_group::{DeviceGroup, GroupAllowance, new_group_id, project_group_rules};
 use uplook_core::device_pause::{
     DevicePause, DevicePauses, PauseAction, PauseState, clear_settled_overrides, forget_settled,
     note_pause,
 };
 use uplook_core::host_identity::{HostNetworkIdentity, client_is_host};
-use uplook_core::schedule::Schedule;
+use uplook_core::local_time::wall;
+use uplook_core::schedule::{Schedule, ScheduleMode};
 
 pub const RULES_FILE: &str = "rules.json";
 const RULES_LOCK_FILE: &str = "rules.lock";
@@ -34,7 +36,10 @@ const RULES_LOCK_FILE: &str = "rules.lock";
 pub const MAX_PAUSE_ATTEMPTS: u32 = 3;
 /// Exact user-facing text when pausing stops after 3 failed attempts.
 pub const PAUSE_STOPPED_MESSAGE: &str = "Stopped trying to pause after 3 attempts";
-/// Exact user-facing text for countdown rules.
+/// A dish that hasn't reported in this window is treated as off/quiet (item 9).
+pub const DISH_REPORTED_WITHIN_MS: f64 = 3_600_000.0;
+
+/// Exact user-facing text for countdown rules (item 9).
 pub fn countdown_explanation(duration_ms: f64) -> String {
     format!(
         "Pauses after {}, until you restart it",
@@ -46,8 +51,60 @@ pub fn countdown_explanation(duration_ms: f64) -> String {
 pub const RELEASE_FAST_RETRY_MS: f64 = 5.0 * 60_000.0;
 /// After 3 release failures, keep retrying hourly forever until released.
 pub const RELEASE_SLOW_RETRY_MS: f64 = 60.0 * 60_000.0;
-/// Retry delay for failed pause attempts before giving up at attempt 3.
+/// Retry delay for failed pause attempts and in-doubt reconciles (5 minutes).
 pub const PAUSE_RETRY_MS: f64 = 5.0 * 60_000.0;
+
+const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// Human-readable schedule summary with days, times, and next change (item 15).
+pub fn format_schedule_summary(schedule: &Schedule, now_ms: f64) -> String {
+    let verb = match schedule.mode {
+        ScheduleMode::Block => "Pause",
+        ScheduleMode::Allow => "Allow only",
+    };
+    let windows: Vec<String> = schedule
+        .windows
+        .iter()
+        .map(|w| {
+            let mut days = w.weekdays.clone();
+            days.sort_unstable();
+            days.dedup();
+            let day_str = if days.len() == 7 {
+                "Every day".to_owned()
+            } else if days == [1, 2, 3, 4, 5] {
+                "Mon–Fri".to_owned()
+            } else if days == [0, 6] {
+                "Sat–Sun".to_owned()
+            } else {
+                days.iter()
+                    .filter_map(|d| SHORT_DAYS.get(*d as usize).copied())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let sh = (w.start_minute / 60).clamp(0, 24);
+            let sm = (w.start_minute % 60).clamp(0, 59);
+            let eh = (w.end_minute / 60).clamp(0, 24);
+            let em = (w.end_minute % 60).clamp(0, 59);
+            format!("{day_str} {sh:02}:{sm:02}–{eh:02}:{em:02}")
+        })
+        .collect();
+    let seg = schedule.segment(now_ms as i64);
+    let next_verb = if seg.blocked { "resumes" } else { "pauses" };
+    let next_dt = wall(seg.end_ms);
+    let next_day = format!(
+        "{} {:02}:{:02}",
+        SHORT_DAYS
+            .get(next_dt.weekday().to_sunday_zero_offset() as usize)
+            .copied()
+            .unwrap_or(""),
+        next_dt.hour(),
+        next_dt.minute()
+    );
+    format!(
+        "{verb}: {} · Next: {next_verb} {next_day}",
+        windows.join("; ")
+    )
+}
 
 /// Compute the next release retry timestamp (5m for first 3 tries, then hourly).
 pub fn next_release_retry_ms(now_ms: f64, attempts: u32) -> f64 {
@@ -111,7 +168,8 @@ pub struct PauseOwnership {
     /// Rule keys that currently hold (or were about to pause) this device.
     #[serde(default)]
     pub rule_keys: Vec<String>,
-    /// True if paused manually in Uplook or the Starlink app. Never auto-released.
+    /// True if paused manually in Uplook, the Starlink app, or handed over via "Keep paused".
+    /// Never auto-released.
     #[serde(default)]
     pub by_hand: bool,
     /// True if saved before sending a pause write and not yet confirmed/settled (crash recovery).
@@ -136,7 +194,7 @@ pub struct PauseOwnership {
     /// True when the target device is currently offline/missing from the live client list.
     #[serde(default)]
     pub waiting_reconnect: bool,
-    /// True when a rule tried to release this device and failed — stays "Still paused" until released.
+    /// True when a rule tried to release this device and failed/couldn't confirm — stays "Still paused" until released.
     #[serde(default)]
     pub still_paused: bool,
     /// True when Uplook confirmed this device is currently paused by rules.
@@ -154,7 +212,7 @@ impl PauseOwnership {
     }
 }
 
-/// Optional human-readable metadata per rule (device label, cycle reset description).
+/// Optional human-readable metadata per rule (device label, enabled state).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleMeta {
@@ -167,7 +225,7 @@ pub struct RuleMeta {
     pub enabled: bool,
 }
 
-/// Per-dish rules, groups, ownership state, and host pick synced from DevicePrefs.
+/// Per-dish rules, groups, ownership state, and last known router context.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DishRules {
@@ -189,7 +247,10 @@ pub struct DishRules {
     pub router_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_eval_ms: Option<f64>,
-    /// Last known live clients (for "Will apply when it reconnects" / labels).
+    /// When this dish last reported to Starlink (item 9: skip dishes quiet > 1 hour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reported_ms: Option<f64>,
+    /// Last known live clients (for "Will apply when it reconnects" / labels / offline unpause).
     #[serde(default)]
     pub last_clients: Vec<Value>,
 }
@@ -250,7 +311,7 @@ pub fn save_rules(folder: &Path, rules: &RulesFile) -> Result<(), String> {
     write_private_json(folder, RULES_FILE, rules).map_err(|e| e.to_string())
 }
 
-/// Read-modify-write `rules.json` under the short state lock so app and recorder never clobber each other.
+/// Read-modify-write `rules.json` under the short state lock so app and recorder never clobber each other (item 8).
 pub fn update_rules<R>(folder: &Path, f: impl FnOnce(&mut RulesFile) -> R) -> Result<R, String> {
     let _lock = lock_state(folder);
     let mut file = load_rules(folder);
@@ -259,8 +320,27 @@ pub fn update_rules<R>(folder: &Path, f: impl FnOnce(&mut RulesFile) -> R) -> Re
     Ok(out)
 }
 
-/// Sync the user's "This Mac" pick, manual joins, and main router id into `rules.json`
-/// so the background recorder always respects them (item 6).
+/// Resolve the effective This Mac pick and manual joins for a dish, always reading
+/// `device-prefs.json` directly so existing picks and joins work with zero extra action (item 2).
+pub fn effective_host_context(
+    folder: &Path,
+    dish_id: &str,
+    dish: &DishRules,
+) -> (Option<String>, Vec<(String, String)>) {
+    let prefs = DevicePrefs::load_from(folder).dish(dish_id);
+    let chosen_host = prefs
+        .host_client_key
+        .or_else(|| dish.chosen_host_key.clone());
+    let mut joined = prefs.joined;
+    for pair in &dish.joined {
+        if !joined.contains(pair) {
+            joined.push(pair.clone());
+        }
+    }
+    (chosen_host, joined)
+}
+
+/// Sync the user's "This Mac" pick, manual joins, and main router id into `rules.json`.
 pub fn sync_dish_context(
     folder: &Path,
     dish_id: &str,
@@ -276,6 +356,15 @@ pub fn sync_dish_context(
             dish.router_id = Some(rid.to_owned());
         }
     })
+}
+
+/// Update when a dish last reported to Starlink (used by item 9 to skip quiet dishes).
+pub fn note_dish_reported(folder: &Path, dish_id: &str, reported_ms: f64) {
+    let _ = update_rules(folder, |file| {
+        if let Some(dish) = file.dishes.get_mut(dish_id) {
+            dish.last_reported_ms = Some(reported_ms);
+        }
+    });
 }
 
 /// Record that the user manually paused or unpaused a device in Uplook (item 5).
@@ -307,7 +396,6 @@ pub fn note_manual_pause(
             entry.mac_address = mac_address.map(str::to_owned);
         }
         if paused {
-            // Manual pause in Uplook: never auto-released by rules!
             entry.by_hand = true;
             entry.in_doubt = false;
             entry.rule_paused = false;
@@ -317,8 +405,6 @@ pub fn note_manual_pause(
             entry.last_error = None;
             entry.notified_release_stuck = false;
         } else {
-            // Manual unpause: clears hand flag, rule pause, stuck state, and marks any active
-            // holding rule as overridden so it doesn't immediately re-pause what the user released.
             entry.by_hand = false;
             entry.in_doubt = false;
             entry.rule_paused = false;
@@ -391,9 +477,6 @@ pub fn would_pause_immediately(
 }
 
 /// Return the devices currently paused by rules (item 3).
-/// - If `dish_filter` is `None`: all dishes (used for Sign out & turning off background recording).
-/// - If `dish_filter` is `Some(d)` and `only_if_exclusively_held_by` is `Some(rk)`:
-///   only devices that would be released when deleting rule `rk` (item 5!).
 pub fn paused_by_rules(
     folder: &Path,
     dish_filter: Option<&str>,
@@ -412,7 +495,6 @@ pub fn paused_by_rules(
                 continue;
             }
             if let Some(deleting_rk) = only_if_exclusively_held_by {
-                // Only include this device if deleting this rule leaves NO other rule holding it.
                 let other_holding = dish.rules.iter().any(|r| {
                     r.client_key == *client_key
                         && r.key() != deleting_rk
@@ -504,7 +586,6 @@ pub fn upsert_device_rule(
                 enabled,
             },
         );
-        // Reset pause-stopped state when user edits/saves a rule so they get a fresh attempt.
         if let Some(own) = dish.ownership.get_mut(client_key) {
             own.pause_attempts = 0;
             own.notified_pause_stopped = false;
@@ -512,6 +593,135 @@ pub fn upsert_device_rule(
             own.next_retry_ms = None;
         }
         written
+    })
+}
+
+/// Add or update a device group rule (shared or per-device allowance — item 11).
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_group_rule(
+    folder: &Path,
+    dish_id: &str,
+    router_id: Option<&str>,
+    existing_group_id: Option<&str>,
+    name: &str,
+    member_keys: Vec<String>,
+    member_meta: &[(String, Option<u64>, String, Option<String>)],
+    allocation_bytes: f64,
+    auto_pause: bool,
+    cycle: MeterCycle,
+    mode: GroupAllowance,
+    countdown_ms: Option<f64>,
+    schedule: Option<Schedule>,
+    live_clients: &[Value],
+    now_ms: f64,
+) -> Result<String, String> {
+    update_rules(folder, |file| {
+        let dish = file.dishes.entry(dish_id.to_owned()).or_default();
+        if let Some(rid) = router_id {
+            dish.router_id = Some(rid.to_owned());
+        }
+        let group_id = existing_group_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_group_id(&dish.groups, now_ms as u64));
+        let created_ms = dish
+            .groups
+            .iter()
+            .find(|g| g.group_id == group_id)
+            .map_or(now_ms, |g| g.created_ms);
+        let group = DeviceGroup {
+            group_id: group_id.clone(),
+            name: name.to_owned(),
+            member_keys: member_keys.clone(),
+            allocation_bytes,
+            auto_pause,
+            cycle,
+            mode,
+            countdown_ms,
+            schedule,
+            updated_ms: now_ms,
+            created_ms,
+        };
+        if let Some(slot) = dish.groups.iter_mut().find(|g| g.group_id == group_id) {
+            *slot = group;
+        } else {
+            dish.groups.push(group);
+        }
+        let counters: Vec<MeterReading> = live_clients
+            .iter()
+            .map(|c| MeterReading {
+                client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
+                lifetime_rx: uplook_cloud::number(&c["rxStats"]["bytes"]).unwrap_or(0.0),
+                lifetime_tx: uplook_cloud::number(&c["txStats"]["bytes"]).unwrap_or(0.0),
+            })
+            .collect();
+        dish.rules = project_group_rules(&dish.groups, &dish.rules, &counters, now_ms);
+        for (ck, cid, lbl, mac) in member_meta {
+            let rk = uplook_core::data_meter::rule_key(ck, Some(&group_id));
+            dish.meta.insert(
+                rk,
+                RuleMeta {
+                    label: lbl.clone(),
+                    client_id: *cid,
+                    mac_address: mac.clone(),
+                    enabled: true,
+                },
+            );
+            if let Some(own) = dish.ownership.get_mut(ck) {
+                own.pause_attempts = 0;
+                own.notified_pause_stopped = false;
+                own.last_error = None;
+                own.next_retry_ms = None;
+            }
+        }
+        group_id
+    })
+}
+
+/// Delete a group and its projected member rules.
+/// When `keep_paused` is true, any devices exclusively held by this group are handed over as `by_hand = true` (item 7).
+pub fn delete_group(
+    folder: &Path,
+    dish_id: &str,
+    group_id: &str,
+    keep_paused: bool,
+) -> Result<(), String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        let group_rule_keys: Vec<String> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+            .map(MeterRule::key)
+            .collect();
+        let member_keys: Vec<String> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+            .map(|r| r.client_key.clone())
+            .collect();
+        dish.groups.retain(|g| g.group_id != group_id);
+        dish.rules
+            .retain(|r| r.group_id.as_deref() != Some(group_id));
+        for rk in &group_rule_keys {
+            dish.meta.remove(rk);
+        }
+        for ck in member_keys {
+            let still_held = !holding_rule_keys(&dish.rules, &dish.meta, &ck).is_empty();
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.rule_keys.retain(|k| !group_rule_keys.contains(k));
+                if keep_paused && !still_held && own.is_owned_by_rules() {
+                    own.by_hand = true;
+                    own.rule_paused = false;
+                    own.still_paused = false;
+                    own.in_doubt = false;
+                    own.rule_keys.clear();
+                    own.next_retry_ms = None;
+                }
+            }
+        }
+        forget_settled(&mut dish.pauses, &dish.rules);
     })
 }
 
@@ -587,8 +797,14 @@ pub fn retry_rule_pause(folder: &Path, dish_id: &str, client_key: &str) -> Resul
     })
 }
 
-/// Delete a rule (caller should have already prompted via `paused_by_rules` for item 3).
-pub fn delete_rule(folder: &Path, dish_id: &str, rule_key: &str) -> Result<(), String> {
+/// Delete a rule. When `keep_paused` is true, any device exclusively held by this rule
+/// is handed over as paused by hand (`by_hand = true`) so the recorder will NOT release it (item 7).
+pub fn delete_rule(
+    folder: &Path,
+    dish_id: &str,
+    rule_key: &str,
+    keep_paused: bool,
+) -> Result<(), String> {
     update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return;
@@ -600,35 +816,26 @@ pub fn delete_rule(folder: &Path, dish_id: &str, rule_key: &str) -> Result<(), S
             .map(|r| r.client_key.clone());
         dish.rules.retain(|r| r.key() != rule_key);
         dish.meta.remove(rule_key);
-        if let Some(ck) = removed_ck
-            && let Some(own) = dish.ownership.get_mut(&ck)
-        {
-            own.rule_keys.retain(|k| k != rule_key);
+        if let Some(ck) = removed_ck {
+            let still_held = !holding_rule_keys(&dish.rules, &dish.meta, &ck).is_empty();
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.rule_keys.retain(|k| k != rule_key);
+                if keep_paused && !still_held && own.is_owned_by_rules() {
+                    // Item 7: hand over as paused by hand so the recorder never auto-releases it.
+                    own.by_hand = true;
+                    own.rule_paused = false;
+                    own.still_paused = false;
+                    own.in_doubt = false;
+                    own.rule_keys.clear();
+                    own.next_retry_ms = None;
+                }
+            }
         }
         forget_settled(&mut dish.pauses, &dish.rules);
     })
 }
 
-/// Joined component (transitive closure) for host-device protection.
-fn joined_component(joined: &[(String, String)], seed: &str) -> HashSet<String> {
-    let mut group = HashSet::new();
-    group.insert(seed.to_owned());
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (from, to) in joined {
-            if group.contains(from) && group.insert(to.clone()) {
-                changed = true;
-            }
-            if group.contains(to) && group.insert(from.clone()) {
-                changed = true;
-            }
-        }
-    }
-    group
-}
-
-/// Item 6 host protection check shared by the recorder (and matching manual pause):
+/// Item 6 host protection check shared by the recorder and manual pause:
 /// - If user picked This Mac for this dish, that counts as known even when disconnected.
 /// - Protect the pick, anything auto-detected, and any record joined with either.
 /// - Refuse only when there is no pick AND none is detected.
@@ -673,11 +880,42 @@ pub fn check_host_for_pause(
     Ok(())
 }
 
+/// Returns true if a `clientConfigs` read is complete enough that an absent target entry
+/// genuinely means the device is unblocked (item 3).
+fn list_is_complete_for_release(
+    before: &Value,
+    entries: &[Value],
+    live_clients: &[Value],
+    saved_configs: &SavedRouterConfigs,
+    router_id: &str,
+) -> bool {
+    if !router_config_is_complete(before) {
+        return false;
+    }
+    let raw_present = matches!(before.get("clientConfigs"), Some(Value::Array(_)));
+    if !raw_present {
+        return false;
+    }
+    let previous = saved_configs.get(router_id);
+    if entries.is_empty()
+        && (!previous.is_empty() || live_clients.iter().any(|c| c["blocked"] == true))
+    {
+        return false;
+    }
+    find_missing_configs(entries, live_clients, previous).is_empty()
+}
+
 /// Returns true if any rule on any dish needs local evaluation right now (schedule boundary,
-/// countdown expiry, pending release, retry due, or wake-from-sleep).
+/// countdown expiry, or due retry). Does NOT fire every 15s for `in_doubt` entries (item 6).
 pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
     let file = load_rules(folder);
     for dish in file.dishes.values() {
+        // Item 9: skip dishes that haven't reported in the last hour.
+        if let Some(last) = dish.last_reported_ms
+            && now_ms - last > DISH_REPORTED_WITHIN_MS
+        {
+            continue;
+        }
         for rule in &dish.rules {
             let enabled = dish.meta.get(&rule.key()).is_none_or(|m| m.enabled);
             if !enabled {
@@ -699,9 +937,6 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             {
                 return true;
             }
-            if own.in_doubt {
-                return true;
-            }
         }
     }
     false
@@ -709,7 +944,8 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
 
 /// Evaluate rules for one dish and execute only the router writes actually owed.
 ///
-/// - `fresh_clients`: `Some(clients)` on the 5-minute read (updates data limits & counters),
+/// - `fresh_clients`: `Some(clients)` on the 5-minute read (updates data limits, counters,
+///   clears `by_hand` when unblocked, and reconciles `in_doubt`).
 ///   `None` on the 15-second schedule/countdown/retry check (item 7 — NO extra data polling!).
 /// - `sleep_jumped`: true when waking from sleep (item 8 — evaluates everything immediately).
 #[allow(clippy::too_many_arguments)]
@@ -721,184 +957,229 @@ pub fn evaluate_and_apply_dish(
     router_id: &str,
     fresh_clients: Option<&[Value]>,
     now_ms: f64,
-    auto_host: &HostNetworkIdentity,
+    auto_host_override: Option<&HostNetworkIdentity>,
     sleep_jumped: bool,
 ) {
-    let mut file = load_rules(folder);
-    let Some(dish) = file.dishes.get_mut(dish_id) else {
-        return;
-    };
-    dish.router_id = Some(router_id.to_owned());
-    let readings: Vec<MeterReading> = fresh_clients
-        .into_iter()
-        .flatten()
-        .filter(|c| usage::is_device(c))
-        .filter_map(|c| {
-            let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
-            let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
-            Some(MeterReading {
-                client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
-                lifetime_rx: rx,
-                lifetime_tx: tx,
-            })
+    // Item 8: perform evaluation and state updates under the rules state lock so concurrent
+    // edits made in the app are never clobbered.
+    let (to_reconcile, to_pause, to_release, live_clients_snapshot, reached_notices) =
+        update_rules(folder, |file| {
+            let dish = file.dishes.entry(dish_id.to_owned()).or_default();
+            dish.router_id = Some(router_id.to_owned());
+            let readings: Vec<MeterReading> = fresh_clients
+                .into_iter()
+                .flatten()
+                .filter(|c| usage::is_device(c))
+                .filter_map(|c| {
+                    let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
+                    let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
+                    Some(MeterReading {
+                        client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
+                        lifetime_rx: rx,
+                        lifetime_tx: tx,
+                    })
+                })
+                .collect();
+
+            if let Some(clients) = fresh_clients {
+                dish.last_clients = clients.to_vec();
+            }
+
+            let enabled_keys: HashSet<String> = dish
+                .rules
+                .iter()
+                .filter(|r| dish.meta.get(&r.key()).is_none_or(|m| m.enabled))
+                .map(MeterRule::key)
+                .collect();
+
+            let (updated_rules, transitions) = evaluate_meters(&dish.rules, &readings, now_ms);
+            dish.rules = updated_rules;
+            dish.last_eval_ms = Some(now_ms);
+
+            // Item 4: if a client read shows a hand-paused device is now unblocked, clear `by_hand`
+            // and apply "don't pause again until the next period" (`overridden = Some(true)`).
+            if let Some(clients) = fresh_clients {
+                for client in clients {
+                    let ck = usage_key(client["clientId"].as_u64(), client["macAddress"].as_str());
+                    if client["blocked"] == false
+                        && let Some(own) = dish.ownership.get_mut(&ck)
+                        && own.by_hand
+                    {
+                        own.by_hand = false;
+                        own.rule_paused = false;
+                        own.still_paused = false;
+                        own.in_doubt = false;
+                        own.rule_keys.clear();
+                        let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
+                        if !held.is_empty() {
+                            note_pause(
+                                &mut dish.pauses,
+                                DevicePause {
+                                    client_key: ck.clone(),
+                                    state: PauseState::None,
+                                    checked_ms: Some(now_ms),
+                                    attempted: None,
+                                    error: None,
+                                    confirmed_ms: None,
+                                    overridden: Some(true),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            clear_settled_overrides(&mut dish.pauses, &dish.rules);
+
+            let mut notices: Vec<(String, String, String)> = Vec::new();
+            for tr in &transitions {
+                if tr.kind != MeterEvent::Reached || !enabled_keys.contains(&tr.rule.key()) {
+                    continue;
+                }
+                let label = dish
+                    .meta
+                    .get(&tr.rule.key())
+                    .map(|m| m.label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tr.client_key);
+                let title = if tr.rule.auto_pause {
+                    format!("{label} reached its limit")
+                } else {
+                    format!("{label} reached its limit (notify only)")
+                };
+                let body = if tr.rule.allocation_bytes > 0.0 {
+                    format!(
+                        "Used {} of {}.",
+                        format_allowance(tr.usage_bytes),
+                        format_allowance(tr.rule.allocation_bytes)
+                    )
+                } else if let Some(cd) = tr.rule.countdown_ms {
+                    countdown_explanation(cd)
+                } else {
+                    "Rule triggered.".to_owned()
+                };
+                let key = format!("rule-reached-{dish_id}-{}-{:.0}", tr.rule.key(), tr.at_ms);
+                notices.push((key, title, body));
+            }
+
+            let mut candidate_keys: HashSet<String> = dish
+                .rules
+                .iter()
+                .filter(|r| enabled_keys.contains(&r.key()))
+                .map(|r| r.client_key.clone())
+                .collect();
+            candidate_keys.extend(dish.ownership.keys().cloned());
+
+            let mut to_pause: Vec<(String, Vec<String>)> = Vec::new();
+            let mut to_release: Vec<String> = Vec::new();
+            let mut to_reconcile: Vec<String> = Vec::new();
+
+            for ck in candidate_keys {
+                let holding = holding_rule_keys(&dish.rules, &dish.meta, &ck);
+                let overridden = dish
+                    .pauses
+                    .get(&ck)
+                    .is_some_and(|p| p.overridden == Some(true));
+                let own = dish
+                    .ownership
+                    .entry(ck.clone())
+                    .or_insert_with(|| PauseOwnership {
+                        client_key: ck.clone(),
+                        ..Default::default()
+                    });
+
+                if let Some(meta) = dish
+                    .rules
+                    .iter()
+                    .filter(|r| r.client_key == ck)
+                    .find_map(|r| dish.meta.get(&r.key()))
+                {
+                    if own.label.is_empty() && !meta.label.is_empty() {
+                        own.label = meta.label.clone();
+                    }
+                    if own.client_id.is_none() {
+                        own.client_id = meta.client_id;
+                    }
+                    if own.mac_address.is_none() {
+                        own.mac_address = meta.mac_address.clone();
+                    }
+                }
+
+                // Item 4 & 6: crash recovery. Only reconcile on the 5-minute read or when retry is due
+                // (never every 15 seconds while the router is not answering).
+                if own.in_doubt {
+                    let due = fresh_clients.is_some()
+                        || sleep_jumped
+                        || own.next_retry_ms.is_some_and(|t| now_ms >= t);
+                    if due {
+                        to_reconcile.push(ck.clone());
+                    }
+                    continue;
+                }
+
+                if own.by_hand {
+                    continue;
+                }
+
+                let retry_ready = sleep_jumped || own.next_retry_ms.is_none_or(|t| now_ms >= t);
+
+                if !holding.is_empty() && !overridden {
+                    if own.rule_paused {
+                        own.rule_keys = holding;
+                        own.waiting_reconnect = false;
+                        continue;
+                    }
+                    if own.pause_stopped() {
+                        continue;
+                    }
+                    if retry_ready {
+                        to_pause.push((ck.clone(), holding));
+                    }
+                } else if holding.is_empty() && (own.rule_paused || own.still_paused) {
+                    if retry_ready {
+                        to_release.push(ck.clone());
+                    }
+                } else if holding.is_empty() {
+                    own.rule_keys.clear();
+                    own.waiting_reconnect = false;
+                    own.pause_attempts = 0;
+                    own.notified_pause_stopped = false;
+                }
+            }
+
+            let live_snapshot = fresh_clients
+                .map(<[Value]>::to_vec)
+                .unwrap_or_else(|| dish.last_clients.clone());
+            (to_reconcile, to_pause, to_release, live_snapshot, notices)
         })
-        .collect();
+        .unwrap_or_default();
 
-    if let Some(clients) = fresh_clients {
-        dish.last_clients = clients.to_vec();
-    }
-
-    let enabled_keys: HashSet<String> = dish
-        .rules
-        .iter()
-        .filter(|r| dish.meta.get(&r.key()).is_none_or(|m| m.enabled))
-        .map(MeterRule::key)
-        .collect();
-
-    let (updated_rules, transitions) = evaluate_meters(&dish.rules, &readings, now_ms);
-    dish.rules = updated_rules;
-    dish.last_eval_ms = Some(now_ms);
-
-    // Clear overrides once no rule holds a device anymore.
-    clear_settled_overrides(&mut dish.pauses, &dish.rules);
-
-    // Notify on newly reached limits (for notify-only AND auto-pause rules).
-    for tr in &transitions {
-        if tr.kind != MeterEvent::Reached || !enabled_keys.contains(&tr.rule.key()) {
-            continue;
-        }
-        let label = dish
-            .meta
-            .get(&tr.rule.key())
-            .map(|m| m.label.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&tr.client_key);
-        let title = if tr.rule.auto_pause {
-            format!("{label} reached its limit")
-        } else {
-            format!("{label} reached its limit (notify only)")
-        };
-        let body = if tr.rule.allocation_bytes > 0.0 {
-            format!(
-                "Used {} of {}.",
-                format_allowance(tr.usage_bytes),
-                format_allowance(tr.rule.allocation_bytes)
-            )
-        } else if let Some(cd) = tr.rule.countdown_ms {
-            countdown_explanation(cd)
-        } else {
-            "Rule triggered.".to_owned()
-        };
-        if let Some(store) = store {
-            let key = format!("rule-reached-{dish_id}-{}-{:.0}", tr.rule.key(), tr.at_ms);
-            if store.noted(&key).ok().flatten().is_none() {
-                let _ = store.note(&key, "1");
-                notify::rule_notice(&title, &body);
-            }
-        }
-    }
-
-    // Collect every client_key covered by any enabled rule or existing ownership record.
-    let mut candidate_keys: HashSet<String> = dish
-        .rules
-        .iter()
-        .filter(|r| enabled_keys.contains(&r.key()))
-        .map(|r| r.client_key.clone())
-        .collect();
-    candidate_keys.extend(dish.ownership.keys().cloned());
-
-    // Decide what each device needs now.
-    let mut to_pause: Vec<(String, Vec<String>)> = Vec::new();
-    let mut to_release: Vec<String> = Vec::new();
-    let mut to_reconcile: Vec<String> = Vec::new();
-
-    for ck in candidate_keys {
-        let holding = holding_rule_keys(&dish.rules, &dish.meta, &ck);
-        let overridden = dish
-            .pauses
-            .get(&ck)
-            .is_some_and(|p| p.overridden == Some(true));
-        let own = dish
-            .ownership
-            .entry(ck.clone())
-            .or_insert_with(|| PauseOwnership {
-                client_key: ck.clone(),
-                ..Default::default()
-            });
-
-        // Fill in label / client_id / mac from rule metadata if missing.
-        if let Some(meta) = dish
-            .rules
-            .iter()
-            .filter(|r| r.client_key == ck)
-            .find_map(|r| dish.meta.get(&r.key()))
+    for (key, title, body) in reached_notices {
+        if let Some(store) = store
+            && store.noted(&key).ok().flatten().is_none()
         {
-            if own.label.is_empty() && !meta.label.is_empty() {
-                own.label = meta.label.clone();
-            }
-            if own.client_id.is_none() {
-                own.client_id = meta.client_id;
-            }
-            if own.mac_address.is_none() {
-                own.mac_address = meta.mac_address.clone();
-            }
-        }
-
-        // Item 4: crash recovery — ownership was saved before sending, confirm real router state first.
-        if own.in_doubt {
-            to_reconcile.push(ck.clone());
-            continue;
-        }
-
-        // Check if blocked by hand (never auto-release — item 5).
-        if own.by_hand {
-            continue;
-        }
-
-        let retry_ready = sleep_jumped || own.next_retry_ms.is_none_or(|t| now_ms >= t);
-
-        if !holding.is_empty() && !overridden {
-            // Update rule_keys so overlapping rules are tracked accurately (item 5).
-            if own.rule_paused {
-                own.rule_keys = holding;
-                own.waiting_reconnect = false;
-                continue;
-            }
-            if own.pause_stopped() {
-                // Item 1: stopped trying to pause after 3 attempts.
-                continue;
-            }
-            if retry_ready {
-                to_pause.push((ck.clone(), holding));
-            }
-        } else if holding.is_empty() && (own.rule_paused || own.still_paused) {
-            // Item 5: only release when ZERO rules hold this device!
-            // Item 1: NEVER give up releasing — retry every 5m x 3, then hourly forever!
-            if retry_ready {
-                to_release.push(ck.clone());
-            }
-        } else if holding.is_empty() {
-            own.rule_keys.clear();
-            own.waiting_reconnect = false;
-            own.pause_attempts = 0;
-            own.notified_pause_stopped = false;
+            let _ = store.note(&key, "1");
+            notify::rule_notice(&title, &body);
         }
     }
 
-    let chosen_host = dish.chosen_host_key.clone();
-    let joined = dish.joined.clone();
-    let live_clients_snapshot = fresh_clients
-        .map(<[Value]>::to_vec)
-        .unwrap_or_else(|| dish.last_clients.clone());
-    // Persist evaluation updates before talking to the router.
-    let _ = save_rules(folder, &file);
+    let mut saved_configs = SavedRouterConfigs::load(Some(folder.to_path_buf()));
 
-    // 1. Crash recovery (`in_doubt` entries): read real router config first to see what actually happened.
+    // 1. Crash recovery (`in_doubt` entries): read real router config first.
+    // Item 3: if target entry is absent AND the list is missing/empty/shortened, treat state as UNKNOWN.
     if !to_reconcile.is_empty() {
-        let cfg_res = account.router_config(router_id);
-        match cfg_res {
+        match account.router_config(router_id) {
             Ok(cfg) => {
+                saved_configs.reload();
                 let entries = cfg["clientConfigs"].as_array().cloned().unwrap_or_default();
+                let complete = list_is_complete_for_release(
+                    &cfg,
+                    &entries,
+                    &live_clients_snapshot,
+                    &saved_configs,
+                    router_id,
+                );
+                let mut notify_stuck: Vec<String> = Vec::new();
                 let _ = update_rules(folder, |f| {
                     let Some(d) = f.dishes.get_mut(dish_id) else {
                         return;
@@ -914,40 +1195,100 @@ pub fn evaluate_and_apply_dish(
                                             .is_some_and(|em| em.eq_ignore_ascii_case(m))
                                     })
                             });
-                            let blocked = entry.is_some_and(is_permanently_blocked);
-                            own.in_doubt = false;
-                            if blocked {
-                                own.rule_paused = true;
-                                own.still_paused = false;
-                                note_pause(
-                                    &mut d.pauses,
-                                    DevicePause {
-                                        client_key: ck.clone(),
-                                        state: PauseState::Applied,
-                                        checked_ms: Some(now_ms),
-                                        attempted: Some(PauseAction::Pause),
-                                        error: None,
-                                        confirmed_ms: Some(now_ms),
-                                        overridden: None,
-                                    },
-                                );
-                            } else {
-                                own.rule_paused = false;
-                                own.rule_keys.clear();
-                                d.pauses.shift_remove(ck);
+                            match entry {
+                                Some(e) if is_permanently_blocked(e) => {
+                                    own.in_doubt = false;
+                                    own.rule_paused = true;
+                                    own.still_paused = false;
+                                    own.next_retry_ms = None;
+                                    note_pause(
+                                        &mut d.pauses,
+                                        DevicePause {
+                                            client_key: ck.clone(),
+                                            state: PauseState::Applied,
+                                            checked_ms: Some(now_ms),
+                                            attempted: Some(PauseAction::Pause),
+                                            error: None,
+                                            confirmed_ms: Some(now_ms),
+                                            overridden: None,
+                                        },
+                                    );
+                                }
+                                Some(_) => {
+                                    own.in_doubt = false;
+                                    own.rule_paused = false;
+                                    own.still_paused = false;
+                                    own.rule_keys.clear();
+                                    own.next_retry_ms = None;
+                                    d.pauses.shift_remove(ck);
+                                }
+                                None if complete => {
+                                    own.in_doubt = false;
+                                    own.rule_paused = false;
+                                    own.still_paused = false;
+                                    own.rule_keys.clear();
+                                    own.next_retry_ms = None;
+                                    d.pauses.shift_remove(ck);
+                                }
+                                None => {
+                                    // Item 3: missing/empty/shortened list -> UNKNOWN, NOT "released"!
+                                    own.still_paused = true;
+                                    own.release_attempts = own.release_attempts.saturating_add(1);
+                                    own.last_attempt_ms = Some(now_ms);
+                                    own.next_retry_ms =
+                                        Some(next_release_retry_ms(now_ms, own.release_attempts));
+                                    own.last_error = Some(
+                                        "Router's device list was incomplete, so Uplook couldn't confirm whether this device is still paused."
+                                            .into(),
+                                    );
+                                    if !own.notified_release_stuck {
+                                        own.notified_release_stuck = true;
+                                        notify_stuck.push(if own.label.is_empty() {
+                                            ck.clone()
+                                        } else {
+                                            own.label.clone()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                for lbl in notify_stuck {
+                    notify::rule_notice(
+                        &format!("{lbl} may still be paused"),
+                        "Router's device list was incomplete. Uplook will check again automatically.",
+                    );
+                }
+            }
+            Err(err) if is_unreachable_error(&err) => {
+                // Item 2 & 6: unreachable dish does NOT count as failure and waits 5m (not 15s!).
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        for ck in &to_reconcile {
+                            if let Some(own) = d.ownership.get_mut(ck) {
+                                own.last_attempt_ms = Some(now_ms);
+                                own.next_retry_ms = Some(now_ms + PAUSE_RETRY_MS);
                             }
                         }
                     }
                 });
             }
-            Err(err) if is_unreachable_error(&err) => {
-                // Unreachable dish: keep in_doubt and try again later without counting as failure.
+            Err(_) => {
+                // Item 6: wait 5m before checking again instead of polling every 15s.
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        for ck in &to_reconcile {
+                            if let Some(own) = d.ownership.get_mut(ck) {
+                                own.last_attempt_ms = Some(now_ms);
+                                own.next_retry_ms = Some(now_ms + PAUSE_RETRY_MS);
+                            }
+                        }
+                    }
+                });
             }
-            Err(_) => {}
         }
     }
-
-    let mut saved_configs = SavedRouterConfigs::load(Some(folder.to_path_buf()));
 
     // 2. Execute owed pauses (saves "about to pause" BEFORE sending — item 4!).
     for (ck, holding) in to_pause {
@@ -955,7 +1296,6 @@ pub fn evaluate_and_apply_dish(
             .iter()
             .find(|c| usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()) == ck);
         let Some(client) = client else {
-            // Item 13: device is offline -> "Will apply when it reconnects".
             let _ = update_rules(folder, |f| {
                 if let Some(own) = f
                     .dishes
@@ -970,7 +1310,7 @@ pub fn evaluate_and_apply_dish(
         let Some(client_id) = client["clientId"].as_u64() else {
             continue;
         };
-        // Check if already blocked by hand in the Starlink app (item 5: never claim ownership of it!).
+        // Already blocked by hand in the Starlink app (item 5: never claim ownership!).
         if client["blocked"] == true {
             let owned = load_rules(folder)
                 .dishes
@@ -1010,9 +1350,7 @@ pub fn evaluate_and_apply_dish(
             holding: &'a [String],
             live_clients: &'a [Value],
             target: &'a Value,
-            chosen_host: Option<&'a str>,
-            joined: &'a [(String, String)],
-            auto_host: &'a HostNetworkIdentity,
+            auto_host_override: Option<&'a HostNetworkIdentity>,
             now_ms: f64,
         }
 
@@ -1022,14 +1360,27 @@ pub fn evaluate_and_apply_dish(
             }
 
             fn check_host(&self, config_entry: Option<&Value>) -> Result<(), String> {
+                // Items 1 & 2: detect fresh host identity right before every pause and
+                // read existing This Mac pick + joins directly from device-prefs.json!
+                let fresh_host = self
+                    .auto_host_override
+                    .cloned()
+                    .unwrap_or_else(detect_host_identity);
+                let dish_rules = load_rules(self.folder)
+                    .dishes
+                    .get(self.dish_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let (chosen_host, joined) =
+                    effective_host_context(self.folder, self.dish_id, &dish_rules);
                 check_host_for_pause(
                     self.live_clients,
                     self.target,
                     self.client_key,
                     config_entry,
-                    self.chosen_host,
-                    self.joined,
-                    self.auto_host,
+                    chosen_host.as_deref(),
+                    &joined,
+                    &fresh_host,
                 )
             }
 
@@ -1090,9 +1441,7 @@ pub fn evaluate_and_apply_dish(
             holding: &holding,
             live_clients: &live_clients_snapshot,
             target: client,
-            chosen_host: chosen_host.as_deref(),
-            joined: &joined,
-            auto_host,
+            auto_host_override,
             now_ms,
         };
         let outcome = execute_device_write(account, &mut saved_configs, &req, &mut hooks);
@@ -1126,6 +1475,11 @@ pub fn evaluate_and_apply_dish(
                         );
                     }
                 });
+                // Item 10: notify on every pause (including schedule pauses)!
+                notify::rule_notice(
+                    &format!("{label} paused"),
+                    "A network rule paused this device.",
+                );
             }
             ref other if is_unreachable_outcome(other) => {
                 // Item 2: unreachable dish does NOT count as a failed try!
@@ -1189,7 +1543,7 @@ pub fn evaluate_and_apply_dish(
     }
 
     // 3. Execute owed releases (item 1: NEVER stops retrying! 5m x 3, then hourly forever!
-    // Always reads real state first!).
+    // Item 3: missing/empty/shortened list is UNKNOWN, NOT "already released"!).
     for ck in to_release {
         let own = load_rules(folder)
             .dishes
@@ -1206,7 +1560,6 @@ pub fn evaluate_and_apply_dish(
             own.label.clone()
         };
 
-        // Always read real router state first before releasing (item 1).
         let before = match account.router_config(router_id) {
             Ok(cfg) => cfg,
             Err(err) if is_unreachable_error(&err) => {
@@ -1252,31 +1605,94 @@ pub fn evaluate_and_apply_dish(
             }
         };
 
+        saved_configs.reload();
         let entries = before["clientConfigs"]
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let complete = list_is_complete_for_release(
+            &before,
+            &entries,
+            &live_clients_snapshot,
+            &saved_configs,
+            router_id,
+        );
         let entry = entries
             .iter()
             .find(|e| e["clientId"].as_u64() == Some(client_id));
-        if entry.is_none_or(|e| !is_permanently_blocked(e)) {
-            // Already unblocked on the router! Mark released cleanly with zero extra writes.
-            let _ = update_rules(folder, |f| {
-                if let Some(d) = f.dishes.get_mut(dish_id) {
-                    if let Some(o) = d.ownership.get_mut(&ck) {
-                        o.rule_paused = false;
-                        o.still_paused = false;
-                        o.in_doubt = false;
-                        o.rule_keys.clear();
-                        o.release_attempts = 0;
-                        o.next_retry_ms = None;
-                        o.last_error = None;
-                        o.notified_release_stuck = false;
+
+        match entry {
+            Some(e) if !is_permanently_blocked(e) => {
+                // Router explicitly shows entry without pause -> released cleanly!
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        if let Some(o) = d.ownership.get_mut(&ck) {
+                            o.rule_paused = false;
+                            o.still_paused = false;
+                            o.in_doubt = false;
+                            o.rule_keys.clear();
+                            o.release_attempts = 0;
+                            o.next_retry_ms = None;
+                            o.last_error = None;
+                            o.notified_release_stuck = false;
+                        }
+                        d.pauses.shift_remove(&ck);
                     }
-                    d.pauses.shift_remove(&ck);
+                });
+                continue;
+            }
+            None if complete => {
+                // Complete list without an entry for this device -> genuinely unblocked!
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        if let Some(o) = d.ownership.get_mut(&ck) {
+                            o.rule_paused = false;
+                            o.still_paused = false;
+                            o.in_doubt = false;
+                            o.rule_keys.clear();
+                            o.release_attempts = 0;
+                            o.next_retry_ms = None;
+                            o.last_error = None;
+                            o.notified_release_stuck = false;
+                        }
+                        d.pauses.shift_remove(&ck);
+                    }
+                });
+                continue;
+            }
+            None => {
+                // Item 3: missing/empty/shortened list -> UNKNOWN state! Keep "Still paused",
+                // retry on release schedule, notify once, send NO blind write.
+                let mut should_notify = false;
+                let _ = update_rules(folder, |f| {
+                    if let Some(o) = f
+                        .dishes
+                        .get_mut(dish_id)
+                        .and_then(|d| d.ownership.get_mut(&ck))
+                    {
+                        o.release_attempts = o.release_attempts.saturating_add(1);
+                        o.still_paused = true;
+                        o.last_attempt_ms = Some(now_ms);
+                        o.next_retry_ms = Some(next_release_retry_ms(now_ms, o.release_attempts));
+                        o.last_error = Some(
+                            "The router's device list was missing or incomplete, so Uplook couldn't confirm release."
+                                .into(),
+                        );
+                        if !o.notified_release_stuck {
+                            o.notified_release_stuck = true;
+                            should_notify = true;
+                        }
+                    }
+                });
+                if should_notify {
+                    notify::rule_notice(
+                        &format!("{label} is still paused"),
+                        "The router's device list was missing or incomplete. Uplook will keep trying — or tap Unpause in Network.",
+                    );
                 }
-            });
-            continue;
+                continue;
+            }
+            Some(_) => {}
         }
 
         let live_stub = live_clients_snapshot
@@ -1327,9 +1743,13 @@ pub fn evaluate_and_apply_dish(
                         d.pauses.shift_remove(&ck);
                     }
                 });
+                // Item 10: notify on every release!
+                notify::rule_notice(
+                    &format!("{label} unpaused"),
+                    "No rule holds this device anymore.",
+                );
             }
             ref other if is_unreachable_outcome(other) => {
-                // Item 2: unreachable dish does NOT count as a failed try!
                 let _ = update_rules(folder, |f| {
                     if let Some(o) = f
                         .dishes
@@ -1476,8 +1896,9 @@ pub fn release_devices_now(
     result
 }
 
-/// Evaluate all dishes' schedules/countdowns/retries in the background recorder's 15s tick.
+/// Evaluate all active dishes' schedules/countdowns/retries in the background recorder's 15s tick.
 /// Only talks to the router when a rule actually needs to pause, release, or retry (items 7 & 8).
+/// Never talks to dishes that haven't reported in the last hour (item 9).
 pub fn tick_all_dishes(
     account: &mut Account,
     store: &Store,
@@ -1492,12 +1913,16 @@ pub fn tick_all_dishes(
     let targets: Vec<(String, String)> = file
         .dishes
         .iter()
+        .filter(|(_, dish)| {
+            // Item 9: skip dishes quiet for > 1 hour.
+            dish.last_reported_ms
+                .is_none_or(|last| now_ms - last <= DISH_REPORTED_WITHIN_MS)
+        })
         .filter_map(|(dish_id, dish)| Some((dish_id.clone(), dish.router_id.clone()?)))
         .collect();
     if targets.is_empty() {
         return;
     }
-    let auto_host = HostNetworkIdentity::default();
     for (dish_id, router_id) in targets {
         evaluate_and_apply_dish(
             account,
@@ -1507,7 +1932,7 @@ pub fn tick_all_dishes(
             &router_id,
             None,
             now_ms,
-            &auto_host,
+            None,
             sleep_jumped,
         );
     }

@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime};
 use uplook_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, main_router, vault};
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, DISH_UNREACHABLE};
 use uplook_core::alert_engine::{AlertEngine, AlertObservation, DishReading, SystemReading};
-use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
     EventKind, OutageEvent, RouterReadings, TelemetryAccumulator, decode_history_window,
@@ -139,11 +138,28 @@ pub fn run() -> Result<u8, String> {
     let Some(_claim) = claim_patiently(&folder) else {
         return Ok(0);
     };
+    let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
+    let mut held = HashMap::new();
+    // Strictly local fake-Starlink test hook (never hits real Starlink or system keychain).
+    if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1")
+        && let Ok(Ok(port)) = std::env::var(STAND_IN_PORT).map(|p| p.parse::<u16>())
+    {
+        let session = Session::new(vec![("Starlink.Com.Sso".into(), "fake-local".into())]);
+        let mut fake = Account::against_local(session, port);
+        let outcome = read(&mut fake, &mut store, &folder, &mut held);
+        let problem = outcome
+            .as_ref()
+            .err()
+            .map_or(String::new(), Problem::to_string);
+        let _ = store.note(PROBLEM, &problem);
+        if outcome.is_ok() {
+            let _ = store.note(LAST_READ, &now_ms().to_string());
+        }
+        return Ok(u8::from(outcome.is_err()));
+    }
     let app = std::env::current_exe().map_err(|error| error.to_string())?;
     let started_as = built_at(&app);
-    let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
     let mut recorder = None;
-    let mut held = HashMap::new();
     let mut next_ms = Report::read(&store)
         .last_read_ms
         .map_or(0.0, |last| last + READ_EVERY_MS);
@@ -215,6 +231,9 @@ fn read(
 ) -> Result<(), Problem> {
     let now = now_ms();
     let mut dishes = account.devices()?;
+    for device in dishes.iter().filter(|d| d.kind == DeviceKind::Dish) {
+        rules::note_dish_reported(folder, &device.id, device.reported_ms);
+    }
     dishes.retain(|device| {
         device.kind == DeviceKind::Dish && now - device.reported_ms < REPORTED_WITHIN_MS
     });
@@ -318,7 +337,7 @@ fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut 
         if let Err(error) = usage::count(store, dish, clients, now) {
             let _ = store.note("device totals problem", &error);
         }
-        // Data limits stay on the 5-minute read (item 7).
+        // Data limits stay on the 5-minute read (item 7). Fresh host detection happens right before every pause (item 1).
         rules::evaluate_and_apply_dish(
             account,
             Some(store),
@@ -327,7 +346,7 @@ fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut 
             &router_id,
             Some(clients),
             now,
-            &HostNetworkIdentity::default(),
+            None,
             false,
         );
     }

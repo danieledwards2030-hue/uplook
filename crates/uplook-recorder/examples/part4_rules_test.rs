@@ -7,11 +7,12 @@ use uplook_cloud::{Account, Session};
 use uplook_core::data_meter::{MeterCycle, MeterRuleTerms};
 use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
+use uplook_recorder::host::DevicePrefs;
 use uplook_recorder::rules::{
-    MAX_PAUSE_ATTEMPTS, PAUSE_STOPPED_MESSAGE, RELEASE_FAST_RETRY_MS, RELEASE_SLOW_RETRY_MS,
-    check_host_for_pause, countdown_explanation, evaluate_and_apply_dish, load_rules,
-    note_manual_pause, paused_by_rules, release_devices_now, set_rule_enabled, update_rules,
-    upsert_device_rule, would_pause_immediately,
+    MAX_PAUSE_ATTEMPTS, PAUSE_RETRY_MS, PAUSE_STOPPED_MESSAGE, RELEASE_FAST_RETRY_MS,
+    RELEASE_SLOW_RETRY_MS, any_rule_due, check_host_for_pause, countdown_explanation, delete_rule,
+    evaluate_and_apply_dish, load_rules, note_manual_pause, paused_by_rules, release_devices_now,
+    set_rule_enabled, update_rules, upsert_device_rule, would_pause_immediately,
 };
 
 const DISH: &str = "ut00000000-00000000-00000000";
@@ -113,7 +114,7 @@ fn main() {
                     ROUTER,
                     Some(&clients),
                     now,
-                    &host,
+                    Some(&host),
                     false,
                 );
             }
@@ -138,7 +139,6 @@ fn main() {
                 own.rule_keys = vec!["device:102".into()];
             })
             .unwrap();
-            // First 3 attempts must schedule 5m retry; 4th must schedule 60m retry.
             let mut now = t0;
             for attempt in 1..=4u32 {
                 evaluate_and_apply_dish(
@@ -149,7 +149,7 @@ fn main() {
                     ROUTER,
                     Some(&clients),
                     now,
-                    &host,
+                    Some(&host),
                     false,
                 );
                 let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
@@ -191,13 +191,53 @@ fn main() {
                 ROUTER,
                 Some(&clients),
                 t0,
-                &host,
+                Some(&host),
                 false,
             );
             let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
             assert!(!own.rule_paused && !own.still_paused);
             assert_eq!(own.release_attempts, 0);
             println!("pass: release-reads-real-state-first");
+        }
+        "missing-list-during-release" => {
+            // Item 3: missing/empty clientConfigs must NOT mark a rule-paused device as released!
+            update_rules(&folder, |f| {
+                let d = f.dishes.entry(DISH.into()).or_default();
+                d.router_id = Some(ROUTER.into());
+                d.last_clients = clients.clone();
+                let own = d.ownership.entry("102".into()).or_default();
+                own.client_key = "102".into();
+                own.client_id = Some(102);
+                own.label = "Porch Lamp".into();
+                own.rule_paused = true;
+            })
+            .unwrap();
+            // Seed a saved config so empty list is definitely incomplete.
+            let mut saved = uplook_cloud::SavedRouterConfigs::load(Some(folder.clone()));
+            saved.update(
+                ROUTER,
+                &[json!({"clientId": 102, "macAddress": "AA:BB:CC:00:00:02", "givenName": "Porch Lamp"})],
+                false,
+            );
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&clients),
+                t0,
+                Some(&host),
+                false,
+            );
+            let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
+            assert!(
+                own.still_paused && own.rule_paused,
+                "missing/empty list must keep Still paused"
+            );
+            assert_eq!(own.release_attempts, 1);
+            assert!(own.notified_release_stuck);
+            println!("pass: missing-list-during-release");
         }
         "unreachable-no-count" => {
             upsert_device_rule(
@@ -227,7 +267,7 @@ fn main() {
                 ROUTER,
                 Some(&clients),
                 t0,
-                &host,
+                Some(&host),
                 false,
             );
             let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
@@ -235,7 +275,6 @@ fn main() {
                 own.pause_attempts, 0,
                 "unreachable must not count as failed pause"
             );
-            // Also verify unreachable does not count as failed release.
             update_rules(&folder, |f| {
                 let d = f.dishes.entry(DISH.into()).or_default();
                 d.rules.clear();
@@ -253,7 +292,7 @@ fn main() {
                 ROUTER,
                 Some(&clients),
                 t0 + 600_000.0,
-                &host,
+                Some(&host),
                 false,
             );
             let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
@@ -263,8 +302,45 @@ fn main() {
             );
             println!("pass: unreachable-no-count");
         }
+        "in-doubt-backoff-5m" => {
+            // Item 6: while in_doubt and router is offline, recorder must NOT poll wifiGetConfig every 15s!
+            update_rules(&folder, |f| {
+                let d = f.dishes.entry(DISH.into()).or_default();
+                d.router_id = Some(ROUTER.into());
+                d.last_clients = clients.clone();
+                let o = d.ownership.entry("102".into()).or_default();
+                o.client_key = "102".into();
+                o.client_id = Some(102);
+                o.label = "Porch Lamp".into();
+                o.in_doubt = true;
+            })
+            .unwrap();
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&clients),
+                t0,
+                Some(&host),
+                false,
+            );
+            let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
+            assert!(own.in_doubt);
+            assert!(own.next_retry_ms.is_some());
+            assert!(
+                (own.next_retry_ms.unwrap() - (t0 + PAUSE_RETRY_MS)).abs() < 1.0,
+                "must schedule 5m backoff"
+            );
+            // 15 seconds later, any_rule_due MUST be false!
+            assert!(
+                !any_rule_due(&folder, t0 + 15_000.0),
+                "must NOT poll wifiGetConfig every 15s while in_doubt"
+            );
+            println!("pass: in-doubt-backoff-5m");
+        }
         "crash-recovery" => {
-            // Simulate crash right after saving in_doubt=true before send.
             update_rules(&folder, |f| {
                 let d = f.dishes.entry(DISH.into()).or_default();
                 d.router_id = Some(ROUTER.into());
@@ -278,7 +354,6 @@ fn main() {
                 o.rule_keys = vec!["device:102".into()];
             })
             .unwrap();
-            // Router currently has 102 unblocked, so reconcile clears in_doubt & rule_paused.
             evaluate_and_apply_dish(
                 &mut account,
                 None,
@@ -287,7 +362,7 @@ fn main() {
                 ROUTER,
                 Some(&clients),
                 t0,
-                &host,
+                Some(&host),
                 false,
             );
             let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
@@ -295,8 +370,120 @@ fn main() {
             assert!(!own.rule_paused);
             println!("pass: crash-recovery");
         }
+        "starlink-app-pause-unpause" => {
+            // Item 4: blocked in Starlink app -> sets by_hand; when unblocked -> clears by_hand + sets overridden!
+            upsert_device_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                "102",
+                Some(102),
+                "Porch Lamp",
+                Some("aa:bb:cc:00:01:02"),
+                0.0,
+                true,
+                MeterCycle::Daily,
+                None,
+                Some(always_block_schedule()),
+                true,
+                0.0,
+                0.0,
+                t0,
+            )
+            .unwrap();
+            let mut blocked_clients = clients.clone();
+            blocked_clients[1]["blocked"] = json!(true);
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&blocked_clients),
+                t0,
+                Some(&host),
+                false,
+            );
+            assert!(load_rules(&folder).dishes[DISH].ownership["102"].by_hand);
+
+            // User unpauses in Starlink app -> client read shows blocked: false.
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&clients),
+                t0 + 300_000.0,
+                Some(&host),
+                false,
+            );
+            let dish = load_rules(&folder).dishes[DISH].clone();
+            assert!(
+                !dish.ownership["102"].by_hand,
+                "by_hand must clear once unblocked"
+            );
+            assert_eq!(
+                dish.pauses.get("102").and_then(|p| p.overridden),
+                Some(true),
+                "must not re-pause until next period"
+            );
+            println!("pass: starlink-app-pause-unpause");
+        }
+        "keep-paused-handover" => {
+            // Item 7: "Keep paused and delete" hands device over as by_hand so recorder never releases it!
+            upsert_device_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                "102",
+                Some(102),
+                "Porch Lamp",
+                Some("aa:bb:cc:00:01:02"),
+                0.0,
+                true,
+                MeterCycle::Daily,
+                None,
+                Some(always_block_schedule()),
+                true,
+                0.0,
+                0.0,
+                t0,
+            )
+            .unwrap();
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&clients),
+                t0,
+                Some(&host),
+                false,
+            );
+            assert!(load_rules(&folder).dishes[DISH].ownership["102"].rule_paused);
+            delete_rule(&folder, DISH, "device:102", true).unwrap();
+            let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
+            assert!(own.by_hand, "Keep paused must hand over as by_hand");
+            assert!(!own.rule_paused);
+            let mut blocked_clients = clients.clone();
+            blocked_clients[1]["blocked"] = json!(true);
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&blocked_clients),
+                t0 + 60_000.0,
+                Some(&host),
+                false,
+            );
+            assert!(load_rules(&folder).dishes[DISH].ownership["102"].by_hand);
+            println!("pass: keep-paused-handover");
+        }
         "overlap-and-hand-pause" => {
-            // Add two overlapping rules covering 102 (one device rule + one group rule).
             upsert_device_rule(
                 &folder,
                 DISH,
@@ -345,7 +532,6 @@ fn main() {
                 d.rules.push(g_rule);
             })
             .unwrap();
-            // First eval pauses 102 under BOTH rules.
             evaluate_and_apply_dish(
                 &mut account,
                 None,
@@ -354,21 +540,14 @@ fn main() {
                 ROUTER,
                 Some(&clients),
                 t0,
-                &host,
+                Some(&host),
                 false,
             );
             let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
             assert!(own.rule_paused);
             assert_eq!(own.rule_keys.len(), 2);
+            assert!(paused_by_rules(&folder, Some(DISH), Some("device:102")).is_empty());
 
-            // Deleting device rule while group rule still holds it must NOT offer to release 102.
-            let only_this = paused_by_rules(&folder, Some(DISH), Some("device:102"));
-            assert!(
-                only_this.is_empty(),
-                "must not release while group rule still holds it"
-            );
-
-            // Disable device rule -> 102 must STAY paused because group-1 still holds it!
             set_rule_enabled(&folder, DISH, "device:102", false).unwrap();
             evaluate_and_apply_dish(
                 &mut account,
@@ -378,12 +557,11 @@ fn main() {
                 ROUTER,
                 None,
                 t0 + 60_000.0,
-                &host,
+                Some(&host),
                 false,
             );
             assert!(load_rules(&folder).dishes[DISH].ownership["102"].rule_paused);
 
-            // Disable second rule -> NOW 102 is released!
             set_rule_enabled(&folder, DISH, "group-1:102", false).unwrap();
             evaluate_and_apply_dish(
                 &mut account,
@@ -393,12 +571,11 @@ fn main() {
                 ROUTER,
                 None,
                 t0 + 120_000.0,
-                &host,
+                Some(&host),
                 false,
             );
             assert!(!load_rules(&folder).dishes[DISH].ownership["102"].rule_paused);
 
-            // Manual pause in Uplook must never be auto-released.
             note_manual_pause(
                 &folder,
                 DISH,
@@ -413,14 +590,54 @@ fn main() {
             assert!(paused_by_rules(&folder, None, None).is_empty());
             println!("pass: overlap-and-hand-pause");
         }
+        "prefs-pick-before-update" => {
+            // Item 2: pick saved ONLY in device-prefs.json (NOT in rules.json!) must still protect 102!
+            let mut prefs = DevicePrefs::default();
+            prefs.set_host(DISH, Some("102".into()));
+            prefs.save(Some(&folder));
+            upsert_device_rule(
+                &folder,
+                DISH,
+                Some(ROUTER),
+                "102",
+                Some(102),
+                "Porch Lamp",
+                Some("aa:bb:cc:00:01:02"),
+                0.0,
+                true,
+                MeterCycle::Daily,
+                None,
+                Some(always_block_schedule()),
+                true,
+                0.0,
+                0.0,
+                t0,
+            )
+            .unwrap();
+            evaluate_and_apply_dish(
+                &mut account,
+                None,
+                &folder,
+                DISH,
+                ROUTER,
+                Some(&clients),
+                t0,
+                None,
+                false,
+            );
+            let own = load_rules(&folder).dishes[DISH].ownership["102"].clone();
+            assert!(
+                !own.rule_paused,
+                "pick from device-prefs.json must protect 102"
+            );
+            println!("pass: prefs-pick-before-update");
+        }
         "host-picked-disconnected" => {
             let empty_host = HostNetworkIdentity::default();
-            // No pick, none detected -> MUST refuse.
             assert!(
                 check_host_for_pause(&clients, &clients[1], "102", None, None, &[], &empty_host)
                     .is_err()
             );
-            // Picked host NOT connected to dish -> MUST allow pausing 102.
             assert!(
                 check_host_for_pause(
                     &clients,
@@ -433,7 +650,6 @@ fn main() {
                 )
                 .is_ok()
             );
-            // Target matches pick -> MUST refuse.
             assert!(
                 check_host_for_pause(
                     &clients,
@@ -446,7 +662,6 @@ fn main() {
                 )
                 .is_err()
             );
-            // Target matches auto-detected even when pick is something else -> MUST refuse.
             assert!(
                 check_host_for_pause(
                     &clients,
@@ -462,7 +677,6 @@ fn main() {
             println!("pass: host-picked-disconnected");
         }
         "countdown-sleep-offline" => {
-            // Countdown of 60m on 102.
             upsert_device_rule(
                 &folder,
                 DISH,
@@ -482,12 +696,10 @@ fn main() {
                 t0,
             )
             .unwrap();
-            // Seed last_clients so local tick works with NO fresh RouterClients poll.
             update_rules(&folder, |f| {
                 f.dishes.get_mut(DISH).unwrap().last_clients = clients.clone();
             })
             .unwrap();
-            // Simulate waking from sleep 61m later -> immediately pauses 102!
             evaluate_and_apply_dish(
                 &mut account,
                 None,
@@ -496,12 +708,11 @@ fn main() {
                 ROUTER,
                 None,
                 t0 + 61.0 * 60_000.0,
-                &host,
+                Some(&host),
                 true,
             );
             assert!(load_rules(&folder).dishes[DISH].ownership["102"].rule_paused);
 
-            // Offline device 999 sets waiting_reconnect = true.
             upsert_device_rule(
                 &folder,
                 DISH,
@@ -529,7 +740,7 @@ fn main() {
                 ROUTER,
                 None,
                 t0 + 62.0 * 60_000.0,
-                &host,
+                Some(&host),
                 false,
             );
             assert!(load_rules(&folder).dishes[DISH].ownership["999"].waiting_reconnect);

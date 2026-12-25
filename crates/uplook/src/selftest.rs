@@ -160,6 +160,7 @@ impl PreviewTour {
             "part3-long-name" => self.advance_part3_long_name(app, ctx),
             "part4-lock" => self.advance_part4_lock(app, ctx),
             "part4-host-picked" => self.advance_part4_host_picked(app, ctx),
+            "part4-rules-ui" => self.advance_part4_rules_ui(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -1140,6 +1141,122 @@ impl PreviewTour {
                         .is_some_and(|m| m.to_lowercase().contains("confirmed")),
                 );
                 self.save(ctx, "part4_host_picked.png");
+                self.due = Instant::now() + Duration::from_millis(300);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part4_rules_ui(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([1080.0, 760.0].into()));
+                app.show_page(Page::Network);
+                if app.fake_router_clients().is_none() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_show_rules(false);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            1 => {
+                self.save(ctx, "rules_empty_1080.png");
+                app.fake_show_rules(true);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                self.save(ctx, "rules_form_1080.png");
+                // Seed a rule + group + Still paused warning so the list screen shows everything.
+                if let (Some(store_dir), Some((dish, router, clients))) = (
+                    std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from),
+                    app.fake_router_clients(),
+                ) && let Some(c102) =
+                    clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    let now = crate::feed::now_ms();
+                    let sched = uplook_core::schedule::Schedule {
+                        mode: uplook_core::schedule::ScheduleMode::Block,
+                        windows: vec![uplook_core::schedule::ScheduleWindow {
+                            weekdays: vec![1, 2, 3, 4, 5],
+                            start_minute: 22 * 60,
+                            end_minute: 7 * 60,
+                            from_date: None,
+                            to_date: None,
+                        }],
+                    };
+                    let _ = uplook_recorder::rules::upsert_device_rule(
+                        &store_dir,
+                        &dish,
+                        Some(&router),
+                        &crate::network::key(c102),
+                        c102["clientId"].as_u64(),
+                        crate::devices::name(c102),
+                        c102["macAddress"].as_str(),
+                        5e9,
+                        true,
+                        uplook_core::data_meter::MeterCycle::Weekly { weekday: 1.0 },
+                        Some(2.0 * 3_600_000.0),
+                        Some(sched.clone()),
+                        true,
+                        0.0,
+                        0.0,
+                        now,
+                    );
+                    let _ = uplook_recorder::rules::update_rules(&store_dir, |f| {
+                        if let Some(d) = f.dishes.get_mut(&dish) {
+                            let own = d.ownership.entry(crate::network::key(c102)).or_default();
+                            own.client_key = crate::network::key(c102);
+                            own.client_id = c102["clientId"].as_u64();
+                            own.label = crate::devices::name(c102).to_owned();
+                            own.still_paused = true;
+                            own.pause_attempts = 3;
+                        }
+                    });
+                    let _ = uplook_recorder::rules::upsert_group_rule(
+                        &store_dir,
+                        &dish,
+                        Some(&router),
+                        None,
+                        "Kids devices",
+                        vec![crate::network::key(c102)],
+                        &[(
+                            crate::network::key(c102),
+                            c102["clientId"].as_u64(),
+                            crate::devices::name(c102).to_owned(),
+                            c102["macAddress"].as_str().map(str::to_owned),
+                        )],
+                        10e9,
+                        true,
+                        uplook_core::data_meter::MeterCycle::Daily,
+                        uplook_core::device_group::GroupAllowance::Pooled,
+                        None,
+                        Some(sched),
+                        &clients,
+                        now,
+                    );
+                }
+                app.fake_show_rules(false);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                self.save(ctx, "rules_list_1080.png");
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize([720.0, 520.0].into()));
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            4 => {
+                self.save(ctx, "rules_list_720.png");
+                app.fake_show_rules(true);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            5 => {
+                self.save(ctx, "rules_form_720.png");
                 self.due = Instant::now() + Duration::from_millis(300);
             }
             _ => {

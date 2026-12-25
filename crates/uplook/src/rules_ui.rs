@@ -1,7 +1,9 @@
-//! Network Rules UI: rule list, empty state, rule form/summary, warnings with
-//! action buttons, and delete/release confirmation modal (items 1, 3, 9–15).
+//! Network Rules UI: device rules, groups (shared or per-device allowance), editing,
+//! empty state, form warnings, schedule summaries, Still paused Unpause (including
+//! offline devices), and delete/release confirmation modal (items 1, 3, 5, 7, 9–15).
 
 use crate::account::AccountFeed;
+use crate::device_prefs::HOST_THIS_LOWER;
 use crate::look::{
     AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, card, outlined_button,
     text_button,
@@ -9,14 +11,18 @@ use crate::look::{
 use crate::network;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
-use uplook_core::data_meter::{MeterCycle, format_allowance, format_duration};
+use uplook_core::data_meter::{MeterCycle, MeterRule, format_allowance, format_duration};
+use uplook_core::device_group::{DeviceGroup, GroupAllowance};
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
+use uplook_recorder::autostart;
 use uplook_recorder::rules::{
-    DishRules, PAUSE_STOPPED_MESSAGE, PauseOwnership, ReleaseBatchResult, RulePausedDevice,
-    countdown_explanation, delete_rule, load_rules, paused_by_rules, restart_rule,
-    retry_rule_pause, set_rule_enabled, upsert_device_rule, would_pause_immediately,
+    DishRules, PAUSE_STOPPED_MESSAGE, ReleaseBatchResult, RulePausedDevice, countdown_explanation,
+    delete_group, delete_rule, format_schedule_summary, load_rules, paused_by_rules, restart_rule,
+    retry_rule_pause, set_rule_enabled, upsert_device_rule, upsert_group_rule,
+    would_pause_immediately,
 };
 
 const WEEKDAYS: [&str; 7] = [
@@ -37,8 +43,35 @@ enum CycleChoice {
     Once,
 }
 
+/// Parse `HH:MM` (e.g. `"22:00"` or `"7:05"`) into minutes since midnight.
+fn parse_hhmm(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let (h, m) = trimmed.split_once(':')?;
+    let hour: i64 = h.trim().parse().ok()?;
+    let min: i64 = m.trim().parse().ok()?;
+    if (0..=23).contains(&hour) && (0..=59).contains(&min) {
+        Some(hour * 60 + min)
+    } else if hour == 24 && min == 0 {
+        Some(1440)
+    } else {
+        None
+    }
+}
+
+fn format_hhmm(minute: i64) -> String {
+    let h = (minute / 60).clamp(0, 24);
+    let m = (minute % 60).clamp(0, 59);
+    format!("{h:02}:{m:02}")
+}
+
 #[derive(Debug, Clone)]
 pub struct RuleForm {
+    pub is_group: bool,
+    pub editing_group_id: Option<String>,
+    pub editing_existing_rule: bool,
+    pub group_name: String,
+    pub group_mode: GroupAllowance,
+    pub selected_members: HashSet<String>,
     pub client_key: String,
     pub client_id: Option<u64>,
     pub label: String,
@@ -54,29 +87,32 @@ pub struct RuleForm {
     pub countdown_enabled: bool,
     pub countdown_hours: u32,
     pub countdown_minutes: u32,
-    // Schedule
+    // Schedule (clean HH:MM strings — item 15)
     pub schedule_enabled: bool,
     pub schedule_mode: ScheduleMode,
     pub schedule_days: [bool; 7],
-    pub start_hour: u8,
-    pub start_minute: u8,
-    pub end_hour: u8,
-    pub end_minute: u8,
+    pub start_time: String,
+    pub end_time: String,
 }
 
 impl RuleForm {
-    pub fn for_device(client: &Value) -> Self {
-        let label = crate::devices::name(client).to_owned();
+    fn base() -> Self {
         Self {
-            client_key: network::key(client),
-            client_id: client["clientId"].as_u64(),
-            label,
-            mac_address: client["macAddress"].as_str().map(str::to_owned),
+            is_group: false,
+            editing_group_id: None,
+            editing_existing_rule: false,
+            group_name: String::new(),
+            group_mode: GroupAllowance::Pooled,
+            selected_members: HashSet::new(),
+            client_key: String::new(),
+            client_id: None,
+            label: String::new(),
+            mac_address: None,
             auto_pause: true,
             data_enabled: false,
             data_gb: "10".into(),
             cycle: CycleChoice::Daily,
-            weekly_weekday: 1, // Monday
+            weekly_weekday: 1,
             monthly_day: 1,
             countdown_enabled: false,
             countdown_hours: 2,
@@ -84,11 +120,129 @@ impl RuleForm {
             schedule_enabled: false,
             schedule_mode: ScheduleMode::Block,
             schedule_days: [true; 7],
-            start_hour: 22,
-            start_minute: 0,
-            end_hour: 7,
-            end_minute: 0,
+            start_time: "22:00".into(),
+            end_time: "07:00".into(),
         }
+    }
+
+    pub fn for_device(client: &Value) -> Self {
+        let mut form = Self::base();
+        form.client_key = network::key(client);
+        form.client_id = client["clientId"].as_u64();
+        form.label = crate::devices::name(client).to_owned();
+        form.mac_address = client["macAddress"].as_str().map(str::to_owned);
+        form
+    }
+
+    pub fn for_group() -> Self {
+        let mut form = Self::base();
+        form.is_group = true;
+        form.group_name = "Kids devices".into();
+        form.data_enabled = true;
+        form
+    }
+
+    pub fn from_existing_rule(
+        rule: &MeterRule,
+        label: &str,
+        client_id: Option<u64>,
+        mac: Option<String>,
+    ) -> Self {
+        let mut form = Self::base();
+        form.editing_existing_rule = true;
+        form.client_key = rule.client_key.clone();
+        form.client_id = client_id;
+        form.label = label.to_owned();
+        form.mac_address = mac;
+        form.auto_pause = rule.auto_pause;
+        if rule.allocation_bytes > 0.0 {
+            form.data_enabled = true;
+            form.data_gb = format!("{:.1}", rule.allocation_bytes / 1e9)
+                .trim_end_matches(".0")
+                .to_owned();
+        }
+        match rule.cycle {
+            MeterCycle::Daily => form.cycle = CycleChoice::Daily,
+            MeterCycle::Weekly { weekday } => {
+                form.cycle = CycleChoice::Weekly;
+                form.weekly_weekday = (weekday.round().clamp(0.0, 6.0)) as u8;
+            }
+            MeterCycle::Monthly { day } | MeterCycle::Billing { day } => {
+                form.cycle = CycleChoice::Monthly;
+                form.monthly_day = (day.round().clamp(1.0, 31.0)) as u8;
+            }
+            MeterCycle::Once | MeterCycle::Custom { .. } => form.cycle = CycleChoice::Once,
+        }
+        if let Some(cd) = rule.countdown_ms {
+            form.countdown_enabled = true;
+            let mins = (cd / 60_000.0).round().max(0.0) as u32;
+            form.countdown_hours = mins / 60;
+            form.countdown_minutes = mins % 60;
+        }
+        if let Some(sched) = &rule.schedule
+            && let Some(w) = sched.windows.first()
+        {
+            form.schedule_enabled = true;
+            form.schedule_mode = sched.mode;
+            form.schedule_days = [false; 7];
+            for &d in &w.weekdays {
+                if (d as usize) < 7 {
+                    form.schedule_days[d as usize] = true;
+                }
+            }
+            form.start_time = format_hhmm(w.start_minute);
+            form.end_time = format_hhmm(w.end_minute);
+        }
+        form
+    }
+
+    pub fn from_existing_group(group: &DeviceGroup) -> Self {
+        let mut form = Self::base();
+        form.is_group = true;
+        form.editing_group_id = Some(group.group_id.clone());
+        form.group_name = group.name.clone();
+        form.group_mode = group.mode;
+        form.selected_members = group.member_keys.iter().cloned().collect();
+        form.auto_pause = group.auto_pause;
+        if group.allocation_bytes > 0.0 {
+            form.data_enabled = true;
+            form.data_gb = format!("{:.1}", group.allocation_bytes / 1e9)
+                .trim_end_matches(".0")
+                .to_owned();
+        }
+        match group.cycle {
+            MeterCycle::Daily => form.cycle = CycleChoice::Daily,
+            MeterCycle::Weekly { weekday } => {
+                form.cycle = CycleChoice::Weekly;
+                form.weekly_weekday = (weekday.round().clamp(0.0, 6.0)) as u8;
+            }
+            MeterCycle::Monthly { day } | MeterCycle::Billing { day } => {
+                form.cycle = CycleChoice::Monthly;
+                form.monthly_day = (day.round().clamp(1.0, 31.0)) as u8;
+            }
+            MeterCycle::Once | MeterCycle::Custom { .. } => form.cycle = CycleChoice::Once,
+        }
+        if let Some(cd) = group.countdown_ms {
+            form.countdown_enabled = true;
+            let mins = (cd / 60_000.0).round().max(0.0) as u32;
+            form.countdown_hours = mins / 60;
+            form.countdown_minutes = mins % 60;
+        }
+        if let Some(sched) = &group.schedule
+            && let Some(w) = sched.windows.first()
+        {
+            form.schedule_enabled = true;
+            form.schedule_mode = sched.mode;
+            form.schedule_days = [false; 7];
+            for &d in &w.weekdays {
+                if (d as usize) < 7 {
+                    form.schedule_days[d as usize] = true;
+                }
+            }
+            form.start_time = format_hhmm(w.start_minute);
+            form.end_time = format_hhmm(w.end_minute);
+        }
+        form
     }
 
     pub fn build_cycle(&self) -> MeterCycle {
@@ -138,12 +292,14 @@ impl RuleForm {
         if weekdays.is_empty() {
             return None;
         }
+        let start_minute = parse_hhmm(&self.start_time)?;
+        let end_minute = parse_hhmm(&self.end_time)?;
         Some(Schedule {
             mode: self.schedule_mode,
             windows: vec![ScheduleWindow {
                 weekdays,
-                start_minute: i64::from(self.start_hour) * 60 + i64::from(self.start_minute),
-                end_minute: i64::from(self.end_hour) * 60 + i64::from(self.end_minute),
+                start_minute,
+                end_minute,
                 from_date: None,
                 to_date: None,
             }],
@@ -156,12 +312,10 @@ impl RuleForm {
             let bytes = self.build_allocation_bytes();
             let cycle_desc = match self.cycle {
                 CycleChoice::Daily => "per day (resets at midnight)".to_owned(),
-                CycleChoice::Weekly => {
-                    format!(
-                        "per week (resets on {})",
-                        WEEKDAYS[self.weekly_weekday.min(6) as usize]
-                    )
-                }
+                CycleChoice::Weekly => format!(
+                    "per week (resets on {})",
+                    WEEKDAYS[self.weekly_weekday.min(6) as usize]
+                ),
                 CycleChoice::Monthly => format!(
                     "per month (resets on day {})",
                     self.monthly_day.clamp(1, 31)
@@ -169,10 +323,21 @@ impl RuleForm {
                 CycleChoice::Once => "total (does not reset)".to_owned(),
             };
             if bytes > 0.0 {
-                lines.push(format!(
-                    "Data limit: {} {cycle_desc}.",
-                    format_allowance(bytes)
-                ));
+                if self.is_group {
+                    let mode_str = match self.group_mode {
+                        GroupAllowance::Pooled => "shared across the group",
+                        GroupAllowance::PerMember => "per device in the group",
+                    };
+                    lines.push(format!(
+                        "Data limit: {} {cycle_desc} ({mode_str}).",
+                        format_allowance(bytes)
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Data limit: {} {cycle_desc}.",
+                        format_allowance(bytes)
+                    ));
+                }
             }
         }
         if let Some(cd) = self.build_countdown_ms() {
@@ -180,32 +345,31 @@ impl RuleForm {
         }
         let sched = self.build_schedule();
         if let Some(s) = &sched {
-            let verb = match s.mode {
-                ScheduleMode::Block => "Paused",
-                ScheduleMode::Allow => "Allowed",
-            };
-            lines.push(format!(
-                "Schedule: {verb} {:02}:{:02}–{:02}:{:02}.",
-                self.start_hour, self.start_minute, self.end_hour, self.end_minute
-            ));
+            lines.push(format_schedule_summary(s, now_ms));
         }
         if !self.auto_pause {
             lines.push("Notify only — this rule won't pause the device automatically.".into());
         }
+        let target_label = if self.is_group {
+            format!("devices in {}", self.group_name)
+        } else {
+            self.label.clone()
+        };
         let immediate = would_pause_immediately(
             self.auto_pause,
             sched.as_ref(),
             self.build_countdown_ms(),
             now_ms,
         )
-        .then(|| format!("This rule will pause {} immediately.", self.label));
+        .then(|| format!("This rule will pause {target_label} immediately."));
         (lines, immediate)
     }
 }
 
 struct PendingDelete {
     dish_id: String,
-    rule_key: String,
+    rule_key: Option<String>,
+    group_id: Option<String>,
     label: String,
     paused_devices: Vec<RulePausedDevice>,
     error: Option<String>,
@@ -213,8 +377,6 @@ struct PendingDelete {
 
 pub enum RulesAction {
     None,
-    /// User tapped Unpause on a "Still paused" warning (delegates to Network's pause writer).
-    UnpauseDevice(String),
     /// User tapped Pick This Mac on a host-unknown warning.
     PickHost,
 }
@@ -226,30 +388,51 @@ pub struct RulesPanel {
     pub banner: Option<(bool, String)>,
     pending_delete: Option<PendingDelete>,
     release_rx: Option<Receiver<ReleaseBatchResult>>,
+    manual_unpause_rx: Option<Receiver<ReleaseBatchResult>>,
+    manual_unpause_label: Option<String>,
 }
 
 impl RulesPanel {
-    pub fn open_new_rule(&mut self, live_devices: &[Value]) {
-        if let Some(first) = live_devices.first() {
+    pub fn open_new_rule(&mut self, live_devices: &[Value], host_keys: &HashSet<String>) {
+        // Item 13: never select This Mac by default.
+        if let Some(first) = live_devices
+            .iter()
+            .find(|c| !host_keys.contains(&network::key(c)))
+        {
             self.form = Some(RuleForm::for_device(first));
             self.form_error = None;
-        } else {
+        } else if live_devices.is_empty() {
             self.banner = Some((
                 true,
                 "No devices are connected yet. Connect a device to create a rule.".into(),
             ));
+        } else {
+            self.banner = Some((
+                true,
+                format!(
+                    "Only {HOST_THIS_LOWER} is connected right now, and it's protected from rules."
+                ),
+            ));
         }
     }
 
+    pub fn open_new_group(&mut self) {
+        self.form = Some(RuleForm::for_group());
+        self.form_error = None;
+    }
+
     pub fn poll_release(&mut self, folder: Option<&PathBuf>) {
-        let Some(rx) = &self.release_rx else {
-            return;
-        };
-        if let Ok(result) = rx.try_recv() {
+        if let Some(rx) = &self.release_rx
+            && let Ok(result) = rx.try_recv()
+        {
             self.release_rx = None;
             if result.still_paused.is_empty() {
                 if let (Some(pending), Some(dir)) = (self.pending_delete.take(), folder) {
-                    let _ = delete_rule(dir, &pending.dish_id, &pending.rule_key);
+                    if let Some(gid) = &pending.group_id {
+                        let _ = delete_group(dir, &pending.dish_id, gid, false);
+                    } else if let Some(rk) = &pending.rule_key {
+                        let _ = delete_rule(dir, &pending.dish_id, rk, false);
+                    }
                     self.banner = Some((
                         false,
                         format!(
@@ -271,6 +454,26 @@ impl RulesPanel {
                 self.banner = Some((true, msg));
             }
         }
+        // Item 5: always show the result of Unpause from "Still paused" (works offline too!).
+        if let Some(rx) = &self.manual_unpause_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.manual_unpause_rx = None;
+            let lbl = self
+                .manual_unpause_label
+                .take()
+                .unwrap_or_else(|| "Device".into());
+            if result.still_paused.is_empty() {
+                self.banner = Some((false, format!("Unpaused {lbl} (confirmed by your router).")));
+            } else {
+                let details: Vec<String> = result
+                    .still_paused
+                    .iter()
+                    .map(|(n, why)| format!("{n}: {why}"))
+                    .collect();
+                self.banner = Some((true, format!("Still paused — {}", details.join(", "))));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,6 +485,7 @@ impl RulesPanel {
         dish_id: Option<&str>,
         router_id: Option<&str>,
         live_devices: &[Value],
+        host_keys: &HashSet<String>,
         dish_reachable: bool,
     ) -> RulesAction {
         let mut action = RulesAction::None;
@@ -299,6 +503,38 @@ impl RulesPanel {
             return action;
         };
 
+        // Item 14: warn clearly if background recording is off, because then no rule runs!
+        if autostart::is_off(dir) {
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Background recording is off, so no rules will run.")
+                                .color(AMBER)
+                                .strong()
+                                .size(12.5),
+                        );
+                        if outlined_button(ui, "Turn on").clicked() {
+                            match autostart::turn_on(dir) {
+                                Ok(()) => {
+                                    self.banner =
+                                        Some((false, "Background recording turned on.".into()));
+                                }
+                                Err(err) => {
+                                    self.banner = Some((true, err));
+                                }
+                            }
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
         let dish_rules: DishRules = load_rules(dir)
             .dishes
             .get(dish)
@@ -314,19 +550,18 @@ impl RulesPanel {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&msg).color(color).size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if text_button(ui, "Dismiss").clicked() {
-                                self.banner = None;
-                            }
-                        });
+                        if text_button(ui, "Dismiss").clicked() {
+                            self.banner = None;
+                        }
                     });
                 });
             ui.add_space(8.0);
         }
 
-        // Item 1: Keep "Still paused" with an Unpause button on screen until released!
+        // Item 1 & 5: Keep "Still paused" with an Unpause button on screen until released,
+        // and use saved client_id/mac so Unpause works even when the device is disconnected!
         for own in dish_rules.ownership.values() {
             if own.still_paused && !own.by_hand {
                 let name = if own.label.is_empty() {
@@ -341,7 +576,7 @@ impl RulesPanel {
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "Still paused: {name}. Uplook will keep trying to release it."
@@ -349,14 +584,33 @@ impl RulesPanel {
                                 .color(CRITICAL)
                                 .size(12.5),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if outlined_button(ui, "Unpause").clicked() {
-                                        action = RulesAction::UnpauseDevice(own.client_key.clone());
-                                    }
-                                },
-                            );
+                            if self.manual_unpause_rx.is_some() {
+                                ui.spinner();
+                            } else if outlined_button(ui, "Unpause").clicked() {
+                                if let Some(feed) = account {
+                                    let target = RulePausedDevice {
+                                        dish_id: dish.to_owned(),
+                                        router_id: router_id
+                                            .map(str::to_owned)
+                                            .or_else(|| dish_rules.router_id.clone()),
+                                        client_key: own.client_key.clone(),
+                                        client_id: own.client_id,
+                                        label: name.to_owned(),
+                                        mac_address: own.mac_address.clone(),
+                                    };
+                                    let (tx, rx) = channel();
+                                    self.manual_unpause_rx = Some(rx);
+                                    self.manual_unpause_label = Some(name.to_owned());
+                                    feed.release_rule_devices(dir.clone(), vec![target], tx);
+                                } else {
+                                    self.banner = Some((
+                                        true,
+                                        format!(
+                                            "Can't unpause {name} — sign in to Starlink first."
+                                        ),
+                                    ));
+                                }
+                            }
                         });
                     });
                 ui.add_space(8.0);
@@ -364,7 +618,7 @@ impl RulesPanel {
         }
 
         // Item 15: Empty state — one short sentence and "New rule".
-        if dish_rules.rules.is_empty() && self.form.is_none() {
+        if dish_rules.rules.is_empty() && dish_rules.groups.is_empty() && self.form.is_none() {
             card(ui, "Rules", |ui| {
                 ui.label(
                     RichText::new("Limit a device's data, time, or schedule.")
@@ -372,16 +626,21 @@ impl RulesPanel {
                         .size(13.0),
                 );
                 ui.add_space(10.0);
-                if outlined_button(ui, "New rule").clicked() {
-                    self.open_new_rule(live_devices);
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if outlined_button(ui, "New rule").clicked() {
+                        self.open_new_rule(live_devices, host_keys);
+                    }
+                    if text_button(ui, "New group").clicked() {
+                        self.open_new_group();
+                    }
+                });
             });
             return action;
         }
 
-        // Header row with "New rule" and private-address escape note (item 13).
+        // Header row with "New rule", "New group", and private-address escape note (item 13).
         if self.form.is_none() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(
                         "A device can escape a rule by rejoining with a new private address.",
@@ -389,18 +648,103 @@ impl RulesPanel {
                     .color(MUTED)
                     .size(12.0),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if outlined_button(ui, "New rule").clicked() {
-                        self.open_new_rule(live_devices);
-                    }
-                });
+                if outlined_button(ui, "New rule").clicked() {
+                    self.open_new_rule(live_devices, host_keys);
+                }
+                if outlined_button(ui, "New group").clicked() {
+                    self.open_new_group();
+                }
             });
             ui.add_space(8.0);
         }
 
-        // Rule list
-        if !dish_rules.rules.is_empty() && self.form.is_none() {
-            for rule in &dish_rules.rules {
+        // Group cards (item 11).
+        if !dish_rules.groups.is_empty() && self.form.is_none() {
+            for group in &dish_rules.groups {
+                card(ui, &format!("Group: {}", group.name), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mode_lbl = match group.mode {
+                            GroupAllowance::Pooled => "Shared allowance",
+                            GroupAllowance::PerMember => "Per device",
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} device(s) · {mode_lbl}",
+                                group.member_keys.len()
+                            ))
+                            .color(GOOD)
+                            .size(12.5)
+                            .strong(),
+                        );
+                        if text_button(ui, "Edit").clicked() {
+                            self.form = Some(RuleForm::from_existing_group(group));
+                            self.form_error = None;
+                        }
+                        if text_button(ui, "Delete").clicked() {
+                            let paused_list: Vec<RulePausedDevice> = group
+                                .member_keys
+                                .iter()
+                                .flat_map(|mk| {
+                                    let rk = uplook_core::data_meter::rule_key(
+                                        mk,
+                                        Some(&group.group_id),
+                                    );
+                                    paused_by_rules(dir, Some(dish), Some(&rk))
+                                })
+                                .collect();
+                            if paused_list.is_empty() {
+                                let _ = delete_group(dir, dish, &group.group_id, false);
+                                self.banner =
+                                    Some((false, format!("Deleted group {}.", group.name)));
+                            } else {
+                                self.pending_delete = Some(PendingDelete {
+                                    dish_id: dish.to_owned(),
+                                    rule_key: None,
+                                    group_id: Some(group.group_id.clone()),
+                                    label: group.name.clone(),
+                                    paused_devices: paused_list,
+                                    error: None,
+                                });
+                            }
+                        }
+                    });
+                    if group.allocation_bytes > 0.0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Data limit: {}",
+                                format_allowance(group.allocation_bytes)
+                            ))
+                            .color(MUTED)
+                            .size(12.5),
+                        );
+                    }
+                    if let Some(cd) = group.countdown_ms {
+                        ui.label(
+                            RichText::new(countdown_explanation(cd))
+                                .color(MUTED)
+                                .size(12.5),
+                        );
+                    }
+                    if let Some(sched) = &group.schedule {
+                        ui.label(
+                            RichText::new(format_schedule_summary(sched, now_ms))
+                                .color(MUTED)
+                                .size(12.5),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        }
+
+        // Individual device rules (exclude group-projected member rules, shown under Groups above).
+        let device_rules: Vec<&MeterRule> = dish_rules
+            .rules
+            .iter()
+            .filter(|r| r.group_id.is_none())
+            .collect();
+        if !device_rules.is_empty() && self.form.is_none() {
+            for rule in device_rules {
                 let rk = rule.key();
                 let meta = dish_rules.meta.get(&rk);
                 let enabled = meta.is_none_or(|m| m.enabled);
@@ -414,7 +758,7 @@ impl RulesPanel {
                     .any(|c| network::key(c) == rule.client_key);
 
                 card(ui, label, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let status_color = if !enabled {
                             MUTED
                         } else if own.is_some_and(|o| o.pause_stopped() || o.still_paused) {
@@ -426,7 +770,7 @@ impl RulesPanel {
                         };
                         let status_label = if !enabled {
                             "Off"
-                        } else if own.is_some_and(PauseOwnership::pause_stopped) {
+                        } else if own.is_some_and(|o| o.pause_stopped()) {
                             PAUSE_STOPPED_MESSAGE
                         } else if own.is_some_and(|o| o.still_paused) {
                             "Still paused"
@@ -448,34 +792,42 @@ impl RulesPanel {
                                 .strong(),
                         );
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if text_button(ui, "Delete").clicked() {
-                                let paused_list = paused_by_rules(dir, Some(dish), Some(&rk));
-                                if paused_list.is_empty() {
-                                    let _ = delete_rule(dir, dish, &rk);
-                                    self.banner =
-                                        Some((false, format!("Deleted rule for {label}.")));
-                                } else {
-                                    self.pending_delete = Some(PendingDelete {
-                                        dish_id: dish.to_owned(),
-                                        rule_key: rk.clone(),
-                                        label: label.to_owned(),
-                                        paused_devices: paused_list,
-                                        error: None,
-                                    });
-                                }
+                        // Item 12: Edit button on every rule card!
+                        if text_button(ui, "Edit").clicked() {
+                            self.form = Some(RuleForm::from_existing_rule(
+                                rule,
+                                label,
+                                meta.and_then(|m| m.client_id),
+                                meta.and_then(|m| m.mac_address.clone()),
+                            ));
+                            self.form_error = None;
+                        }
+                        if rule.countdown_ms.is_some()
+                            && enabled
+                            && text_button(ui, "Restart").clicked()
+                        {
+                            let _ = restart_rule(dir, dish, &rk, now_ms);
+                        }
+                        let toggle_lbl = if enabled { "Turn off" } else { "Turn on" };
+                        if text_button(ui, toggle_lbl).clicked() {
+                            let _ = set_rule_enabled(dir, dish, &rk, !enabled);
+                        }
+                        if text_button(ui, "Delete").clicked() {
+                            let paused_list = paused_by_rules(dir, Some(dish), Some(&rk));
+                            if paused_list.is_empty() {
+                                let _ = delete_rule(dir, dish, &rk, false);
+                                self.banner = Some((false, format!("Deleted rule for {label}.")));
+                            } else {
+                                self.pending_delete = Some(PendingDelete {
+                                    dish_id: dish.to_owned(),
+                                    rule_key: Some(rk.clone()),
+                                    group_id: None,
+                                    label: label.to_owned(),
+                                    paused_devices: paused_list,
+                                    error: None,
+                                });
                             }
-                            let toggle_lbl = if enabled { "Turn off" } else { "Turn on" };
-                            if text_button(ui, toggle_lbl).clicked() {
-                                let _ = set_rule_enabled(dir, dish, &rk, !enabled);
-                            }
-                            if rule.countdown_ms.is_some()
-                                && enabled
-                                && text_button(ui, "Restart").clicked()
-                            {
-                                let _ = restart_rule(dir, dish, &rk, now_ms);
-                            }
-                        });
+                        }
                     });
 
                     ui.add_space(4.0);
@@ -505,12 +857,13 @@ impl RulesPanel {
                         };
                         ui.label(RichText::new(text).color(MUTED).size(12.5));
                     }
+                    // Item 15: show days, times, and next change!
                     if let Some(sched) = &rule.schedule {
-                        let mode_lbl = match sched.mode {
-                            ScheduleMode::Block => "Block schedule active",
-                            ScheduleMode::Allow => "Allow schedule active",
-                        };
-                        ui.label(RichText::new(mode_lbl).color(MUTED).size(12.5));
+                        ui.label(
+                            RichText::new(format_schedule_summary(sched, now_ms))
+                                .color(MUTED)
+                                .size(12.5),
+                        );
                     }
                     if !rule.auto_pause {
                         ui.label(
@@ -523,20 +876,20 @@ impl RulesPanel {
                     }
                     if !dish_reachable {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Dish isn't reachable right now — doesn't count as a failed try.")
-                                    .color(AMBER)
-                                    .size(12.0),
-                            );
-                        });
+                        ui.label(
+                            RichText::new(
+                                "Dish isn't reachable right now — doesn't count as a failed try.",
+                            )
+                            .color(AMBER)
+                            .size(12.0),
+                        );
                     }
                     // Item 14: Exact warning text + actionable button.
                     if let Some(o) = own
                         && o.pause_stopped()
                     {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(PAUSE_STOPPED_MESSAGE)
                                     .color(CRITICAL)
@@ -558,32 +911,124 @@ impl RulesPanel {
             }
         }
 
-        // New / Edit rule form
+        // New / Edit rule or group form
         if let Some(mut form) = self.form.take() {
             let mut keep_open = true;
             let mut save_now = false;
-            card(ui, "New rule", |ui| {
-                // Device picker
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Device").color(TEXT).size(12.5));
-                    egui::ComboBox::from_id_salt("rule_device_picker")
-                        .selected_text(&form.label)
-                        .show_ui(ui, |ui| {
-                            for c in live_devices {
-                                let ck = network::key(c);
-                                let nm = crate::devices::name(c);
-                                if ui.selectable_label(form.client_key == ck, nm).clicked() {
-                                    form.client_key = ck;
-                                    form.client_id = c["clientId"].as_u64();
-                                    form.label = nm.to_owned();
-                                    form.mac_address = c["macAddress"].as_str().map(str::to_owned);
+            let title = if form.is_group {
+                if form.editing_group_id.is_some() {
+                    "Edit group"
+                } else {
+                    "New group"
+                }
+            } else if form.editing_existing_rule {
+                "Edit rule"
+            } else {
+                "New rule"
+            };
+            card(ui, title, |ui| {
+                if form.is_group {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Group name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.group_name).desired_width(180.0),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(
+                            &mut form.group_mode,
+                            GroupAllowance::Pooled,
+                            "Shared allowance",
+                        );
+                        ui.radio_value(
+                            &mut form.group_mode,
+                            GroupAllowance::PerMember,
+                            "Per device",
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Devices in group").color(TEXT).size(12.5));
+                    for c in live_devices {
+                        let ck = network::key(c);
+                        let nm = crate::devices::name(c);
+                        if host_keys.contains(&ck) {
+                            // Item 13: show This Mac as protected and not selectable.
+                            ui.label(
+                                RichText::new(format!("{nm} (protected — {HOST_THIS_LOWER})"))
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                        } else {
+                            let mut checked = form.selected_members.contains(&ck);
+                            if ui.checkbox(&mut checked, nm).changed() {
+                                if checked {
+                                    form.selected_members.insert(ck);
+                                } else {
+                                    form.selected_members.remove(&ck);
                                 }
                             }
-                        });
-                });
+                        }
+                    }
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Device").color(TEXT).size(12.5));
+                        egui::ComboBox::from_id_salt("rule_device_picker")
+                            .selected_text(&form.label)
+                            .show_ui(ui, |ui| {
+                                for c in live_devices {
+                                    let ck = network::key(c);
+                                    let nm = crate::devices::name(c);
+                                    if host_keys.contains(&ck) {
+                                        // Item 13: protected and not selectable.
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new(format!(
+                                                "{nm} (protected — {HOST_THIS_LOWER})"
+                                            )),
+                                        );
+                                        continue;
+                                    }
+                                    if ui.selectable_label(form.client_key == ck, nm).clicked() {
+                                        form.client_key = ck.clone();
+                                        form.client_id = c["clientId"].as_u64();
+                                        form.label = nm.to_owned();
+                                        form.mac_address =
+                                            c["macAddress"].as_str().map(str::to_owned);
+                                        // Item 12: warn/load if this device already has a rule.
+                                        let rk = uplook_core::data_meter::rule_key(&ck, None);
+                                        if let Some(existing) =
+                                            dish_rules.rules.iter().find(|r| r.key() == rk)
+                                        {
+                                            form = RuleForm::from_existing_rule(
+                                                existing,
+                                                nm,
+                                                form.client_id,
+                                                form.mac_address.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    if !form.editing_existing_rule
+                        && dish_rules
+                            .rules
+                            .iter()
+                            .any(|r| r.group_id.is_none() && r.client_key == form.client_key)
+                    {
+                        ui.label(
+                            RichText::new(
+                                "This device already has a rule — saving will update it.",
+                            )
+                            .color(AMBER)
+                            .size(12.0),
+                        );
+                    }
+                }
                 ui.add_space(6.0);
 
-                // Item 13: private address escape note
+                // Items 13 & 14: clear honesty notes in the form.
                 ui.label(
                     RichText::new(
                         "A device can escape a rule by rejoining with a new private address.",
@@ -591,19 +1036,26 @@ impl RulesPanel {
                     .color(MUTED)
                     .size(11.5),
                 );
+                ui.label(
+                    RichText::new(
+                        "Usage is counted every 5 minutes, so a limit can overshoot. Rules don't run while this computer is asleep, offline, or signed out.",
+                    )
+                    .color(MUTED)
+                    .size(11.5),
+                );
                 ui.add_space(8.0);
 
-                // Data limit (item 11: start time + weekly/monthly reset day)
+                // Data limit (item 11)
                 ui.checkbox(&mut form.data_enabled, "Data limit");
                 if form.data_enabled {
                     ui.indent("rule_data_indent", |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Allowance (GB)");
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.data_gb).desired_width(80.0),
                             );
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Resets");
                             egui::ComboBox::from_id_salt("rule_cycle_picker")
                                 .selected_text(match form.cycle {
@@ -613,14 +1065,26 @@ impl RulesPanel {
                                     CycleChoice::Once => "Once",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut form.cycle, CycleChoice::Daily, "Daily");
-                                    ui.selectable_value(&mut form.cycle, CycleChoice::Weekly, "Weekly");
-                                    ui.selectable_value(&mut form.cycle, CycleChoice::Monthly, "Monthly");
+                                    ui.selectable_value(
+                                        &mut form.cycle,
+                                        CycleChoice::Daily,
+                                        "Daily",
+                                    );
+                                    ui.selectable_value(
+                                        &mut form.cycle,
+                                        CycleChoice::Weekly,
+                                        "Weekly",
+                                    );
+                                    ui.selectable_value(
+                                        &mut form.cycle,
+                                        CycleChoice::Monthly,
+                                        "Monthly",
+                                    );
                                     ui.selectable_value(&mut form.cycle, CycleChoice::Once, "Once");
                                 });
                         });
                         if form.cycle == CycleChoice::Weekly {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Reset day");
                                 egui::ComboBox::from_id_salt("rule_weekday_picker")
                                     .selected_text(WEEKDAYS[form.weekly_weekday.min(6) as usize])
@@ -635,11 +1099,9 @@ impl RulesPanel {
                                     });
                             });
                         } else if form.cycle == CycleChoice::Monthly {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Reset day of month");
-                                ui.add(
-                                    egui::DragValue::new(&mut form.monthly_day).range(1..=31),
-                                );
+                                ui.add(egui::DragValue::new(&mut form.monthly_day).range(1..=31));
                                 ui.label(
                                     RichText::new("(shorter months use the last day)")
                                         .color(MUTED)
@@ -662,7 +1124,7 @@ impl RulesPanel {
                 ui.checkbox(&mut form.countdown_enabled, "Countdown timer");
                 if form.countdown_enabled {
                     ui.indent("rule_countdown_indent", |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(egui::DragValue::new(&mut form.countdown_hours).range(0..=24));
                             ui.label("hours");
                             ui.add(egui::DragValue::new(&mut form.countdown_minutes).range(0..=59));
@@ -679,11 +1141,11 @@ impl RulesPanel {
                 }
                 ui.add_space(6.0);
 
-                // Schedule
+                // Schedule (item 15: clean 22:00 / 07:00 inputs!)
                 ui.checkbox(&mut form.schedule_enabled, "Schedule");
                 if form.schedule_enabled {
                     ui.indent("rule_sched_indent", |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.radio_value(
                                 &mut form.schedule_mode,
                                 ScheduleMode::Block,
@@ -695,7 +1157,7 @@ impl RulesPanel {
                                 "Allow only during",
                             );
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (i, short) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
                                 .iter()
                                 .enumerate()
@@ -703,15 +1165,21 @@ impl RulesPanel {
                                 ui.checkbox(&mut form.schedule_days[i], *short);
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("From");
-                            ui.add(egui::DragValue::new(&mut form.start_hour).range(0..=23));
-                            ui.label(":");
-                            ui.add(egui::DragValue::new(&mut form.start_minute).range(0..=59));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.start_time)
+                                    .desired_width(60.0),
+                            );
                             ui.label("to");
-                            ui.add(egui::DragValue::new(&mut form.end_hour).range(0..=23));
-                            ui.label(":");
-                            ui.add(egui::DragValue::new(&mut form.end_minute).range(0..=59));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.end_time).desired_width(60.0),
+                            );
+                            ui.label(
+                                RichText::new("(24-hour, e.g. 22:00)")
+                                    .color(MUTED)
+                                    .size(11.5),
+                            );
                         });
                     });
                 }
@@ -756,8 +1224,13 @@ impl RulesPanel {
                 }
 
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if outlined_button(ui, "Save rule").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    let save_lbl = if form.is_group {
+                        "Save group"
+                    } else {
+                        "Save rule"
+                    };
+                    if outlined_button(ui, save_lbl).clicked() {
                         save_now = true;
                     }
                     if text_button(ui, "Cancel").clicked() {
@@ -768,48 +1241,111 @@ impl RulesPanel {
             });
 
             if save_now {
-                let bytes = form.build_allocation_bytes();
-                let cd = form.build_countdown_ms();
-                let sched = form.build_schedule();
-                if bytes <= 0.0 && cd.is_none() && sched.is_none() {
-                    self.form_error = Some(
-                        "Choose at least one limit (data limit, countdown, or schedule).".into(),
-                    );
+                if form.schedule_enabled
+                    && (parse_hhmm(&form.start_time).is_none()
+                        || parse_hhmm(&form.end_time).is_none())
+                {
+                    self.form_error = Some("Enter times like 22:00 and 07:00.".into());
                 } else {
-                    let live = live_devices
-                        .iter()
-                        .find(|c| network::key(c) == form.client_key);
-                    let rx = live
-                        .and_then(|c| uplook_cloud::number(&c["rxStats"]["bytes"]))
-                        .unwrap_or(0.0);
-                    let tx = live
-                        .and_then(|c| uplook_cloud::number(&c["txStats"]["bytes"]))
-                        .unwrap_or(0.0);
-                    match upsert_device_rule(
-                        dir,
-                        dish,
-                        router_id,
-                        &form.client_key,
-                        form.client_id,
-                        &form.label,
-                        form.mac_address.as_deref(),
-                        bytes,
-                        form.auto_pause,
-                        form.build_cycle(),
-                        cd,
-                        sched,
-                        true,
-                        rx,
-                        tx,
-                        now_ms,
-                    ) {
-                        Ok(_) => {
-                            self.banner = Some((false, format!("Saved rule for {}.", form.label)));
-                            self.form_error = None;
-                            keep_open = false;
+                    let bytes = form.build_allocation_bytes();
+                    let cd = form.build_countdown_ms();
+                    let sched = form.build_schedule();
+                    if bytes <= 0.0 && cd.is_none() && sched.is_none() {
+                        self.form_error = Some(
+                            "Choose at least one limit (data limit, countdown, or schedule)."
+                                .into(),
+                        );
+                    } else if form.is_group {
+                        if form.group_name.trim().is_empty() {
+                            self.form_error = Some("Enter a group name.".into());
+                        } else if form.selected_members.is_empty() {
+                            self.form_error =
+                                Some("Pick at least one device for this group.".into());
+                        } else {
+                            let member_keys: Vec<String> =
+                                form.selected_members.iter().cloned().collect();
+                            let member_meta: Vec<_> = member_keys
+                                .iter()
+                                .map(|ck| {
+                                    let c = live_devices.iter().find(|d| network::key(d) == *ck);
+                                    (
+                                        ck.clone(),
+                                        c.and_then(|d| d["clientId"].as_u64()),
+                                        c.map_or_else(
+                                            || ck.clone(),
+                                            |d| crate::devices::name(d).to_owned(),
+                                        ),
+                                        c.and_then(|d| d["macAddress"].as_str().map(str::to_owned)),
+                                    )
+                                })
+                                .collect();
+                            match upsert_group_rule(
+                                dir,
+                                dish,
+                                router_id,
+                                form.editing_group_id.as_deref(),
+                                form.group_name.trim(),
+                                member_keys,
+                                &member_meta,
+                                bytes,
+                                form.auto_pause,
+                                form.build_cycle(),
+                                form.group_mode,
+                                cd,
+                                sched,
+                                live_devices,
+                                now_ms,
+                            ) {
+                                Ok(_) => {
+                                    self.banner = Some((
+                                        false,
+                                        format!("Saved group {}.", form.group_name.trim()),
+                                    ));
+                                    self.form_error = None;
+                                    keep_open = false;
+                                }
+                                Err(err) => self.form_error = Some(err),
+                            }
                         }
-                        Err(err) => {
-                            self.form_error = Some(err);
+                    } else if host_keys.contains(&form.client_key) {
+                        self.form_error = Some(format!(
+                            "Refused — {HOST_THIS_LOWER} is protected and can't have a rule."
+                        ));
+                    } else {
+                        let live = live_devices
+                            .iter()
+                            .find(|c| network::key(c) == form.client_key);
+                        let rx = live
+                            .and_then(|c| uplook_cloud::number(&c["rxStats"]["bytes"]))
+                            .unwrap_or(0.0);
+                        let tx = live
+                            .and_then(|c| uplook_cloud::number(&c["txStats"]["bytes"]))
+                            .unwrap_or(0.0);
+                        match upsert_device_rule(
+                            dir,
+                            dish,
+                            router_id,
+                            &form.client_key,
+                            form.client_id,
+                            &form.label,
+                            form.mac_address.as_deref(),
+                            bytes,
+                            form.auto_pause,
+                            form.build_cycle(),
+                            cd,
+                            sched,
+                            true,
+                            rx,
+                            tx,
+                            now_ms,
+                        ) {
+                            Ok(_) => {
+                                self.banner =
+                                    Some((false, format!("Saved rule for {}.", form.label)));
+                                self.form_error = None;
+                                keep_open = false;
+                            }
+                            Err(err) => self.form_error = Some(err),
                         }
                     }
                 }
@@ -819,7 +1355,7 @@ impl RulesPanel {
             }
         }
 
-        // Item 3: Delete rule modal offering to release paused devices first.
+        // Item 3 & 7: Delete rule/group modal. "Keep paused" hands devices over as by_hand = true!
         if let Some(pending) = self.pending_delete.take() {
             let mut keep = true;
             let mut close = false;
@@ -832,9 +1368,9 @@ impl RulesPanel {
                         .inner_margin(Margin::same(20)),
                 )
                 .show(ui.ctx(), |ui| {
-                    ui.set_width(420.0);
+                    ui.set_width(400.0);
                     ui.label(
-                        RichText::new(format!("Delete rule for {}?", pending.label))
+                        RichText::new(format!("Delete {}?", pending.label))
                             .size(18.0)
                             .strong()
                             .color(TEXT),
@@ -858,7 +1394,7 @@ impl RulesPanel {
                     }
                     ui.add_space(14.0);
                     let releasing = self.release_rx.is_some();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if releasing {
                             ui.spinner();
                             ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
@@ -887,11 +1423,15 @@ impl RulesPanel {
                                 )
                                 .clicked()
                             {
-                                let _ = delete_rule(dir, &pending.dish_id, &pending.rule_key);
+                                if let Some(gid) = &pending.group_id {
+                                    let _ = delete_group(dir, &pending.dish_id, gid, true);
+                                } else if let Some(rk) = &pending.rule_key {
+                                    let _ = delete_rule(dir, &pending.dish_id, rk, true);
+                                }
                                 self.banner = Some((
                                     true,
                                     format!(
-                                        "Deleted rule for {}. Devices stayed paused.",
+                                        "Deleted {}. Devices stayed paused (marked paused by hand).",
                                         pending.label
                                     ),
                                 ));

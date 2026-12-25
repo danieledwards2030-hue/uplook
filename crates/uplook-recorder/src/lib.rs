@@ -3,6 +3,7 @@
 
 pub mod autostart;
 mod former;
+pub mod host;
 pub mod notify;
 mod record;
 pub mod rules;

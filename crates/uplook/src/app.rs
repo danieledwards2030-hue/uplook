@@ -279,6 +279,37 @@ impl App {
             .is_some_and(|a| a.overview().write_waiting_lock)
     }
 
+    pub fn fake_show_rules(&mut self, open_form: bool) {
+        if self.fake_mode {
+            if let Some(dir) =
+                std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(std::path::PathBuf::from)
+            {
+                self.network.use_temp_prefs_folder(Some(dir));
+            }
+            let live = self
+                .fake_router_clients()
+                .map(|(_, _, c)| c)
+                .unwrap_or_default();
+            let host = crate::device_prefs::detect_host_identity();
+            let dish_id = self.fake_router_clients().map(|(d, _, _)| d);
+            let prefs = dish_id
+                .as_deref()
+                .and_then(|d| {
+                    std::env::var_os("UPLOOK_PREVIEW_STORE_DIR")
+                        .map(std::path::PathBuf::from)
+                        .map(|dir| crate::device_prefs::DevicePrefs::load(Some(&dir)).dish(d))
+                })
+                .unwrap_or_default();
+            let hk = crate::device_prefs::host_key_set(
+                &live,
+                &host,
+                prefs.host_client_key.as_deref(),
+                &prefs.joined,
+            );
+            self.network.fake_show_rules(open_form, &live, &hk);
+        }
+    }
+
     pub fn fake_trigger_rename(
         &mut self,
         dish_id: &str,

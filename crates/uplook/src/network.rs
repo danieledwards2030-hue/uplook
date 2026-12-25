@@ -201,6 +201,26 @@ impl Network {
         }
     }
 
+    pub fn fake_show_rules(
+        &mut self,
+        open_form: bool,
+        live_devices: &[Value],
+        host_keys: &HashSet<String>,
+    ) {
+        self.show_rules = true;
+        if open_form {
+            self.rules_panel.open_new_rule(live_devices, host_keys);
+            if let Some(form) = &mut self.rules_panel.form {
+                form.schedule_enabled = true;
+                form.data_enabled = true;
+                form.countdown_enabled = true;
+                form.auto_pause = false;
+            }
+        } else {
+            self.rules_panel.form = None;
+        }
+    }
+
     pub fn open_pause_confirm(&mut self, client: &Value) {
         if let Some(client_id) = client["clientId"].as_u64() {
             self.confirm_pause = Some(PendingPause {
@@ -543,7 +563,6 @@ impl Network {
             && !nctx.login_expired
             && self.in_flight.is_none();
 
-        let mut pending_unpause_key: Option<String> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Devices / Rules view toggle
             ui.horizontal(|ui| {
@@ -624,24 +643,13 @@ impl Network {
                     nctx.dish_id,
                     nctx.router_id,
                     &owned_clients,
+                    &host_keys,
                     nctx.dish_reachable,
                 ) {
                     crate::rules_ui::RulesAction::None => {}
-                    crate::rules_ui::RulesAction::UnpauseDevice(ck) => {
-                        pending_unpause_key = Some(ck);
-                    }
                     crate::rules_ui::RulesAction::PickHost => {
                         self.show_rules = false;
                     }
-                }
-                if let (Some(ck), Some(account), Some(dish_id), Some(router_id)) = (
-                    pending_unpause_key,
-                    nctx.account,
-                    nctx.dish_id,
-                    nctx.router_id,
-                ) && let Some(client) = live_devices.iter().find(|c| key(c) == ck)
-                {
-                    self.trigger_pause_write(account, dish_id, router_id, client, false);
                 }
                 return;
             }
