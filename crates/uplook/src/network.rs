@@ -3,8 +3,8 @@
 use crate::account::{AccountFeed, DeviceWriteOutcome, PauseSafety, Router};
 use crate::charts::{Chart, Range, Reduce};
 use crate::device_prefs::{
-    DevicePrefs, HOST_CLEAR_LABEL, HOST_LONG_LABEL, HOST_SHORT_LABEL, detect_host_identity,
-    host_key_set, resolve_joined_key,
+    DevicePrefs, HOST_CLEAR_LABEL, HOST_LONG_LABEL, HOST_SHORT_LABEL, HOST_THIS_LOWER,
+    detect_host_identity, host_key_set, resolve_joined_key,
 };
 use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
@@ -351,7 +351,7 @@ impl Network {
         );
     }
 
-    fn poll_write(&mut self) {
+    pub fn poll_write(&mut self) {
         let Some(rx) = &self.in_flight else {
             return;
         };
@@ -427,14 +427,18 @@ impl Network {
         main_router: &Result<String, String>,
         nctx: &NetworkContext<'_>,
     ) {
-        if nctx.dish_id.map(str::to_owned) != self.active_dish {
-            self.active_dish = nctx.dish_id.map(str::to_owned);
-            self.opened = None;
-            self.confirm_pause = None;
-            self.confirm_missing = None;
-            self.write_banner = None;
-            self.rename_for = None;
-            self.join_pick = None;
+        let new_dish = nctx.dish_id.map(str::to_owned);
+        if new_dish != self.active_dish {
+            let switched_dish = self.active_dish.is_some() && new_dish.is_some();
+            self.active_dish = new_dish;
+            if switched_dish {
+                self.opened = None;
+                self.confirm_pause = None;
+                self.confirm_missing = None;
+                self.write_banner = None;
+                self.rename_for = None;
+                self.join_pick = None;
+            }
         }
         self.poll_write();
         if self.in_flight.is_some() {
@@ -607,12 +611,7 @@ impl Network {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "Pick which device is {} to enable pausing",
-                                if cfg!(target_os = "macos") {
-                                    "this Mac"
-                                } else {
-                                    "this computer"
-                                }
+                                "Pick which device is {HOST_THIS_LOWER} to enable pausing"
                             ))
                             .strong()
                             .color(AMBER)
@@ -820,28 +819,34 @@ impl Network {
                 )
                 .show(ui.ctx(), |ui| {
                     ui.set_width(440.0);
+                    let title = if mc.missing.is_empty() {
+                        "No saved device settings"
+                    } else {
+                        "Some saved devices are missing"
+                    };
                     ui.label(
-                        RichText::new("Some saved devices are missing")
+                        RichText::new(title)
                             .size(18.0)
                             .strong()
                             .color(AMBER),
                     );
                     ui.add_space(8.0);
                     ui.label(RichText::new(&mc.message).color(TEXT).size(13.0));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("Missing: {}", mc.missing.join(", ")))
-                            .color(MUTED)
-                            .size(12.0),
-                    );
+                    if !mc.missing.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("Missing: {}", mc.missing.join(", ")))
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    }
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "If you removed those devices elsewhere, it is safe to continue. Otherwise cancel and refresh Network first.",
-                        )
-                        .color(MUTED)
-                        .size(12.0),
-                    );
+                    let advice = if mc.missing.is_empty() {
+                        "If you have never saved device names or schedules on this router, it is safe to continue. Otherwise cancel and refresh Network first."
+                    } else {
+                        "If you removed those devices elsewhere, it is safe to continue. Otherwise cancel and refresh Network first."
+                    };
+                    ui.label(RichText::new(advice).color(MUTED).size(12.0));
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1410,16 +1415,9 @@ impl Network {
                         }
                     } else if is_host {
                         ui.label(
-                            RichText::new(format!(
-                                "Cannot pause {}",
-                                if cfg!(target_os = "macos") {
-                                    "this Mac"
-                                } else {
-                                    "this computer"
-                                }
-                            ))
-                            .color(MUTED)
-                            .size(12.0),
+                            RichText::new(format!("Cannot pause {HOST_THIS_LOWER}"))
+                                .color(MUTED)
+                                .size(12.0),
                         );
                     } else if host_unknown {
                         if outlined_button(ui, &format!("Mark as {}", HOST_LONG_LABEL)).clicked() {

@@ -148,8 +148,10 @@ impl App {
             expired: None,
             source,
             fake_mode,
-            test: test_folder.map(|folder| SelfTest::new(folder, failures)),
-            tour: preview_folder.filter(|_| fake_mode).map(PreviewTour::new),
+            test: test_folder.map(|folder| SelfTest::new(folder, failures.clone())),
+            tour: preview_folder
+                .filter(|_| fake_mode)
+                .map(|folder| PreviewTour::new(folder, failures)),
         })
     }
 
@@ -302,6 +304,12 @@ impl App {
     pub fn fake_add_join(&mut self, dish_id: &str, from_key: String, to_key: String) {
         if self.fake_mode {
             self.network.add_join_for_dish(dish_id, from_key, to_key);
+        }
+    }
+
+    pub fn fake_set_host_ip(&mut self, ip: Option<&str>) {
+        if self.fake_mode {
+            crate::device_prefs::set_fake_host_ip_override(ip.map(str::to_owned));
         }
     }
 
@@ -956,6 +964,7 @@ impl eframe::App for App {
             test.advance(self, ctx);
             self.test = Some(test);
         }
+        self.network.poll_write();
         if let Some(mut tour) = self.tour.take() {
             tour.advance(self, ctx);
             self.tour = Some(tour);

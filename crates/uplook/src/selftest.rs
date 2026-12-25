@@ -86,6 +86,7 @@ impl SelfTest {
 /// Drives Stage 1 screens against a local fake Starlink (`127.0.0.1`) and saves PNGs.
 pub struct PreviewTour {
     folder: PathBuf,
+    failures: Failures,
     mode: String,
     step: usize,
     due: Instant,
@@ -93,15 +94,20 @@ pub struct PreviewTour {
 }
 
 impl PreviewTour {
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: PathBuf, failures: Failures) -> Self {
         let mode = std::env::var("UPLOOK_PREVIEW_MODE").unwrap_or_else(|_| "speedtest".into());
         Self {
             folder,
+            failures,
             mode,
             step: 0,
             due: Instant::now() + Duration::from_millis(1200),
             retries: 0,
         }
+    }
+
+    fn check(&self, name: &str, passed: bool) {
+        self.failures.check(name, passed);
     }
 
     fn save(&self, ctx: &egui::Context, name: &str) {
@@ -147,6 +153,8 @@ impl PreviewTour {
             "part3-writes" => self.advance_part3_writes(app, ctx),
             "part3-write-err" => self.advance_part3_write_err(app, ctx),
             "part3-host-safety" => self.advance_part3_host_safety(app, ctx),
+            "part3-host-unknown-write" => self.advance_part3_host_unknown_write(app, ctx),
+            "part3-restart-save" => self.advance_part3_restart_save(app, ctx),
             "part3-short-list" => self.advance_part3_short_list(app, ctx),
             "part3-dish-switch" => self.advance_part3_dish_switch(app, ctx),
             "part3-long-name" => self.advance_part3_long_name(app, ctx),
@@ -473,12 +481,18 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_PAUSE={msg:?}");
+                self.check(
+                    "part3-writes pause confirmed",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("paused (confirmed")),
+                );
                 if let Some((_, _, clients)) = app.fake_router_clients() {
                     let paused_102 = clients
                         .iter()
                         .find(|c| c["clientId"].as_u64() == Some(102))
                         .is_some_and(|c| c["blocked"] == true);
                     println!("P3_PAUSED_102={paused_102}");
+                    self.check("part3-writes paused_102 true", paused_102);
                 }
                 // Close modal; open Network main list showing paused device.
                 app.fake_open_device(None);
@@ -503,11 +517,19 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_RENAME={msg:?}");
+                self.check(
+                    "part3-writes rename confirmed",
+                    msg.as_deref().is_some_and(|m| m.contains("Garden Lamp")),
+                );
                 if let Some((_, _, clients)) = app.fake_router_clients()
                     && let Some(target) =
                         clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
                 {
                     println!("P3_NAME_102={:?}", target["givenName"].as_str());
+                    self.check(
+                        "part3-writes name updated",
+                        target["givenName"].as_str() == Some("Garden Lamp"),
+                    );
                     app.fake_open_device(Some(crate::network::key(target)));
                 }
                 self.due = Instant::now() + Duration::from_millis(600);
@@ -531,13 +553,20 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_UNPAUSE={msg:?}");
+                self.check(
+                    "part3-writes unpause confirmed",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("unpaused (confirmed")),
+                );
                 if let Some((_, _, clients)) = app.fake_router_clients() {
                     let paused_102 = clients
                         .iter()
                         .find(|c| c["clientId"].as_u64() == Some(102))
                         .is_some_and(|c| c["blocked"] == true);
                     println!("P3_PAUSED_AFTER_UNPAUSE={paused_102}");
+                    self.check("part3-writes unpaused_102 false", !paused_102);
                 }
+                self.step = 99;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
@@ -583,12 +612,27 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_ERR_{tag}={msg:?}");
+                let lowered = msg.as_deref().unwrap_or("").to_lowercase();
+                let expect = std::env::var("UPLOOK_P3_EXPECT").unwrap_or_default();
+                if !expect.is_empty() {
+                    self.check(
+                        &format!("part3-write-err {tag} contains '{expect}'"),
+                        lowered.contains(&expect.to_lowercase()),
+                    );
+                }
                 if let Some((_, _, clients)) = app.fake_router_clients() {
                     let paused_102 = clients
                         .iter()
                         .find(|c| c["clientId"].as_u64() == Some(102))
                         .is_some_and(|c| c["blocked"] == true);
                     println!("P3_PAUSED_{tag}={paused_102}");
+                    if let Ok(want) = std::env::var("UPLOOK_P3_EXPECT_PAUSED") {
+                        let want_bool = want == "true";
+                        self.check(
+                            &format!("part3-write-err {tag} paused_102={want_bool}"),
+                            paused_102 == want_bool,
+                        );
+                    }
                 }
                 self.save(ctx, &format!("part3_{tag}.png"));
                 self.due = Instant::now() + Duration::from_millis(500);
@@ -618,6 +662,8 @@ impl PreviewTour {
                     self.due = Instant::now() + Duration::from_millis(350);
                     return;
                 }
+                // Set the simulated host LAN IP inside the test so no external env var is needed.
+                app.fake_set_host_ip(Some("192.168.1.50"));
                 if let Some((dish, _router, clients)) = app.fake_router_clients() {
                     let c101 = clients.iter().find(|c| c["clientId"].as_u64() == Some(101));
                     let c103 = clients.iter().find(|c| c["clientId"].as_u64() == Some(103));
@@ -626,6 +672,12 @@ impl PreviewTour {
                     }
                     let protected = app.fake_host_keys(&dish, &clients);
                     println!("P3_HOST_KEYS={protected:?}");
+                    self.check(
+                        "part3-host-safety protects 101, 103, 104",
+                        protected.contains(&"101".to_owned())
+                            && protected.contains(&"103".to_owned())
+                            && protected.contains(&"104".to_owned()),
+                    );
                 }
                 self.due = Instant::now() + Duration::from_millis(500);
             }
@@ -647,6 +699,11 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_HOST_104={msg:?}");
+                self.check(
+                    "part3-host-safety refused 104",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("refused to pause")),
+                );
                 if let Some((dish, router, clients)) = app.fake_router_clients()
                     && let Some(c103) = clients.iter().find(|c| c["clientId"].as_u64() == Some(103))
                 {
@@ -663,6 +720,112 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_HOST_103_JOINED={msg:?}");
+                self.check(
+                    "part3-host-safety refused joined 103",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("refused to pause")),
+                );
+                app.fake_set_host_ip(None);
+                self.step = 99;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    /// Calls `run_device_write` directly with NO known host device and checks it refuses with 0 writes.
+    fn advance_part3_host_unknown_write(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                app.show_network_page();
+                self.due = Instant::now() + Duration::from_millis(900);
+            }
+            1 => {
+                if app.fake_router_clients().is_none() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                if let Some((dish, router, clients)) = app.fake_router_clients()
+                    && let Some(c102) = clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    app.fake_trigger_pause(&dish, &router, c102, true);
+                }
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                let (busy, msg) = app.fake_write_status();
+                if (busy || msg.is_none()) && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_HOST_UNKNOWN={msg:?}");
+                self.check(
+                    "part3-host-unknown refused pause",
+                    msg.as_deref().is_some_and(|m| {
+                        m.to_lowercase()
+                            .contains("doesn't know which connected device")
+                    }),
+                );
+                self.save(ctx, "part3_host_unknown_refused.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    /// Reads a complete config (containing disconnected device 109) so it persists to disk (`0600`).
+    fn advance_part3_restart_save(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                app.show_network_page();
+                self.due = Instant::now() + Duration::from_millis(900);
+            }
+            1 => {
+                if app.fake_router_clients().is_none() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                if let Some((dish, router, clients)) = app.fake_router_clients() {
+                    app.fake_mark_host(&dish, &crate::network::key(&clients[0]));
+                    if let Some(c102) = clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                    {
+                        app.fake_trigger_pause(&dish, &router, c102, true);
+                    }
+                }
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            2 => {
+                let (busy, msg) = app.fake_write_status();
+                if (busy || msg.is_none()) && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_RESTART_SAVE={msg:?}");
+                self.check("part3-restart-save completed read", msg.is_some());
+                self.step = 99;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
@@ -710,6 +873,11 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_SHORT_FIRST={msg:?}");
+                self.check(
+                    "part3-short-list first write confirmed",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("confirmed")),
+                );
                 if let Some((dish, router, clients)) = app.fake_router_clients()
                     && let Some(target) =
                         clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
@@ -727,6 +895,10 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_SHORT_SECOND={msg:?}");
+                self.check(
+                    "part3-short-list second write warns Kids Tablet",
+                    msg.as_deref().is_some_and(|m| m.contains("Kids Tablet")),
+                );
                 self.save(ctx, "part3_short_list.png");
                 self.due = Instant::now() + Duration::from_millis(500);
             }
@@ -821,6 +993,10 @@ impl PreviewTour {
                     return;
                 }
                 println!("P3_LONG_NAME={msg:?}");
+                self.check(
+                    "part3-long-name refused > 64 chars",
+                    msg.as_deref().is_some_and(|m| m.contains("64")),
+                );
                 self.save(ctx, "part3_long_name.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }

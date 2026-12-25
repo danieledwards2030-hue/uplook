@@ -64,6 +64,14 @@ SCENARIOS = (
     "write-host-twice",
     "write-expired-after-send",
     "write-two-dishes",
+    "write-missing-unnamed",
+    "write-empty-unnamed",
+    "write-save-disconnected",
+    "write-missing-disconnected",
+    "write-http-504-applied",
+    "write-http-504-not-applied",
+    "write-unreadable-applied",
+    "write-corrupt-other-no-effect",
 )
 
 
@@ -562,6 +570,11 @@ class State:
                     "groupId": "",
                 }
             )
+        if scenario in ("write-missing-unnamed", "write-empty-unnamed"):
+            for c in self.client_configs:
+                c["givenName"] = ""
+                c["weeklyBlockSchedules"] = []
+                c["groupId"] = ""
 
     def is_dish_refusing(self) -> bool:
         if self.scenario in ("dish-offline", "dish-quiet"):
@@ -844,6 +857,14 @@ def make_handler(state: State):
                     # Drop the connection after applying the write to simulate a lost reply.
                     self.drop_connection()
                     return
+                if isinstance(framed, tuple) and framed[0] == "HTTP":
+                    _, status_code, body_bytes = framed
+                    self.send_response(status_code)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                    return
                 self.send_grpc(framed)
                 return
             self.send_response(404)
@@ -890,8 +911,28 @@ def make_handler(state: State):
                         return grpc_frame(b"", status=14, message="read-back unavailable")
                     if sc == "write-expired-after-send" and st.router_set_config_calls > 0:
                         return grpc_frame(b"", status=16, message="unauthenticated")
-                    if sc in ("write-missing-list", "write-empty-list"):
-                        return grpc_frame(encode_wifi_config_response([]))
+                    if sc in ("write-missing-list", "write-empty-list", "write-missing-unnamed", "write-empty-unnamed"):
+                        return grpc_frame(encode_wifi_config_response(None if "missing" in sc else []))
+                    if sc == "write-save-disconnected":
+                        cfgs = json.loads(json.dumps(st.client_configs))
+                        cfgs.append(
+                            {
+                                "clientId": 109,
+                                "macAddress": "AA:BB:CC:00:00:09",
+                                "givenName": "Spare Camera",
+                                "weeklyBlockSchedules": [
+                                    {
+                                        "groupId": "night",
+                                        "blockRanges": [{"startMinutes": 0, "endMinutes": 360}],
+                                    }
+                                ],
+                                "groupId": "cams",
+                            }
+                        )
+                        return grpc_frame(encode_wifi_config_response(cfgs))
+                    if sc == "write-missing-disconnected":
+                        cfgs = json.loads(json.dumps(st.client_configs))
+                        return grpc_frame(encode_wifi_config_response(cfgs))
                     if sc == "write-short-list":
                         st.short_list_step += 1
                         if st.short_list_step <= 2:
@@ -941,6 +982,22 @@ def make_handler(state: State):
                         if apply_clients:
                             st.client_configs = new_clients
                         return grpc_frame(b"", status=16, message="session expired after send")
+                    if sc == "write-http-504-applied":
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        return ("HTTP", 504, b"Gateway Timeout")
+                    if sc == "write-http-504-not-applied":
+                        return ("HTTP", 504, b"Gateway Timeout")
+                    if sc == "write-unreadable-applied":
+                        if apply_clients:
+                            st.client_configs = new_clients
+                        return ("HTTP", 200, b"\x00\x00\x00\x00\xfftruncated")
+                    if sc == "write-corrupt-other-no-effect":
+                        # Leaves target unchanged, silently erases 101's name for read-back!
+                        for c in st.client_configs:
+                            if c["clientId"] == 101:
+                                c["givenName"] = ""
+                        return grpc_frame(encode_wifi_set_config_response(st.client_configs))
                     if sc == "write-corrupt-other":
                         if apply_clients:
                             st.client_configs = new_clients

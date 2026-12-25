@@ -40,10 +40,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | :-- | :-- |
 | Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; confirm on real hardware) |
 | Speeds by device over hours, not only while the page is open | To do |
-| Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + completeness guard + read-back check of other entries, reversible per-dish join/undo; verified against fake Starlink, try on real hardware) |
+| Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + missing/empty/shortened list guard persisted to `0600` disk cache + read-back check of other entries even on no-effect, reversible per-dish join/undo; verified against fake Starlink, try on real hardware) |
 | Data use by device this month | In progress (recorder reads main client list only; confirm on real hardware when devices are connected) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
-| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + missing/empty/shortened list guard + post-write other-entry check + lost-reply read-back without retry, protects all matching/picked/joined "This Mac" entries with fresh address check right before send, confirmation modal for internet access, one-click Unpause; verified against fake Starlink, try on real hardware) |
+| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + always warns on missing/empty list + `0600` per-router saved-list guard across restarts + post-write other-entry check even on no-effect + read-back without retry on lost reply/HTTP 502-504/unreadable reply, refuses pausing when this Mac is unknown or matches target/joined entries with fresh address check right before send, confirmation modal for internet access, one-click Unpause; verified against fake Starlink, try on real hardware) |
 | Network rules: allowance, schedule or countdown, for a device or a group | Logic ported; needs pausing |
 
 ## Settings

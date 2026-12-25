@@ -1,11 +1,13 @@
 //! What the signed-in Starlink account says about the user's dish. Each load asks the
 //! dish through Starlink, so it repeats only while the window is there to be read.
 
+use crate::device_prefs::SavedRouterConfigs;
 use crate::feed::{RETENTION_MS, Shared, now_ms};
 use crate::login::Login;
 use crate::network;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -241,20 +243,26 @@ pub struct AccountFeed {
 impl AccountFeed {
     pub fn start(login: Login, wake: impl Fn() + Send + 'static) -> Self {
         let account = uplook_recorder::account(login.session, login.vault);
-        let store = uplook_recorder::folder()
-            .ok()
-            .and_then(|folder| Store::open(&folder).ok());
-        Self::spawn(account, store, wake)
+        let folder = uplook_recorder::folder().ok();
+        let store = folder.as_deref().and_then(|dir| Store::open(dir).ok());
+        Self::spawn(account, store, folder, wake)
     }
 
     /// Connect strictly to a local fake Starlink on `127.0.0.1:<port>` for testing.
     pub fn start_local(port: u16, wake: impl Fn() + Send + 'static) -> Self {
         let session = Session::new(vec![("Starlink.Com.Sso".into(), "fake-local".into())]);
         let account = Account::against_local(session, port);
-        Self::spawn(account, None, wake)
+        // Only persist router-configs in a temp folder explicitly passed for restart tests.
+        let configs_folder = std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from);
+        Self::spawn(account, None, configs_folder, wake)
     }
 
-    fn spawn(account: Account, store: Option<Store>, wake: impl Fn() + Send + 'static) -> Self {
+    fn spawn(
+        account: Account,
+        store: Option<Store>,
+        configs_folder: Option<PathBuf>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let (load, asked) = channel();
         let initial_router_err = "Your dish has not named its router yet.";
         let initial_overview = Overview {
@@ -281,7 +289,7 @@ impl AccountFeed {
             devices_read: None,
             router_read: None,
             router_log_read: None,
-            last_saved_clients: HashMap::new(),
+            saved_configs: SavedRouterConfigs::load(configs_folder),
             store,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
@@ -593,8 +601,9 @@ struct Worker {
     devices_read: Option<Instant>,
     router_read: Option<Instant>,
     router_log_read: Option<Instant>,
-    /// Last non-empty `clientConfigs` seen per router id, to catch missing/shortened replies.
-    last_saved_clients: HashMap<String, Vec<Value>>,
+    /// Last complete `clientConfigs` seen per router id, kept on disk (`0600`).
+    /// Never print or log its contents.
+    saved_configs: SavedRouterConfigs,
     /// What the background recorder keeps. Only read here.
     store: Option<Store>,
 }
@@ -803,6 +812,44 @@ impl Worker {
             };
         }
 
+        // 0. Before even reading router config, refuse to pause if this computer is unknown
+        // or the target is this computer (re-checked again right before sending).
+        if paused == Some(true) {
+            let fresh_host = crate::device_prefs::detect_host_identity();
+            let all_protected = crate::device_prefs::host_key_set(
+                &self.router.clients,
+                &fresh_host,
+                safety.chosen_host.as_deref(),
+                &safety.joined,
+            );
+            let any_connected_is_host = self.router.clients.iter().any(|c| {
+                let k = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+                all_protected.contains(&k) || safety.protected_keys.contains(&k)
+            });
+            let target_key = usage_key(Some(client_id), live["macAddress"].as_str());
+            if safety.protected_keys.contains(&target_key)
+                || all_protected.contains(&target_key)
+                || client_is_host(live, &fresh_host)
+            {
+                return DeviceWriteOutcome::Failed {
+                    message: format!(
+                        "Refused to pause {} — pausing yourself would disconnect Uplook.",
+                        crate::device_prefs::HOST_LONG_LABEL
+                    ),
+                    detail: None,
+                };
+            }
+            if !any_connected_is_host {
+                return DeviceWriteOutcome::Failed {
+                    message: format!(
+                        "Refused to pause — Uplook doesn't know which connected device is {}. Pick it on Network first.",
+                        crate::device_prefs::HOST_THIS_LOWER
+                    ),
+                    detail: None,
+                };
+            }
+        }
+
         let redact = |s: String| {
             s.replace(router_id, "the router")
                 .replace(dish_id, "the dish")
@@ -838,16 +885,35 @@ impl Worker {
             };
         }
 
-        // 2. Compare `before["clientConfigs"]` against live devices and earlier reads.
+        // 2. Compare `before["clientConfigs"]` against live devices and persisted saved list.
+        let raw_list_present =
+            matches!(before.get("clientConfigs"), Some(Value::Array(items)) if !items.is_empty());
         let before_entries: Vec<Value> = before["clientConfigs"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let previous = self
-            .last_saved_clients
-            .get(router_id)
-            .map_or(&[][..], Vec::as_slice);
-        let missing = find_missing_configs(&before_entries, &self.router.clients, previous);
+        let previous: Vec<Value> = self.saved_configs.get(router_id).to_vec();
+        // Always stop and ask when clientConfigs is missing, null, or empty — even if nothing else looks wrong.
+        if !raw_list_present && !safety.allow_missing {
+            let missing = find_missing_configs(&[], &self.router.clients, &previous);
+            let msg = if missing.is_empty() {
+                "The router reported no saved device settings. Continuing could erase saved names and schedules on your router.".into()
+            } else {
+                format!(
+                    "The router reported no saved device settings. Continuing could erase saved names and schedules on your router (expected: {}).",
+                    missing.join(", ")
+                )
+            };
+            return DeviceWriteOutcome::NeedsConfirmMissing {
+                message: msg,
+                missing,
+                client_id,
+                paused,
+                new_name: trimmed_name.map(str::to_owned),
+                live: live.clone(),
+            };
+        }
+        let missing = find_missing_configs(&before_entries, &self.router.clients, &previous);
         if !missing.is_empty() && !safety.allow_missing {
             let noun = if missing.len() == 1 {
                 "entry"
@@ -868,6 +934,12 @@ impl Worker {
                 live: live.clone(),
             };
         }
+        // Persist every complete config read immediately (not only after a confirmed write).
+        // Never replaces with a shorter list unless the user chose "Save anyway".
+        if !before_entries.is_empty() {
+            self.saved_configs
+                .update(router_id, &before_entries, safety.allow_missing);
+        }
 
         // 3. Re-detect this computer's addresses RIGHT before sending a pause.
         if paused == Some(true) {
@@ -882,6 +954,10 @@ impl Worker {
             let config_entry = before_entries
                 .iter()
                 .find(|c| c["clientId"].as_u64() == Some(client_id));
+            let any_connected_is_host = self.router.clients.iter().any(|c| {
+                let k = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+                all_protected.contains(&k) || safety.protected_keys.contains(&k)
+            });
             let is_self = safety.protected_keys.contains(&target_key)
                 || all_protected.contains(&target_key)
                 || client_is_host(live, &fresh_host)
@@ -891,6 +967,15 @@ impl Worker {
                     message: format!(
                         "Refused to pause {} — pausing yourself would disconnect Uplook.",
                         crate::device_prefs::HOST_LONG_LABEL
+                    ),
+                    detail: None,
+                };
+            }
+            if !any_connected_is_host {
+                return DeviceWriteOutcome::Failed {
+                    message: format!(
+                        "Refused to pause — Uplook doesn't know which connected device is {}. Pick it on Network first.",
+                        crate::device_prefs::HOST_THIS_LOWER
                     ),
                     detail: None,
                 };
@@ -918,12 +1003,37 @@ impl Worker {
                 CloudError::Unreachable(_) => {
                     ambiguous_kind = Some("connection");
                 }
+                CloudError::Http {
+                    status: 502..=504, ..
+                } => {
+                    ambiguous_kind = Some("timeout");
+                }
+                CloudError::Unreadable(_) => {
+                    ambiguous_kind = Some("unreadable");
+                }
+                CloudError::Device(dev) if matches!(dev.http_status, Some(502..=504)) => {
+                    ambiguous_kind = Some("timeout");
+                }
                 CloudError::Device(dev) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
                     ambiguous_kind = Some("timeout");
+                }
+                CloudError::Device(dev)
+                    if dev.grpc_status == 2.0
+                        && matches!(dev.http_status, None | Some(200..=299)) =>
+                {
+                    ambiguous_kind = Some("unreadable");
                 }
                 CloudError::SignedOut => {
                     ambiguous_kind = Some("expired");
                     expired_after_send = true;
+                }
+                CloudError::Device(dev) if dev.http_status.is_some() => {
+                    return DeviceWriteOutcome::Failed {
+                        message:
+                            "Couldn't apply the change right now. Nothing was saved to send later."
+                                .into(),
+                        detail: Some(redact(dev.to_string())),
+                    };
                 }
                 CloudError::Device(dev) => {
                     let msg = if dev.grpc_status == 10.0 {
@@ -994,29 +1104,51 @@ impl Worker {
             (_, Some(want_name), Some(c)) => c["givenName"].as_str() == Some(want_name),
             _ => false,
         };
+        // Compare the read-back against BOTH `before_entries` and the saved list from disk,
+        // even when the user's own change did not take effect.
+        let mut changed_others =
+            find_changed_other_entries(&before_entries, &after_entries, client_id);
+        for item in find_changed_other_entries(&previous, &after_entries, client_id) {
+            if !changed_others.contains(&item) {
+                changed_others.push(item);
+            }
+        }
+
+        // Update the persisted list if this read-back is complete (or user allowed shorter).
+        if !after_entries.is_empty() || safety.allow_missing {
+            self.saved_configs
+                .update(router_id, &after_entries, safety.allow_missing);
+        }
+
         if !confirmed {
-            let msg = match ambiguous_kind {
-                Some("connection") | Some("timeout") => {
+            let mut msg = match ambiguous_kind {
+                Some("connection") => {
                     "Connection dropped before the router replied, and a check shows the change did not take effect."
+                        .to_owned()
+                }
+                Some("timeout") => {
+                    "The request timed out while waiting, and a check shows the change did not take effect."
+                        .to_owned()
+                }
+                Some("unreadable") => {
+                    "Couldn't read the router's reply, and a check shows the change did not take effect."
+                        .to_owned()
                 }
                 Some("expired") => {
                     "Your login expired while saving, and a check shows the change did not take effect."
+                        .to_owned()
                 }
-                _ => "The router accepted the request, but the change did not take effect.",
+                _ => "The router accepted the request, but the change did not take effect."
+                    .to_owned(),
             };
-            return DeviceWriteOutcome::NoEffect {
-                message: msg.into(),
-            };
+            if !changed_others.is_empty() {
+                msg.push_str(&format!(
+                    " Warning: another device's saved settings changed unexpectedly ({}). Check your Starlink app.",
+                    changed_others.join(", ")
+                ));
+            }
+            return DeviceWriteOutcome::NoEffect { message: msg };
         }
-
-        // Remember the confirmed saved list for future completeness checks.
-        if !after_entries.is_empty() || safety.allow_missing {
-            self.last_saved_clients
-                .insert(router_id.to_owned(), after_entries.clone());
-        }
-
-        // 6. Verify every other device's entry is unchanged in the read-back.
-        let changed_others = find_changed_other_entries(&before_entries, &after_entries, client_id);
 
         // 7. Update cached live client only after the router confirmed it.
         if let Some(client) = self
@@ -1035,6 +1167,28 @@ impl Worker {
         lock(&self.overview).router = Arc::new(self.router.clone());
 
         let base_msg = match (paused, trimmed_name, ambiguous_kind) {
+            (Some(true), _, Some("timeout")) => {
+                "The request timed out while waiting, but your router confirmed the device is paused."
+                    .to_owned()
+            }
+            (Some(false), _, Some("timeout")) => {
+                "The request timed out while waiting, but your router confirmed the device is unpaused."
+                    .to_owned()
+            }
+            (_, Some(n), Some("timeout")) => {
+                format!("The request timed out while waiting, but your router confirmed the name \"{n}\".")
+            }
+            (Some(true), _, Some("unreadable")) => {
+                "Couldn't read the router's reply, but your router confirmed the device is paused."
+                    .to_owned()
+            }
+            (Some(false), _, Some("unreadable")) => {
+                "Couldn't read the router's reply, but your router confirmed the device is unpaused."
+                    .to_owned()
+            }
+            (_, Some(n), Some("unreadable")) => {
+                format!("Couldn't read the router's reply, but your router confirmed the name \"{n}\".")
+            }
             (Some(true), _, Some(_)) => {
                 "Connection dropped while waiting, but your router confirmed the device is paused."
                     .to_owned()
