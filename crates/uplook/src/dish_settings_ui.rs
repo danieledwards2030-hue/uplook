@@ -674,6 +674,19 @@ impl DishSettingsPage {
                         self.queue_sleep_confirm(&current);
                     }
                 });
+                render_dish_card_status(
+                    ui,
+                    DishWriteTarget::Sleep,
+                    self.write_rx.is_some() && !write_is_other_dish,
+                    self.write_target,
+                    if banner_is_other_dish {
+                        None
+                    } else {
+                        self.banner.as_ref()
+                    },
+                    self.banner_target,
+                    &mut self.banner_seen,
+                );
             });
 
             ui.add_space(12.0);
