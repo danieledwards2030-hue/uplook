@@ -41,11 +41,18 @@ pub struct Shown {
 struct ExpiredSnapshot {
     shown: Shown,
     loaded_ms: Option<f64>,
-    dish_name: Option<String>,
+    dish_label: Option<String>,
     plan: Option<Arc<ServiceLine>>,
     router: Arc<Router>,
     main_router: Result<String, String>,
     router_bypass: bool,
+}
+
+fn format_dish_label(name: Option<&str>, index: usize) -> String {
+    match name {
+        Some(n) => format!("Dish: {n}"),
+        None => format!("Dish {}", index + 1),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,8 +293,7 @@ impl App {
 
     fn begin_sign_in(&mut self, ctx: &egui::Context) {
         self.account_error = None;
-        self.login_expired = false;
-        self.expired = None;
+        // Keep any expired-login snapshot and message visible until sign-in actually succeeds.
         let ctx = ctx.clone();
         self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
     }
@@ -371,63 +377,77 @@ impl App {
 
     fn dish_area(&mut self, ui: &mut egui::Ui) {
         let mut switch_dish: Option<usize> = None;
-        if let Some(account) = &self.account {
-            let ov = account.overview();
-            let count = ov.reported_ms.len();
-            let chosen = ov.chosen;
-            let name_at = |at: usize| {
-                ov.dish_names
-                    .get(at)
-                    .and_then(|n| n.as_deref())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Dish {}", at + 1))
-            };
-            if count > 0 {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-                dish_icon(ui.painter(), icon_rect, MUTED);
-            }
-            match count {
-                0 => {}
-                1 => {
-                    ui.label(
-                        RichText::new(format!("Dish: {}", name_at(0)))
-                            .strong()
-                            .color(TEXT)
-                            .size(13.0),
-                    );
-                }
-                _ => {
-                    ui.add_enabled_ui(!ov.loading, |ui| {
-                        egui::ComboBox::from_id_salt("top_dish_picker")
-                            .width(136.0)
-                            .selected_text(format!("Dish: {}", name_at(chosen)))
-                            .show_ui(ui, |ui| {
-                                for at in 0..count {
-                                    if ui.selectable_label(at == chosen, name_at(at)).clicked() {
-                                        switch_dish = Some(at);
+        let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+        // Draw icon on the left of the name even inside the wide top bar's right-to-left row.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(account) = &self.account {
+                let ov = account.overview();
+                let count = ov.reported_ms.len();
+                let chosen = ov.chosen;
+                let raw_name = |at: usize| ov.dish_names.get(at).and_then(|n| n.as_deref());
+                let label_at = |at: usize| format_dish_label(raw_name(at), at);
+                let draw_icon = |ui: &mut egui::Ui| {
+                    if count > 0 {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                        dish_icon(ui.painter(), icon_rect, MUTED);
+                    }
+                };
+                let mut draw_name = |ui: &mut egui::Ui| match count {
+                    0 => {}
+                    1 => {
+                        ui.label(RichText::new(label_at(0)).strong().color(TEXT).size(13.0));
+                    }
+                    _ => {
+                        ui.add_enabled_ui(!ov.loading, |ui| {
+                            egui::ComboBox::from_id_salt("top_dish_picker")
+                                .width(136.0)
+                                .selected_text(label_at(chosen))
+                                .show_ui(ui, |ui| {
+                                    for at in 0..count {
+                                        let item = raw_name(at)
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| format!("Dish {}", at + 1));
+                                        if ui.selectable_label(at == chosen, item).clicked() {
+                                            switch_dish = Some(at);
+                                        }
                                     }
-                                }
-                            });
-                    });
+                                });
+                        });
+                    }
+                };
+                if rtl {
+                    draw_name(ui);
+                    draw_icon(ui);
+                } else {
+                    draw_icon(ui);
+                    draw_name(ui);
+                }
+                drop(ov);
+                if let Some(dish) = switch_dish {
+                    account.load(dish);
+                }
+            } else if self.login_expired
+                && let Some(label) = self.expired.as_ref().and_then(|e| e.dish_label.as_deref())
+            {
+                let draw_icon = |ui: &mut egui::Ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                    dish_icon(ui.painter(), icon_rect, MUTED.gamma_multiply(0.65));
+                };
+                let draw_label = |ui: &mut egui::Ui| {
+                    ui.label(RichText::new(label).color(MUTED).size(13.0));
+                };
+                if rtl {
+                    draw_label(ui);
+                    draw_icon(ui);
+                } else {
+                    draw_icon(ui);
+                    draw_label(ui);
                 }
             }
-            drop(ov);
-            if let Some(dish) = switch_dish {
-                account.load(dish);
-            }
-        } else if self.login_expired
-            && let Some(name) = self.expired.as_ref().and_then(|e| e.dish_name.as_deref())
-        {
-            let (icon_rect, _) =
-                ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-            dish_icon(ui.painter(), icon_rect, MUTED.gamma_multiply(0.65));
-            ui.label(
-                RichText::new(format!("Dish: {name}"))
-                    .color(MUTED)
-                    .size(13.0),
-            );
-        }
+        });
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -758,10 +778,13 @@ impl eframe::App for App {
             .is_some_and(|account| account.overview().signed_out)
         {
             if let Some(account) = self.account.take() {
-                let dish_name = Self::current_dish_name(&account);
                 let live = account.live.read();
                 let ov = account.overview();
                 let has_dish = !ov.reported_ms.is_empty();
+                let dish_label = has_dish.then(|| {
+                    let raw = ov.dish_names.get(ov.chosen).and_then(|n| n.as_deref());
+                    format_dish_label(raw, ov.chosen)
+                });
                 let bypass = ov
                     .main_router
                     .as_ref()
@@ -777,7 +800,7 @@ impl eframe::App for App {
                 self.expired = Some(ExpiredSnapshot {
                     shown: snap_shown,
                     loaded_ms: ov.loaded_ms,
-                    dish_name: has_dish.then_some(dish_name),
+                    dish_label,
                     plan: ov.plan.clone(),
                     router: ov.router.clone(),
                     main_router: ov.main_router.clone(),

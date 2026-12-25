@@ -117,11 +117,22 @@ pub fn brand_mark(ui: &mut egui::Ui, size: f32) {
             handle
         });
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let rounding = CornerRadius::same((size * 188.0 / 832.0).round() as u8);
+    // Subtle light rim keeps the dark icon squircle legible against the dark top bar
+    // without changing the icon design itself.
+    ui.painter()
+        .rect_filled(rect.expand(1.0), rounding, Color32::from_rgb(46, 52, 64));
     ui.painter().image(
         tex.id(),
         rect,
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
+    );
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(186, 202, 232, 95)),
+        StrokeKind::Outside,
     );
 }
 

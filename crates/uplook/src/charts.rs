@@ -198,6 +198,7 @@ impl Chart<'_> {
                 .y_axis_min_width(32.0)
                 .custom_y_axes(vec![y_axis])
                 .grid_spacing(egui::Rangef::new(10.0, 20.0))
+                .grid_color(Color32::from_rgba_unmultiplied(154, 160, 166, 36))
                 .allow_drag(false)
                 .allow_zoom(false)
                 .allow_scroll(false)
@@ -208,6 +209,14 @@ impl Chart<'_> {
                 .include_y(y_top)
                 .show_background(false)
                 .y_grid_spacer(move |_| y_marks.clone())
+                .x_grid_spacer(uniform_grid_spacer(move |_| {
+                    let step = match across {
+                        a if a <= 8.0 => 2.0,
+                        a if a <= 20.0 => 5.0,
+                        _ => 15.0,
+                    };
+                    [step, step * 2.0, step * 4.0]
+                }))
                 .x_axis_formatter(move |mark, _| match mark.value {
                     v if v > -0.01 => "now".into(),
                     v => format!("{v:.0} {unit}"),
