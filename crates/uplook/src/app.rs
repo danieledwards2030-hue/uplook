@@ -273,6 +273,12 @@ impl App {
         }
     }
 
+    pub fn fake_write_waiting_lock(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.overview().write_waiting_lock)
+    }
+
     pub fn fake_trigger_rename(
         &mut self,
         dish_id: &str,

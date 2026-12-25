@@ -158,6 +158,7 @@ impl PreviewTour {
             "part3-short-list" => self.advance_part3_short_list(app, ctx),
             "part3-dish-switch" => self.advance_part3_dish_switch(app, ctx),
             "part3-long-name" => self.advance_part3_long_name(app, ctx),
+            "part4-lock" => self.advance_part4_lock(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -999,6 +1000,96 @@ impl PreviewTour {
                 );
                 self.save(ctx, "part3_long_name.png");
                 self.due = Instant::now() + Duration::from_millis(400);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part4_lock(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        let expect =
+            std::env::var("UPLOOK_PREVIEW_LOCK_EXPECT").unwrap_or_else(|_| "release".into());
+        match self.step {
+            0 => {
+                app.show_page(Page::Network);
+                if app.fake_router_clients().is_none() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                if let Some((dish, router, clients)) = app.fake_router_clients() {
+                    let c101 = clients
+                        .iter()
+                        .find(|c| c["clientId"].as_u64() == Some(101))
+                        .cloned();
+                    let c102 = clients
+                        .iter()
+                        .find(|c| c["clientId"].as_u64() == Some(102))
+                        .cloned();
+                    if let (Some(c101), Some(c102)) = (c101, c102) {
+                        app.fake_mark_host(&dish, &crate::network::key(&c101));
+                        app.fake_trigger_pause(&dish, &router, &c102, true);
+                        self.due = Instant::now() + Duration::from_millis(250);
+                    } else {
+                        self.check("part4-lock clients 101 and 102 present", false);
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
+                } else {
+                    self.check("part4-lock router clients loaded", false);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+            }
+            1 => {
+                let waiting = app.fake_write_waiting_lock();
+                if !waiting && self.retries < 30 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(150);
+                    return;
+                }
+                println!("P4_LOCK_WAITING={waiting}");
+                self.check("part4-lock entered waiting state", waiting);
+                self.save(ctx, "part4_lock_waiting.png");
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(300);
+            }
+            2 => {
+                let (busy, msg) = app.fake_write_status();
+                let max_retries = if expect == "timeout" { 160 } else { 40 };
+                if (busy || msg.is_none()) && self.retries < max_retries {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P4_LOCK_DONE={expect} msg={msg:?}");
+                match expect.as_str() {
+                    "timeout" => {
+                        self.check(
+                            "part4-lock timed out after 30s with clear message",
+                            msg.as_deref()
+                                .is_some_and(|m| m.contains("Timed out after 30 seconds")),
+                        );
+                    }
+                    _ => {
+                        self.check(
+                            "part4-lock completed and confirmed pause",
+                            msg.as_deref()
+                                .is_some_and(|m| m.to_lowercase().contains("confirmed")),
+                        );
+                    }
+                }
+                self.check(
+                    "part4-lock cleared waiting flag",
+                    !app.fake_write_waiting_lock(),
+                );
+                self.save(ctx, &format!("part4_lock_{expect}.png"));
+                self.due = Instant::now() + Duration::from_millis(300);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

@@ -1,0 +1,776 @@
+//! Shared router write flow and cross-process lock, used by both the desktop app
+//! and the background recorder so only one write runs at a time and every write
+//! follows the same pre-read -> check -> single write -> single read-back sequence.
+
+use crate::{Account, CloudError, MAX_DEVICE_NAME_CHARS, router_config_is_complete};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const LOCK_FILE: &str = "router-write.lock";
+pub const SAVED_CONFIGS_FILE: &str = "router-configs.json";
+/// How long the app waits for another process's router write lock before giving up.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Path to the shared router write lock file inside `folder`.
+pub fn lock_path(folder: &Path) -> PathBuf {
+    folder.join(LOCK_FILE)
+}
+
+/// Held OS advisory file lock guarding router writes. Dropping releases it; if the
+/// owning process crashes, the OS releases the lock immediately.
+pub struct RouterWriteGuard(#[allow(dead_code)] File);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockError {
+    TimedOut,
+    Io(String),
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => write!(f, "timed out waiting for the router write lock"),
+            Self::Io(why) => write!(f, "could not open the router write lock: {why}"),
+        }
+    }
+}
+impl std::error::Error for LockError {}
+
+fn open_lock_file(folder: &Path) -> Result<File, std::io::Error> {
+    fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
+    }
+    let path = lock_path(folder);
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Try to acquire the shared router write lock without blocking.
+pub fn try_acquire_router_lock(folder: &Path) -> Result<Option<RouterWriteGuard>, LockError> {
+    let file = open_lock_file(folder).map_err(|e| LockError::Io(e.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(RouterWriteGuard(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(LockError::Io(err.to_string())),
+    }
+}
+
+/// Acquire the shared router write lock, polling until `timeout` elapses.
+/// Calls `on_waiting(true)` as soon as contention is detected and `on_waiting(false)`
+/// once the lock is acquired or waiting stops.
+pub fn acquire_router_lock(
+    folder: &Path,
+    timeout: Duration,
+    mut on_waiting: impl FnMut(bool),
+) -> Result<RouterWriteGuard, LockError> {
+    let file = open_lock_file(folder).map_err(|e| LockError::Io(e.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => return Ok(RouterWriteGuard(file)),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(err)) => return Err(LockError::Io(err.to_string())),
+    }
+
+    on_waiting(true);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            on_waiting(false);
+            return Err(LockError::TimedOut);
+        }
+        let sleep_for = (deadline - now).min(LOCK_POLL_INTERVAL);
+        std::thread::sleep(sleep_for);
+        match file.try_lock() {
+            Ok(()) => {
+                on_waiting(false);
+                return Ok(RouterWriteGuard(file));
+            }
+            Err(TryLockError::WouldBlock) => continue,
+            Err(TryLockError::Error(err)) => {
+                on_waiting(false);
+                return Err(LockError::Io(err.to_string()));
+            }
+        }
+    }
+}
+
+/// Atomically write JSON to `dir/name` with user-only permissions (`0600` on Unix).
+pub fn write_private_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let target = dir.join(name);
+    let partial = dir.join(format!("{name}.new"));
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&partial)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&partial, &target)?;
+    Ok(())
+}
+
+/// Per-router last complete `clientConfigs` list, stored on disk with user-only permissions
+/// (`0600` on Unix) so missing/shortened lists are caught even across restarts and for
+/// disconnected devices. Never print or log its contents.
+#[derive(Debug, Default)]
+pub struct SavedRouterConfigs {
+    folder: Option<PathBuf>,
+    routers: HashMap<String, Vec<Value>>,
+}
+
+impl SavedRouterConfigs {
+    pub fn load(folder: Option<PathBuf>) -> Self {
+        let routers = folder
+            .as_deref()
+            .and_then(|dir| fs::read_to_string(dir.join(SAVED_CONFIGS_FILE)).ok())
+            .and_then(|text| serde_json::from_str::<HashMap<String, Vec<Value>>>(&text).ok())
+            .unwrap_or_default();
+        Self { folder, routers }
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Re-read the saved list from disk (used after acquiring the shared lock so the
+    /// latest list written by another process is visible).
+    pub fn reload(&mut self) {
+        let Some(dir) = self.folder.as_deref() else {
+            return;
+        };
+        if let Ok(text) = fs::read_to_string(dir.join(SAVED_CONFIGS_FILE))
+            && let Ok(routers) = serde_json::from_str::<HashMap<String, Vec<Value>>>(&text)
+        {
+            self.routers = routers;
+        }
+    }
+
+    pub fn get(&self, router_id: &str) -> &[Value] {
+        self.routers.get(router_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Update stored entries for `router_id`.
+    /// Refuses empty lists and refuses replacing a stored list with one missing any
+    /// previously saved device unless `allow_shorter` is true (user chose "Save anyway").
+    pub fn update(&mut self, router_id: &str, entries: &[Value], allow_shorter: bool) -> bool {
+        if entries.is_empty() && !allow_shorter {
+            return false;
+        }
+        if !allow_shorter && let Some(existing) = self.routers.get(router_id) {
+            let missing_any = existing.iter().any(|prev| {
+                let cid = prev["clientId"].as_u64();
+                let mac = prev["macAddress"].as_str();
+                !entries.iter().any(|cur| entry_matches_id(cur, cid, mac))
+            });
+            if missing_any {
+                return false;
+            }
+        }
+        if entries.is_empty() {
+            self.routers.remove(router_id);
+        } else {
+            self.routers.insert(router_id.to_owned(), entries.to_vec());
+        }
+        self.save();
+        true
+    }
+
+    fn save(&self) {
+        let Some(dir) = self.folder.as_deref() else {
+            return;
+        };
+        let _ = write_private_json(dir, SAVED_CONFIGS_FILE, &self.routers);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceWriteOutcome {
+    Confirmed {
+        message: String,
+    },
+    ConfirmedWithWarning {
+        message: String,
+    },
+    NeedsConfirmMissing {
+        message: String,
+        missing: Vec<String>,
+        client_id: u64,
+        paused: Option<bool>,
+        new_name: Option<String>,
+        live: Value,
+    },
+    NoEffect {
+        message: String,
+    },
+    Failed {
+        message: String,
+        detail: Option<String>,
+    },
+    SignedOut,
+}
+
+pub struct DeviceWriteRequest<'a> {
+    pub dish_id: &'a str,
+    pub router_id: &'a str,
+    pub client_id: u64,
+    pub paused: Option<bool>,
+    pub new_name: Option<&'a str>,
+    pub live: &'a Value,
+    pub live_clients: &'a [Value],
+    pub allow_missing: bool,
+    pub lock_folder: Option<&'a Path>,
+    pub lock_timeout: Duration,
+}
+
+/// Caller-supplied hooks for dish/host checks, lock-wait UI updates, and sign-out state.
+pub trait WriteHooks {
+    /// Ensure the caller is still targeting the right dish/router (checked before and after pre-read).
+    fn still_valid(&self) -> Result<(), String>;
+    /// Refuse pausing this computer (checked before pre-read and again right before sending).
+    fn check_host(&self, config_entry: Option<&Value>) -> Result<(), String>;
+    /// Called with `true` when waiting on another process's router write lock, `false` when done waiting.
+    fn on_waiting_lock(&mut self, _waiting: bool) {}
+    /// Called if Starlink rejects the session.
+    fn on_signed_out(&mut self) {}
+    /// Called immediately before sending the single write request (after pre-read and checks pass).
+    fn before_send(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub fn is_permanently_blocked(entry: &Value) -> bool {
+    entry["weeklyBlockSchedules"]
+        .as_array()
+        .is_some_and(|s| s.iter().any(|x| x["groupId"] == "_permanent"))
+}
+
+pub fn config_entry_label(entry: &Value) -> String {
+    entry["givenName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry["name"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| entry["macAddress"].as_str().filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            entry["clientId"]
+                .as_u64()
+                .map_or("device".to_owned(), |id| format!("device #{id}"))
+        })
+}
+
+pub fn entry_matches_id(a: &Value, id: Option<u64>, mac: Option<&str>) -> bool {
+    if let Some(cid) = id
+        && a["clientId"].as_u64() == Some(cid)
+    {
+        return true;
+    }
+    if let Some(m) = mac.filter(|s| !s.is_empty())
+        && a["macAddress"]
+            .as_str()
+            .is_some_and(|am| am.eq_ignore_ascii_case(m))
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks whether any device known to have saved settings or paused state is missing
+/// from `current` (comparing against live clients and any earlier `wifiGetConfig` read).
+pub fn find_missing_configs(current: &[Value], live: &[Value], previous: &[Value]) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for c in live {
+        let has_name = c["givenName"].as_str().is_some_and(|s| !s.is_empty());
+        let is_paused = c["blocked"] == true;
+        if !has_name && !is_paused {
+            continue;
+        }
+        let cid = c["clientId"].as_u64();
+        let mac = c["macAddress"].as_str();
+        if !current.iter().any(|cur| entry_matches_id(cur, cid, mac)) {
+            let lbl = config_entry_label(c);
+            if seen_ids.insert(lbl.clone()) {
+                missing.push(lbl);
+            }
+        }
+    }
+    for prev in previous {
+        let cid = prev["clientId"].as_u64();
+        let mac = prev["macAddress"].as_str();
+        if !current.iter().any(|cur| entry_matches_id(cur, cid, mac)) {
+            let lbl = config_entry_label(prev);
+            if seen_ids.insert(lbl.clone()) {
+                missing.push(lbl);
+            }
+        }
+    }
+    missing
+}
+
+fn normalized_entry(entry: &Value) -> (String, String, Vec<Value>, String) {
+    let mac = entry["macAddress"].as_str().unwrap_or("").to_lowercase();
+    let name = entry["givenName"].as_str().unwrap_or("").to_owned();
+    let group = entry["groupId"].as_str().unwrap_or("").to_owned();
+    let scheds = entry["weeklyBlockSchedules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    (mac, name, scheds, group)
+}
+
+/// Verifies every device other than `target_id` stayed identical between `before` and `after`.
+pub fn find_changed_other_entries(
+    before: &[Value],
+    after: &[Value],
+    target_id: u64,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for old in before {
+        let Some(cid) = old["clientId"].as_u64() else {
+            continue;
+        };
+        if cid == target_id {
+            continue;
+        }
+        match after.iter().find(|n| n["clientId"].as_u64() == Some(cid)) {
+            None => changed.push(format!("{} (missing)", config_entry_label(old))),
+            Some(new) if normalized_entry(old) != normalized_entry(new) => {
+                changed.push(format!("{} (changed)", config_entry_label(old)))
+            }
+            Some(_) => {}
+        }
+    }
+    changed
+}
+
+/// Safe lock -> pre-read -> verify completeness & host -> write once -> single read-back confirm.
+/// Never retries a write and never queues changes while unreachable.
+pub fn execute_device_write(
+    account: &mut Account,
+    saved_configs: &mut SavedRouterConfigs,
+    req: &DeviceWriteRequest<'_>,
+    hooks: &mut impl WriteHooks,
+) -> DeviceWriteOutcome {
+    let trimmed_name = req.new_name.map(str::trim);
+    if let Some(name) = trimmed_name
+        && name.chars().count() > MAX_DEVICE_NAME_CHARS
+    {
+        return DeviceWriteOutcome::Failed {
+            message: format!("Device names must be {MAX_DEVICE_NAME_CHARS} characters or fewer."),
+            detail: None,
+        };
+    }
+
+    if let Err(message) = hooks.still_valid() {
+        return DeviceWriteOutcome::Failed {
+            message,
+            detail: None,
+        };
+    }
+
+    // 0. Before even reading router config (or waiting for lock), refuse to pause if this
+    // computer is unknown or the target is this computer (re-checked again right before sending).
+    if req.paused == Some(true)
+        && let Err(message) = hooks.check_host(None)
+    {
+        return DeviceWriteOutcome::Failed {
+            message,
+            detail: None,
+        };
+    }
+
+    // Acquire the shared cross-process router write lock (released automatically on drop or crash).
+    let _guard = match req.lock_folder {
+        Some(folder) => match acquire_router_lock(folder, req.lock_timeout, |waiting| {
+            hooks.on_waiting_lock(waiting);
+        }) {
+            Ok(guard) => Some(guard),
+            Err(LockError::TimedOut) => {
+                return DeviceWriteOutcome::Failed {
+                    message: format!(
+                        "Timed out after {} seconds waiting for a rule to finish. Nothing was changed — try again.",
+                        req.lock_timeout.as_secs()
+                    ),
+                    detail: None,
+                };
+            }
+            Err(LockError::Io(err)) => {
+                return DeviceWriteOutcome::Failed {
+                    message: "Couldn't lock router settings, so nothing was changed.".into(),
+                    detail: Some(err),
+                };
+            }
+        },
+        None => None,
+    };
+
+    // Re-read the saved router list under the lock so another process's updates are visible.
+    saved_configs.reload();
+
+    let redact = |s: String| {
+        s.replace(req.router_id, "the router")
+            .replace(req.dish_id, "the dish")
+    };
+
+    // 1. Pre-write read immediately before sending.
+    let before = match account.router_config(req.router_id) {
+        Ok(cfg) => cfg,
+        Err(CloudError::SignedOut) => {
+            hooks.on_signed_out();
+            return DeviceWriteOutcome::SignedOut;
+        }
+        Err(err) => {
+            return DeviceWriteOutcome::Failed {
+                message: "Couldn't read current router settings, so nothing was changed.".into(),
+                detail: Some(redact(err.to_string())),
+            };
+        }
+    };
+    if !router_config_is_complete(&before) {
+        return DeviceWriteOutcome::Failed {
+            message: "Router settings looked incomplete, so nothing was changed.".into(),
+            detail: None,
+        };
+    }
+
+    // Re-check dish switch after pre-read so a switch mid-write never sends to the wrong dish.
+    if let Err(message) = hooks.still_valid() {
+        return DeviceWriteOutcome::Failed {
+            message,
+            detail: None,
+        };
+    }
+
+    // 2. Compare `before["clientConfigs"]` against live devices and persisted saved list.
+    let raw_list_present =
+        matches!(before.get("clientConfigs"), Some(Value::Array(items)) if !items.is_empty());
+    let before_entries: Vec<Value> = before["clientConfigs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let previous: Vec<Value> = saved_configs.get(req.router_id).to_vec();
+    // Always stop and ask when clientConfigs is missing, null, or empty — even if nothing else looks wrong.
+    if !raw_list_present && !req.allow_missing {
+        let missing = find_missing_configs(&[], req.live_clients, &previous);
+        let msg = if missing.is_empty() {
+            "The router reported no saved device settings. Continuing could erase saved names and schedules on your router.".into()
+        } else {
+            format!(
+                "The router reported no saved device settings. Continuing could erase saved names and schedules on your router (expected: {}).",
+                missing.join(", ")
+            )
+        };
+        return DeviceWriteOutcome::NeedsConfirmMissing {
+            message: msg,
+            missing,
+            client_id: req.client_id,
+            paused: req.paused,
+            new_name: trimmed_name.map(str::to_owned),
+            live: req.live.clone(),
+        };
+    }
+    let missing = find_missing_configs(&before_entries, req.live_clients, &previous);
+    if !missing.is_empty() && !req.allow_missing {
+        let noun = if missing.len() == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        let msg = format!(
+            "The router's saved device list is missing {} {noun} that Uplook expected ({}). Saving now could erase their names or schedules if the list was cut short.",
+            missing.len(),
+            missing.join(", ")
+        );
+        return DeviceWriteOutcome::NeedsConfirmMissing {
+            message: msg,
+            missing,
+            client_id: req.client_id,
+            paused: req.paused,
+            new_name: trimmed_name.map(str::to_owned),
+            live: req.live.clone(),
+        };
+    }
+    // Persist every complete config read immediately (not only after a confirmed write).
+    // Never replaces with a shorter list unless the user chose "Save anyway".
+    if !before_entries.is_empty() {
+        saved_configs.update(req.router_id, &before_entries, req.allow_missing);
+    }
+
+    // 3. Re-detect this computer's addresses RIGHT before sending a pause.
+    if req.paused == Some(true) {
+        let config_entry = before_entries
+            .iter()
+            .find(|c| c["clientId"].as_u64() == Some(req.client_id));
+        if let Err(message) = hooks.check_host(config_entry) {
+            return DeviceWriteOutcome::Failed {
+                message,
+                detail: None,
+            };
+        }
+    }
+
+    // Allow callers (e.g., rule engine in Step B) to record intent before sending.
+    if let Err(message) = hooks.before_send() {
+        return DeviceWriteOutcome::Failed {
+            message,
+            detail: None,
+        };
+    }
+
+    // 4. Single narrow write (NEVER retried automatically).
+    let write_res = if let Some(want_paused) = req.paused {
+        account.set_device_paused(req.router_id, &before, req.client_id, want_paused, req.live)
+    } else if let Some(name) = trimmed_name {
+        account.rename_device(req.router_id, &before, req.client_id, name, req.live)
+    } else {
+        return DeviceWriteOutcome::Failed {
+            message: "Nothing to change.".into(),
+            detail: None,
+        };
+    };
+
+    let mut ambiguous_kind: Option<&'static str> = None;
+    let mut expired_after_send = false;
+    if let Err(err) = write_res {
+        match err {
+            CloudError::Unreachable(_) => {
+                ambiguous_kind = Some("connection");
+            }
+            CloudError::Http {
+                status: 502..=504, ..
+            } => {
+                ambiguous_kind = Some("timeout");
+            }
+            CloudError::Unreadable(_) => {
+                ambiguous_kind = Some("unreadable");
+            }
+            CloudError::Device(dev) if matches!(dev.http_status, Some(502..=504)) => {
+                ambiguous_kind = Some("timeout");
+            }
+            CloudError::Device(dev) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
+                ambiguous_kind = Some("timeout");
+            }
+            CloudError::Device(dev)
+                if dev.grpc_status == 2.0 && matches!(dev.http_status, None | Some(200..=299)) =>
+            {
+                ambiguous_kind = Some("unreadable");
+            }
+            CloudError::SignedOut => {
+                ambiguous_kind = Some("expired");
+                expired_after_send = true;
+            }
+            CloudError::Device(dev) if dev.http_status.is_some() => {
+                return DeviceWriteOutcome::Failed {
+                    message:
+                        "Couldn't apply the change right now. Nothing was saved to send later."
+                            .into(),
+                    detail: Some(redact(dev.to_string())),
+                };
+            }
+            CloudError::Device(dev) => {
+                let msg = if dev.grpc_status == 10.0 {
+                    "The router's device list changed while saving, so the change wasn't applied. Try again."
+                } else {
+                    "Your router refused this change."
+                };
+                return DeviceWriteOutcome::Failed {
+                    message: msg.into(),
+                    detail: Some(redact(dev.to_string())),
+                };
+            }
+            other => {
+                return DeviceWriteOutcome::Failed {
+                    message:
+                        "Couldn't apply the change right now. Nothing was saved to send later."
+                            .into(),
+                    detail: Some(redact(other.to_string())),
+                };
+            }
+        }
+    }
+
+    // 5. Single approved read-back (also runs on lost reply / timeout / status 14 / expired login).
+    let after = match account.router_config(req.router_id) {
+        Ok(cfg) => cfg,
+        Err(CloudError::SignedOut) => {
+            hooks.on_signed_out();
+            return DeviceWriteOutcome::Failed {
+                message: "Uplook couldn't confirm whether this changed because your login expired. Sign in again and check Network.".into(),
+                detail: None,
+            };
+        }
+        Err(err) => {
+            if expired_after_send {
+                hooks.on_signed_out();
+            }
+            let msg = if ambiguous_kind.is_some() {
+                "Uplook couldn't confirm whether this changed. Check Network before trying again."
+            } else {
+                "The change was sent, but Uplook couldn't confirm it with your router. Check Network before trying again."
+            };
+            return DeviceWriteOutcome::Failed {
+                message: msg.into(),
+                detail: Some(redact(err.to_string())),
+            };
+        }
+    };
+
+    let after_entries: Vec<Value> = after["clientConfigs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if expired_after_send {
+        hooks.on_signed_out();
+    }
+    let entry = after_entries
+        .iter()
+        .find(|c| c["clientId"].as_u64() == Some(req.client_id));
+    let confirmed = match (req.paused, trimmed_name, entry) {
+        (Some(want_paused), _, Some(c)) => is_permanently_blocked(c) == want_paused,
+        (Some(false), _, None) => true,
+        (_, Some(want_name), Some(c)) => c["givenName"].as_str() == Some(want_name),
+        _ => false,
+    };
+
+    // Compare names and schedules ONLY with the read made just before the write (`before_entries`).
+    // Use the saved list from disk (`previous`) only to spot missing devices, and do not warn
+    // about ones the user already accepted with "Save anyway".
+    let mut changed_others =
+        find_changed_other_entries(&before_entries, &after_entries, req.client_id);
+    if !req.allow_missing {
+        for old in &previous {
+            let cid = old["clientId"].as_u64();
+            if cid == Some(req.client_id) {
+                continue;
+            }
+            let mac = old["macAddress"].as_str();
+            if cid.is_none() && mac.is_none_or(str::is_empty) {
+                continue;
+            }
+            if !after_entries.iter().any(|n| entry_matches_id(n, cid, mac)) {
+                let label = format!("{} (missing)", config_entry_label(old));
+                if !changed_others.contains(&label) {
+                    changed_others.push(label);
+                }
+            }
+        }
+    }
+
+    // Update the persisted list if this read-back is complete (or user allowed shorter).
+    if !after_entries.is_empty() || req.allow_missing {
+        saved_configs.update(req.router_id, &after_entries, req.allow_missing);
+    }
+
+    if !confirmed {
+        let mut msg = match ambiguous_kind {
+            Some("connection") => {
+                "Connection dropped before the router replied, and a check shows the change did not take effect."
+                    .to_owned()
+            }
+            Some("timeout") => {
+                "The request timed out while waiting, and a check shows the change did not take effect."
+                    .to_owned()
+            }
+            Some("unreadable") => {
+                "Couldn't read the router's reply, and a check shows the change did not take effect."
+                    .to_owned()
+            }
+            Some("expired") => {
+                "Your login expired while saving, and a check shows the change did not take effect."
+                    .to_owned()
+            }
+            _ => "The router accepted the request, but the change did not take effect.".to_owned(),
+        };
+        if !changed_others.is_empty() {
+            msg.push_str(&format!(
+                " Warning: another device's saved settings changed unexpectedly ({}). Check your Starlink app.",
+                changed_others.join(", ")
+            ));
+        }
+        return DeviceWriteOutcome::NoEffect { message: msg };
+    }
+
+    let base_msg = match (req.paused, trimmed_name, ambiguous_kind) {
+        (Some(true), _, Some("timeout")) => {
+            "The request timed out while waiting, but your router confirmed the device is paused."
+                .to_owned()
+        }
+        (Some(false), _, Some("timeout")) => {
+            "The request timed out while waiting, but your router confirmed the device is unpaused."
+                .to_owned()
+        }
+        (_, Some(n), Some("timeout")) => {
+            format!(
+                "The request timed out while waiting, but your router confirmed the name \"{n}\"."
+            )
+        }
+        (Some(true), _, Some("unreadable")) => {
+            "Couldn't read the router's reply, but your router confirmed the device is paused."
+                .to_owned()
+        }
+        (Some(false), _, Some("unreadable")) => {
+            "Couldn't read the router's reply, but your router confirmed the device is unpaused."
+                .to_owned()
+        }
+        (_, Some(n), Some("unreadable")) => {
+            format!("Couldn't read the router's reply, but your router confirmed the name \"{n}\".")
+        }
+        (Some(true), _, Some(_)) => {
+            "Connection dropped while waiting, but your router confirmed the device is paused."
+                .to_owned()
+        }
+        (Some(false), _, Some(_)) => {
+            "Connection dropped while waiting, but your router confirmed the device is unpaused."
+                .to_owned()
+        }
+        (_, Some(n), Some(_)) => {
+            format!("Connection dropped while waiting, but your router confirmed the name \"{n}\".")
+        }
+        (Some(true), _, None) => "Device paused (confirmed by your router).".to_owned(),
+        (Some(false), _, None) => "Device unpaused (confirmed by your router).".to_owned(),
+        (_, Some(n), None) => format!("Renamed to \"{n}\" (confirmed by your router)."),
+        _ => "Change confirmed by your router.".to_owned(),
+    };
+
+    if !changed_others.is_empty() {
+        DeviceWriteOutcome::ConfirmedWithWarning {
+            message: format!(
+                "{base_msg} Warning: another device's saved settings changed unexpectedly ({}). Check your Starlink app.",
+                changed_others.join(", ")
+            ),
+        }
+    } else {
+        DeviceWriteOutcome::Confirmed { message: base_msg }
+    }
+}

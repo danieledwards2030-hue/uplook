@@ -538,11 +538,15 @@ impl Network {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(
-                                RichText::new("Saving to your router and confirming…")
-                                    .color(TEXT)
-                                    .size(12.5),
-                            );
+                            let waiting_lock = nctx
+                                .account
+                                .is_some_and(|a| a.overview().write_waiting_lock);
+                            let label = if waiting_lock {
+                                "Waiting for a rule to finish"
+                            } else {
+                                "Saving to your router and confirming…"
+                            };
+                            ui.label(RichText::new(label).color(TEXT).size(12.5));
                         });
                     });
                 ui.add_space(8.0);
