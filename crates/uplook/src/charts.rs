@@ -2,7 +2,9 @@
 
 use crate::look::{CRITICAL, MUTED, Metric, TEXT, dot, segmented_control};
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_spacer};
+use egui_plot::{
+    Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_spacer,
+};
 use uplook_core::telemetry::{EventKind, OutageEvent, TelemetrySample, outage_event_kind};
 
 /// About as many as a chart is wide. More would only overlap.
@@ -114,6 +116,19 @@ impl Chart<'_> {
         let (unit_ms, unit) = self.range.axis();
         let across = self.range.minutes() * 60_000.0 / unit_ms;
         let bucket_ms = (self.range.minutes() * 60_000.0 / MOST_POINTS).max(1000.0);
+        let all_series: Vec<Vec<(f64, f64)>> = self
+            .lines
+            .iter()
+            .map(|line| reduced(shown, line, bucket_ms, self.reduce, self.gap_ms))
+            .collect();
+        let max_y = all_series
+            .iter()
+            .flatten()
+            .map(|(_, v)| *v)
+            .filter(|v| v.is_finite())
+            .fold(0.0_f64, f64::max)
+            .max(self.at_least);
+        let y_top = if max_y > 0.0 { max_y * 1.12 } else { 1.0 };
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.title).color(TEXT).size(12.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -139,7 +154,7 @@ impl Chart<'_> {
                 .include_x(-across)
                 .include_x(0.0)
                 .include_y(0.0)
-                .include_y(self.at_least)
+                .include_y(y_top)
                 .show_background(false)
                 .x_axis_formatter(move |mark, _| match mark.value {
                     v if v > -0.01 => "now".into(),
@@ -162,12 +177,9 @@ impl Chart<'_> {
                                 .border_width(0.0),
                         );
                     }
-                    for line in self.lines {
+                    for (line, pts) in self.lines.iter().zip(all_series) {
                         let points: PlotPoints =
-                            reduced(shown, line, bucket_ms, self.reduce, self.gap_ms)
-                                .into_iter()
-                                .map(|(at, value)| [x(at), value])
-                                .collect();
+                            pts.into_iter().map(|(at, value)| [x(at), value]).collect();
                         plot.line(
                             Line::new(line.name, points)
                                 .color(line.color)
@@ -178,6 +190,167 @@ impl Chart<'_> {
                     }
                 });
         });
+    }
+}
+
+/// One series inside a shared `bar_chart`.
+pub struct BarSeries<'a> {
+    pub label: &'a str,
+    pub color: Color32,
+    pub values: &'a [Option<f64>],
+}
+
+/// Shared bar chart used by both Plan and History.
+///
+/// Leaves clean vertical headroom above the tallest bar and displays hover tooltips in
+/// egui's floating tooltip layer (clamped inside the window viewport), so date and value
+/// labels are never clipped for the tallest, first, or last bars — even at 720×520.
+#[allow(clippy::too_many_arguments)]
+pub fn bar_chart(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    height: f32,
+    y_axis_label: Option<&str>,
+    x_label: impl Fn(usize) -> String,
+    format_value: impl Fn(f64) -> String,
+    series: &[BarSeries<'_>],
+) {
+    let Some(first) = series.first() else {
+        return;
+    };
+    let count = first.values.len();
+    if count == 0 {
+        return;
+    }
+
+    if series.len() > 1 {
+        ui.horizontal(|ui| {
+            for s in series {
+                dot(ui, s.color);
+                ui.label(RichText::new(s.label).color(MUTED).size(12.0));
+                ui.add_space(6.0);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let max_val = series
+        .iter()
+        .flat_map(|s| s.values.iter().copied().flatten())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .fold(0.0_f64, f64::max);
+    let y_top = if max_val > 0.0 { max_val * 1.18 } else { 1.0 };
+
+    let (x_min, x_max) = if count == 1 {
+        (-0.6, 0.6)
+    } else {
+        (-0.5, count as f64 - 0.5)
+    };
+
+    let width = (0.76 / series.len() as f64).min(0.68);
+    let charts: Vec<_> = series
+        .iter()
+        .enumerate()
+        .map(|(which, s)| {
+            let shift = (which as f64 - (series.len() - 1) as f64 / 2.0) * width;
+            let bars = s.values.iter().enumerate().filter_map(|(at, value)| {
+                let v = (*value)?;
+                if !v.is_finite() {
+                    return None;
+                }
+                Some(Bar::new(at as f64 + shift, v.max(0.0)).width(width * 0.88))
+            });
+            BarChart::new(s.label.to_owned(), bars.collect())
+                .color(s.color)
+                // Suppress egui_plot's built-in clipped element text; we render a floating
+                // egui tooltip below instead.
+                .element_formatter(Box::new(|_, _| String::new()))
+        })
+        .collect();
+
+    let x_axis_labels: Vec<String> = (0..count).map(&x_label).collect();
+    let labels_for_axis = x_axis_labels.clone();
+
+    let plot_resp = ui
+        .scope(|ui| {
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+            let mut plot = Plot::new(id)
+                .height(height)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .allow_boxed_zoom(false)
+                .show_x(false)
+                .show_y(false)
+                .show_background(false)
+                .show_grid([false, true])
+                .include_x(x_min)
+                .include_x(x_max)
+                .include_y(0.0)
+                .include_y(y_top)
+                .y_grid_spacer(round_steps())
+                .y_axis_formatter(|mark, _| plain(mark.value))
+                .x_axis_formatter(move |mark, _| {
+                    let place = mark.value.round();
+                    if (mark.value - place).abs() > 0.01 || place < 0.0 {
+                        return String::new();
+                    }
+                    labels_for_axis
+                        .get(place as usize)
+                        .cloned()
+                        .unwrap_or_default()
+                });
+            if let Some(y_label) = y_axis_label {
+                plot = plot.y_axis_label(y_label);
+            }
+            plot.show(ui, |plot| {
+                for chart in charts {
+                    plot.bar_chart(chart);
+                }
+            })
+        })
+        .inner;
+
+    if let Some(pointer) = plot_resp.response.hover_pos()
+        && plot_resp.response.rect.contains(pointer)
+    {
+        let coord = plot_resp.transform.value_from_position(pointer);
+        let idx_f = coord.x.round();
+        if idx_f >= 0.0 && (idx_f as usize) < count && (coord.x - idx_f).abs() <= 0.5 {
+            let idx = idx_f as usize;
+            let slot_label = &x_axis_labels[idx];
+            let has_any = series
+                .iter()
+                .any(|s| s.values.get(idx).and_then(|v| *v).is_some());
+            if has_any {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    plot_resp.response.layer_id,
+                    plot_resp.response.id.with(("bar_tip", idx)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    if !slot_label.is_empty() {
+                        ui.label(RichText::new(slot_label).strong().color(TEXT).size(12.0));
+                    }
+                    for s in series {
+                        if let Some(Some(val)) = s.values.get(idx) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                dot(ui, s.color);
+                                let line = if series.len() > 1 {
+                                    format!("{}: {}", s.label, format_value(*val))
+                                } else {
+                                    format_value(*val)
+                                };
+                                ui.label(RichText::new(line).color(TEXT).size(12.0));
+                            });
+                        }
+                    }
+                });
+            }
+        }
     }
 }
 

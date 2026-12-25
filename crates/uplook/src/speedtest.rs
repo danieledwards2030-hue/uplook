@@ -1023,6 +1023,8 @@ fn sample_bars_card(ui: &mut egui::Ui, down: &DirectionResult, up: &DirectionRes
 }
 
 fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color32) {
+    let max_raw = samples.iter().copied().fold(0.0_f64, f64::max);
+    let max_val = max_raw.max(10.0);
     egui::Frame::new()
         .fill(SURFACE_ALT)
         .corner_radius(CornerRadius::same(12))
@@ -1032,16 +1034,16 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).color(MUTED).size(12.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let count = if samples.is_empty() {
+                    let meta = if samples.is_empty() {
                         "waiting".into()
                     } else {
-                        format!("{} pts", samples.len())
+                        format!("max {max_raw:.1} · {} pts", samples.len())
                     };
-                    ui.label(RichText::new(count).color(MUTED).size(11.0));
+                    ui.label(RichText::new(meta).color(MUTED).size(11.0));
                 });
             });
             ui.add_space(6.0);
-            let (rect, _) =
+            let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(8), CANVAS);
@@ -1057,9 +1059,7 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
                 return;
             }
 
-            let max_val = samples.iter().copied().fold(0.0_f64, f64::max).max(10.0);
-            let pad = 10.0;
-            let plot = rect.shrink2(Vec2::new(pad, 14.0));
+            let plot = rect.shrink2(Vec2::new(10.0, 12.0));
 
             for frac in [0.25_f32, 0.5, 0.75] {
                 let y = plot.bottom() - plot.height() * frac;
@@ -1076,6 +1076,8 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
             let bar_w = (slot_w - gap).max(3.0);
             let total_w = slot_w * n as f32;
             let start_x = plot.left() + (plot.width() - total_w) * 0.5 + gap * 0.5;
+            let pointer = response.hover_pos();
+            let mut hovered: Option<(usize, f64)> = None;
 
             for (i, &val) in samples.iter().enumerate() {
                 let frac = (val / max_val).clamp(0.02, 1.0) as f32;
@@ -1085,16 +1087,46 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
                     Pos2::new(x, plot.bottom() - h),
                     Pos2::new(x + bar_w, plot.bottom()),
                 );
-                p.rect_filled(bar, CornerRadius::same(3), color.gamma_multiply(0.88));
+                let hit = Rect::from_min_max(
+                    Pos2::new(x, plot.top()),
+                    Pos2::new(x + bar_w, plot.bottom()),
+                );
+                let is_hovered = pointer.is_some_and(|pos| hit.contains(pos));
+                if is_hovered {
+                    hovered = Some((i, val));
+                }
+                p.rect_filled(
+                    bar,
+                    CornerRadius::same(3),
+                    if is_hovered {
+                        color
+                    } else {
+                        color.gamma_multiply(0.86)
+                    },
+                );
             }
 
-            p.text(
-                Pos2::new(rect.left() + 8.0, rect.top() + 3.0),
-                Align2::LEFT_TOP,
-                format!("max {max_val:.1}"),
-                FontId::proportional(10.0),
-                MUTED,
-            );
+            if let Some((idx, val)) = hovered {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    response.layer_id,
+                    response.id.with(("st_bar", idx)),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(
+                        RichText::new(format!("Sample #{}", idx + 1))
+                            .strong()
+                            .color(TEXT)
+                            .size(11.5),
+                    );
+                    ui.label(
+                        RichText::new(format!("{val:.1} Mbps"))
+                            .color(color)
+                            .size(12.0),
+                    );
+                });
+            }
         });
 }
 

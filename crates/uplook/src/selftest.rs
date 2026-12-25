@@ -135,8 +135,42 @@ impl PreviewTour {
             "offline" => self.advance_offline(app, ctx),
             "outage" => self.advance_outage(app, ctx),
             "flaky" => self.advance_flaky(app, ctx),
+            "plan-small" => self.advance_plan_small(app, ctx),
             _ => self.advance_speedtest(app, ctx),
         }
+    }
+
+    fn advance_plan_small(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.has_plan() {
+                    self.retries += 1;
+                    if self.retries < 35 {
+                        self.due = Instant::now() + Duration::from_millis(300);
+                        return;
+                    }
+                }
+                app.show_plan_page();
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                self.save(ctx, "plan_full.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(720.0, 520.0)));
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            3 => {
+                self.save(ctx, "plan_small.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
     }
 
     fn advance_router_alerts(&mut self, app: &mut App, ctx: &egui::Context) {

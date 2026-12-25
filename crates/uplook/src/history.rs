@@ -1,16 +1,15 @@
 //! What the background recorder has kept: energy, data use and latency over time.
 
 use crate::app::empty_signin_state;
-use crate::charts::{plain, round_steps};
+use crate::charts::{BarSeries, bar_chart};
 use crate::feed::now_ms;
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, TEXT, UP, card, dot, kpi_box, segmented_control,
-    status_text, time_since,
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, TEXT, UP, card, kpi_box, segmented_control, status_text,
+    time_since,
 };
 use crate::plan::gb;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{Bar, BarChart, Plot};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -227,37 +226,45 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
     ui.label(RichText::new(covered).color(MUTED).size(12.5));
     ui.add_space(10.0);
     let range = loaded.energy.range;
-    let energy_bars = energy.buckets.iter().map(|bar| (bar.t, bar.kwh));
+    let energy_bars: Vec<_> = energy.buckets.iter().map(|bar| (bar.t, bar.kwh)).collect();
     card(ui, "Energy, kWh", |ui| {
         bars(
             ui,
             range,
             "Energy, kWh",
-            &[("Energy", AMBER, energy_bars.collect())],
+            "kWh",
+            &[("Energy", AMBER, energy_bars)],
         );
     });
     ui.add_space(10.0);
-    let down = energy.buckets.iter().map(|bar| (bar.t, bar.down_gb));
-    let up = energy.buckets.iter().map(|bar| (bar.t, bar.up_gb));
+    let down: Vec<_> = energy
+        .buckets
+        .iter()
+        .map(|bar| (bar.t, bar.down_gb))
+        .collect();
+    let up: Vec<_> = energy
+        .buckets
+        .iter()
+        .map(|bar| (bar.t, bar.up_gb))
+        .collect();
     card(ui, "Data, GB", |ui| {
         bars(
             ui,
             range,
             "Data, GB",
-            &[
-                ("Download", DOWN, down.collect()),
-                ("Upload", UP, up.collect()),
-            ],
+            "GB",
+            &[("Download", DOWN, down), ("Upload", UP, up)],
         );
     });
     ui.add_space(10.0);
-    let slow = latency.buckets.iter().map(|bar| (bar.t, bar.p95));
+    let slow: Vec<_> = latency.buckets.iter().map(|bar| (bar.t, bar.p95)).collect();
     card(ui, "Latency, ms (95th percentile)", |ui| {
         bars(
             ui,
             range,
             "Latency, ms: 95 in 100 pings were faster",
-            &[("Latency", DOWN, slow.collect())],
+            "ms",
+            &[("Latency", DOWN, slow)],
         );
     });
 }
@@ -265,73 +272,44 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
 type Series<'a> = (&'a str, Color32, Vec<(i64, Option<f64>)>);
 
 /// Side by side for each stretch of time. One with nothing recorded stays empty.
-fn bars(ui: &mut egui::Ui, range: Range, title: &str, series: &[Series<'_>]) {
-    if series.len() > 1 {
-        ui.horizontal(|ui| {
-            for (name, color, _) in series {
-                dot(ui, *color);
-                ui.label(RichText::new(*name).color(MUTED).size(12.0));
-                ui.add_space(6.0);
-            }
-        });
-        ui.add_space(4.0);
-    }
+fn bars(ui: &mut egui::Ui, range: Range, title: &str, unit: &str, series: &[Series<'_>]) {
+    let Some(first) = series.first() else {
+        return;
+    };
     let format = match range {
         Range::Days | Range::Weeks | Range::Year => "%b %-d",
         Range::Months => "%b",
         _ => "%H:%M",
     };
-    let times: Vec<i64> = series[0].2.iter().map(|(at, _)| *at).collect();
-    let name = move |mark: f64| {
-        let place = mark.round();
-        if (mark - place).abs() > 0.01 || place < 0.0 {
-            return String::new();
-        }
-        let at = times.get(place as usize).copied();
-        let at = at.and_then(|sec| DateTime::from_timestamp(sec, 0));
-        at.map_or(String::new(), |at| {
-            at.with_timezone(&Local).format(format).to_string()
-        })
-    };
-    let width = 0.8 / series.len() as f64;
-    let charts: Vec<_> = series
+    let times: Vec<i64> = first.2.iter().map(|(at, _)| *at).collect();
+    let owned_values: Vec<Vec<Option<f64>>> = series
         .iter()
-        .enumerate()
-        .map(|(which, (label, color, values))| {
-            let shift = (which as f64 - (series.len() - 1) as f64 / 2.0) * width;
-            let bars = values.iter().enumerate().filter_map(|(at, (_, value))| {
-                Some(Bar::new(at as f64 + shift, (*value)?).width(width * 0.88))
-            });
-            let (label, name) = ((*label).to_owned(), name.clone());
-            BarChart::new(label.clone(), bars.collect())
-                .color(*color)
-                .element_formatter(Box::new(move |bar, _| {
-                    format!("{}\n{label} {:.2}", name(bar.argument - shift), bar.value)
-                }))
+        .map(|(_, _, vals)| vals.iter().map(|(_, v)| *v).collect())
+        .collect();
+    let bar_series: Vec<BarSeries<'_>> = series
+        .iter()
+        .zip(&owned_values)
+        .map(|((label, color, _), values)| BarSeries {
+            label,
+            color: *color,
+            values,
         })
         .collect();
-    let count = series[0].2.len() as f64;
-    ui.scope(|ui| {
-        ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
-        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
-        Plot::new(title.to_owned())
-            .height(140.0)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .show_background(false)
-            .show_grid([false, true])
-            .include_x(-0.5)
-            .include_x(count - 0.5)
-            .include_y(0.0)
-            .y_grid_spacer(round_steps())
-            .y_axis_formatter(|mark, _| plain(mark.value))
-            .x_axis_formatter(move |mark, _| name(mark.value))
-            .show(ui, |plot| {
-                for chart in charts {
-                    plot.bar_chart(chart);
-                }
-            });
-    });
+    bar_chart(
+        ui,
+        title.to_owned(),
+        140.0,
+        None,
+        |idx| {
+            times
+                .get(idx)
+                .copied()
+                .and_then(|sec| DateTime::from_timestamp(sec, 0))
+                .map_or(String::new(), |at| {
+                    at.with_timezone(&Local).format(format).to_string()
+                })
+        },
+        |v| format!("{v:.2} {unit}"),
+        &bar_series,
+    );
 }

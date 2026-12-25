@@ -40,6 +40,9 @@ SCENARIOS = (
     "no-internet",
     "outage",
     "clients-in-status-only",
+    "bars-tall",
+    "bars-zero",
+    "bars-single",
 )
 
 
@@ -400,8 +403,70 @@ def make_handler(state: State):
                 )
                 return
             if self.path.startswith("/api/telemetryagg/v1/data-usage/"):
+                if state.scenario == "bars-zero":
+                    cycles = [
+                        {
+                            "startDate": "2026-12-01",
+                            "endDate": "2026-12-31",
+                            "totalAmountGB": 0.0,
+                            "dailyData": [[0.0] for _ in range(10)],
+                        }
+                    ]
+                elif state.scenario == "bars-single":
+                    cycles = [
+                        {
+                            "startDate": "2026-12-01",
+                            "endDate": "2026-12-31",
+                            "totalAmountGB": 42.5,
+                            "dailyData": [[42.5]],
+                        }
+                    ]
+                elif state.scenario == "bars-tall":
+                    cycles = [
+                        {
+                            "startDate": "2026-12-11",
+                            "endDate": "2027-01-11",
+                            "totalAmountGB": 185.2,
+                            "dailyData": [
+                                [2.4],
+                                [18.5],
+                                [66.89],
+                                [2.8],
+                                [1.2],
+                                [3.1],
+                                [89.4],
+                                [0.9],
+                            ],
+                        }
+                    ]
+                else:
+                    cycles = [
+                        {
+                            "startDate": "2026-12-11",
+                            "endDate": "2027-01-11",
+                            "totalAmountGB": 185.2,
+                            "dailyData": [
+                                [2.4],
+                                [18.5],
+                                [66.89],
+                                [2.8],
+                                [1.2],
+                                [3.1],
+                                [4.0],
+                                [5.5],
+                            ],
+                        }
+                    ]
                 self.send_json(
-                    {"content": {"servicePlan": {"displayName": "Residential"}}}
+                    {
+                        "content": {
+                            "servicePlan": {
+                                "displayName": "Residential",
+                                "usageLimitGB": 100000.0,
+                            },
+                            "billingCyclesAnnotated": cycles,
+                        }
+                    }
                 )
                 return
             self.send_response(404)

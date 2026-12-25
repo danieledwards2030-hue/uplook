@@ -116,6 +116,16 @@ impl App {
         self.alerts.set_open(open);
     }
 
+    pub fn show_plan_page(&mut self) {
+        self.page = Page::Plan;
+    }
+
+    pub fn has_plan(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.overview().plan.is_some())
+    }
+
     pub fn show_speedtest_page(&mut self) {
         self.page = Page::SpeedTest;
     }
