@@ -312,44 +312,70 @@ pub fn bar_chart(
         })
         .inner;
 
-    if let Some(pointer) = plot_resp.response.hover_pos()
+    let preview_bar = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(egui::Id::unique("preview_tallest_bar")));
+    let hovered_slot = if let Some(pointer) = plot_resp.response.hover_pos()
         && plot_resp.response.rect.contains(pointer)
     {
         let coord = plot_resp.transform.value_from_position(pointer);
         let idx_f = coord.x.round();
         if idx_f >= 0.0 && (idx_f as usize) < count && (coord.x - idx_f).abs() <= 0.5 {
-            let idx = idx_f as usize;
-            let slot_label = &x_axis_labels[idx];
-            let has_any = series
-                .iter()
-                .any(|s| s.values.get(idx).and_then(|v| *v).is_some());
-            if has_any {
-                egui::Tooltip::always_open(
-                    ui.ctx().clone(),
-                    plot_resp.response.layer_id,
-                    plot_resp.response.id.with(("bar_tip", idx)),
-                    egui::PopupAnchor::Pointer,
-                )
-                .show(|ui| {
-                    if !slot_label.is_empty() {
-                        ui.label(RichText::new(slot_label).strong().color(TEXT).size(12.0));
+            Some((idx_f as usize, egui::PopupAnchor::Pointer))
+        } else {
+            None
+        }
+    } else if preview_bar.is_some() {
+        let tallest = (0..count)
+            .filter_map(|i| {
+                let top = series
+                    .iter()
+                    .filter_map(|s| s.values.get(i).and_then(|v| *v))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                top.is_finite().then_some((i, top))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        tallest.map(|(i, top)| {
+            let pos = plot_resp
+                .transform
+                .position_from_point(&egui_plot::PlotPoint::new(i as f64, top));
+            (i, egui::PopupAnchor::Position(pos))
+        })
+    } else {
+        None
+    };
+
+    if let Some((idx, anchor)) = hovered_slot {
+        let slot_label = &x_axis_labels[idx];
+        let has_any = series
+            .iter()
+            .any(|s| s.values.get(idx).and_then(|v| *v).is_some());
+        if has_any {
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                plot_resp.response.layer_id,
+                plot_resp.response.id.with(("bar_tip", idx)),
+                anchor,
+            )
+            .show(|ui| {
+                if !slot_label.is_empty() {
+                    ui.label(RichText::new(slot_label).strong().color(TEXT).size(12.0));
+                }
+                for s in series {
+                    if let Some(Some(val)) = s.values.get(idx) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            dot(ui, s.color);
+                            let line = if series.len() > 1 {
+                                format!("{}: {}", s.label, format_value(*val))
+                            } else {
+                                format_value(*val)
+                            };
+                            ui.label(RichText::new(line).color(TEXT).size(12.0));
+                        });
                     }
-                    for s in series {
-                        if let Some(Some(val)) = s.values.get(idx) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                dot(ui, s.color);
-                                let line = if series.len() > 1 {
-                                    format!("{}: {}", s.label, format_value(*val))
-                                } else {
-                                    format_value(*val)
-                                };
-                                ui.label(RichText::new(line).color(TEXT).size(12.0));
-                            });
-                        }
-                    }
-                });
-            }
+                }
+            });
         }
     }
 }

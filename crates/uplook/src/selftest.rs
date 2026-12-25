@@ -150,11 +150,12 @@ impl PreviewTour {
                         return;
                     }
                 }
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("preview_tallest_bar"), 1usize));
                 app.show_plan_page();
                 self.due = Instant::now() + Duration::from_millis(600);
             }
             1 => {
-                self.save(ctx, "plan_full.png");
+                self.save(ctx, "plan_tall_tooltip_full.png");
                 self.due = Instant::now() + Duration::from_millis(400);
             }
             2 => {
@@ -162,10 +163,11 @@ impl PreviewTour {
                 self.due = Instant::now() + Duration::from_millis(700);
             }
             3 => {
-                self.save(ctx, "plan_small.png");
+                self.save(ctx, "plan_tall_tooltip_small.png");
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             _ => {
+                ctx.data_mut(|d| d.remove::<usize>(egui::Id::unique("preview_tallest_bar")));
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
             }
