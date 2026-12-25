@@ -1,27 +1,32 @@
 //! In-app alert bell, popover, and throttled system notifications.
+//! Uses `uplook_recorder::notify` + SQLite dedup in `history.db` so the GUI and
+//! background recorder never notify twice for the same alert or outage.
 
 use crate::events::local;
 use crate::look::{
     AMBER, CRITICAL, GOOD, MUTED, ON_PRIMARY, OUTLINE, PRIMARY, SURFACE, SURFACE_ALT, TEXT,
-    bell_icon, chip, dot, outlined_button,
+    bell_icon, chip, dot, outlined_button, time_since,
 };
 use crate::text::text;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, RichText, Sense, Stroke, Vec2,
 };
-use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::process::Command;
+use serde_json::Value;
+use std::collections::HashSet;
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, AlertState};
 use uplook_core::alert_engine::{
     AlertEngine, AlertObservation, DishReading, NotificationState, NotificationThrottle,
     RouterReading, SystemReading, TransitionKind, describe_transition,
 };
 use uplook_core::router_presence::router_presence;
-use uplook_core::telemetry::Severity;
+use uplook_core::telemetry::{
+    EventKind, OutageEvent, Severity, canonical_cause, outage_event_kind,
+};
+use uplook_recorder::{Store, notify};
 
-const PREFS_FILE: &str = "alerts-prefs.json";
 const MAX_HISTORY: usize = 50;
+/// Router alerts older than this are shown as stale and excluded from the active badge count.
+const ROUTER_STALE_MS: f64 = 3.0 * 60_000.0;
 
 #[derive(Clone)]
 struct TransitionEntry {
@@ -36,24 +41,40 @@ pub struct Alerts {
     engine: AlertEngine,
     throttle: NotificationThrottle,
     notifications: NotificationState,
+    store: Option<Store>,
     history: Vec<TransitionEntry>,
     open: bool,
+    opened_just_now: bool,
     feed_key: Option<String>,
-    baseline_taken: bool,
+    dish_baseline_taken: bool,
+    router_baseline_taken: bool,
+    system_baseline_taken: bool,
+    outages_baseline_taken: bool,
+    seen_outages: HashSet<(i64, String)>,
     last_dish_status: Option<Value>,
+    last_router_id: Option<String>,
     last_router_status: Option<Value>,
+    router_status_read_ms: Option<f64>,
     last_dish_unreachable: Option<bool>,
+    internet_unreachable: bool,
     persist_prefs: bool,
 }
 
 impl Alerts {
     pub fn new(persist_prefs: bool) -> Self {
         let wanted = if persist_prefs {
-            load_pref()
+            notify::load_pref()
         } else {
             Some(false)
         };
-        let (deliverable, reason) = detect_notification_support();
+        let store = if persist_prefs {
+            uplook_recorder::folder()
+                .ok()
+                .and_then(|f| Store::open(&f).ok())
+        } else {
+            None
+        };
+        let (deliverable, reason) = notify::detect_support();
         Self {
             engine: AlertEngine::default(),
             throttle: NotificationThrottle::default(),
@@ -62,35 +83,67 @@ impl Alerts {
                 deliverable,
                 reason,
             },
+            store,
             history: Vec::new(),
             open: false,
+            opened_just_now: false,
             feed_key: None,
-            baseline_taken: false,
+            dish_baseline_taken: false,
+            router_baseline_taken: false,
+            system_baseline_taken: false,
+            outages_baseline_taken: false,
+            seen_outages: HashSet::new(),
             last_dish_status: None,
+            last_router_id: None,
             last_router_status: None,
+            router_status_read_ms: None,
             last_dish_unreachable: None,
+            internet_unreachable: false,
             persist_prefs,
         }
     }
 
-    /// Feed already-fetched dish, router, and system state into `AlertEngine`.
+    /// Feed already-fetched dish, router, event, and system state into `AlertEngine`.
     /// Never triggers any network poll.
+    #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
         feed_key: &str,
         dish_status: &Value,
+        router_id: Option<&str>,
         router_status: Option<&Value>,
+        router_status_read_ms: Option<f64>,
+        events: &[OutageEvent],
         dish_unreachable: bool,
+        internet_unreachable: bool,
         now_ms: f64,
     ) {
         if self.feed_key.as_deref() != Some(feed_key) {
             self.feed_key = Some(feed_key.to_owned());
             self.engine = AlertEngine::default();
             self.history.clear();
-            self.baseline_taken = false;
+            self.dish_baseline_taken = false;
+            self.router_baseline_taken = false;
+            self.system_baseline_taken = false;
+            self.outages_baseline_taken = false;
+            self.seen_outages.clear();
             self.last_dish_status = None;
+            self.last_router_id = None;
             self.last_router_status = None;
+            self.router_status_read_ms = None;
             self.last_dish_unreachable = None;
+        }
+
+        if self.last_router_id.as_deref() != router_id {
+            self.last_router_id = router_id.map(str::to_owned);
+            self.router_baseline_taken = false;
+            self.last_router_status = None;
+            self.router_status_read_ms = None;
+        }
+
+        self.internet_unreachable = internet_unreachable;
+        if router_status_read_ms.is_some() {
+            self.router_status_read_ms = router_status_read_ms;
         }
 
         let mut observation = AlertObservation::default();
@@ -132,56 +185,152 @@ impl Alerts {
             changed = true;
         }
 
-        if !changed {
-            return;
-        }
+        if changed {
+            let transitions = self.engine.update(&observation);
+            let had_dish = observation.dish.is_some();
+            let had_router = observation.router.is_some();
+            let had_system = observation.system.is_some();
 
-        let transitions = self.engine.update(&observation);
-        let notify_live = self.baseline_taken;
-        if dish_status.is_object() || dish_unreachable {
-            self.baseline_taken = true;
-        }
-
-        for transition in transitions {
-            let wording_key = match transition.kind {
-                TransitionKind::Fired => &transition.spec.spec.firing,
-                TransitionKind::Cleared => &transition.spec.spec.ok,
-            };
-            let message = text(wording_key).unwrap_or(&transition.key).to_owned();
-            self.history.insert(
-                0,
-                TransitionEntry {
+            for transition in transitions {
+                let notify_live = match transition.source {
+                    AlertSource::Dish => self.dish_baseline_taken,
+                    AlertSource::Router => self.router_baseline_taken,
+                    AlertSource::System => self.system_baseline_taken,
+                };
+                let wording_key = match transition.kind {
+                    TransitionKind::Fired => &transition.spec.spec.firing,
+                    TransitionKind::Cleared => &transition.spec.spec.ok,
+                };
+                let message = text(wording_key).unwrap_or(&transition.key).to_owned();
+                self.push_history(TransitionEntry {
                     at_ms: transition.at_ms,
                     kind: transition.kind,
                     source: transition.source,
                     severity: transition.spec.spec.severity,
                     message,
-                },
-            );
-            if self.history.len() > MAX_HISTORY {
-                self.history.truncate(MAX_HISTORY);
+                });
+
+                if notify_live
+                    && self.notifications.requested()
+                    && self.notifications.deliverable
+                    && let Some(notif) = describe_transition(&transition, &|key, vars| {
+                        notify::translate_alert(
+                            key,
+                            vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        )
+                    })
+                    && self.throttle.allow(&notif.key, now_ms)
+                {
+                    let dedup_key = format!("{feed_key}:{}", notif.key);
+                    notify::send_deduped(
+                        self.store.as_ref(),
+                        &dedup_key,
+                        notif.title,
+                        notif.body,
+                        now_ms,
+                    );
+                }
             }
 
-            if notify_live
-                && self.notifications.requested()
-                && self.notifications.deliverable
-                && let Some(notif) = describe_transition(&transition, &|key, vars| {
-                    translate_alert(key, vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                })
-                && self.throttle.allow(&notif.key, now_ms)
-            {
-                send_system_notification(notif.title, notif.body);
+            if had_dish {
+                self.dish_baseline_taken = true;
+            }
+            if had_router {
+                self.router_baseline_taken = true;
+            }
+            if had_system {
+                self.system_baseline_taken = true;
+            }
+        }
+
+        self.observe_outages(feed_key, events, now_ms);
+    }
+
+    fn observe_outages(&mut self, feed_key: &str, events: &[OutageEvent], now_ms: f64) {
+        let outages: Vec<_> = events
+            .iter()
+            .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+            .collect();
+        if !self.outages_baseline_taken {
+            // Only lock the baseline once we actually have events (or after dish status arrived).
+            if outages.is_empty() && self.last_dish_status.is_none() {
+                return;
+            }
+            for event in outages {
+                self.seen_outages.insert(outage_key(event));
+            }
+            self.outages_baseline_taken = true;
+            return;
+        }
+        for event in outages {
+            let key = outage_key(event);
+            if !self.seen_outages.insert(key.clone()) {
+                continue;
+            }
+            let cause_label = text(&format!("events.{}.label", key.1))
+                .map(str::to_owned)
+                .unwrap_or_else(|| key.1.replace('_', " ").to_lowercase());
+            let dur_s = (event.duration_ms / 1000.0).max(0.0).round() as u64;
+            let message = if dur_s > 0 {
+                format!("Outage: {cause_label} ({dur_s}s)")
+            } else {
+                format!("Outage: {cause_label}")
+            };
+            self.push_history(TransitionEntry {
+                at_ms: event.start_ms.max(0.0),
+                kind: TransitionKind::Fired,
+                source: AlertSource::System,
+                severity: Severity::Critical,
+                message: message.clone(),
+            });
+            if self.notifications.requested() && self.notifications.deliverable {
+                let dedup_key = format!("outage-{feed_key}:{}:{}", key.0, key.1);
+                if self.throttle.allow(&dedup_key, now_ms) {
+                    notify::send_deduped(
+                        self.store.as_ref(),
+                        &dedup_key,
+                        "Starlink outage".into(),
+                        message,
+                        now_ms,
+                    );
+                }
             }
         }
     }
 
+    fn push_history(&mut self, entry: TransitionEntry) {
+        self.history.insert(0, entry);
+        if self.history.len() > MAX_HISTORY {
+            self.history.truncate(MAX_HISTORY);
+        }
+    }
+
+    fn split_active(&self, now_ms: f64) -> (Vec<AlertState>, Vec<AlertState>, bool) {
+        let router_stale = self
+            .router_status_read_ms
+            .is_some_and(|at| now_ms - at > ROUTER_STALE_MS);
+        let mut current = Vec::new();
+        let mut stale_router = Vec::new();
+        for alert in self.engine.active_alerts() {
+            if alert.source == AlertSource::Router && router_stale {
+                stale_router.push(alert);
+            } else {
+                current.push(alert);
+            }
+        }
+        (current, stale_router, router_stale)
+    }
+
     pub fn set_open(&mut self, open: bool) {
+        if open && !self.open {
+            self.opened_just_now = true;
+        }
         self.open = open;
     }
 
-    /// Draw the top-bar bell button with a severity-colored count badge.
-    pub fn bell_button(&mut self, ui: &mut egui::Ui) {
-        let active = self.engine.active_alerts();
+    /// Draw the top-bar bell button with a severity-colored count badge (excludes stale router alerts).
+    pub fn bell_button(&mut self, ui: &mut egui::Ui, now_ms: f64) {
+        let (active, stale_router, _) = self.split_active(now_ms);
         let count = active.len();
         let worst = active.first().map(|a| a.spec.severity);
         let badge_color = worst.map(severity_color);
@@ -245,22 +394,23 @@ impl Alerts {
             );
         }
 
-        let hover = match count {
-            0 => "Alerts — all healthy".into(),
-            1 => "1 active alert".into(),
-            n => format!("{n} active alerts"),
+        let hover = match (count, stale_router.len()) {
+            (0, 0) => "Alerts — all healthy".into(),
+            (0, s) => format!("No active alerts ({s} stale router alert(s))"),
+            (1, _) => "1 active alert".into(),
+            (n, _) => format!("{n} active alerts"),
         };
         if response.on_hover_text(hover).clicked() {
-            self.open = !self.open;
+            self.set_open(!self.open);
         }
     }
 
     /// Show the alerts modal when open.
-    pub fn show_popover(&mut self, ctx: &egui::Context) {
+    pub fn show_popover(&mut self, ctx: &egui::Context, now_ms: f64) {
         if !self.open {
             return;
         }
-        let active = self.engine.active_alerts();
+        let (active, stale_router, router_stale) = self.split_active(now_ms);
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("alerts_popover"))
             .frame(
@@ -278,6 +428,7 @@ impl Alerts {
                     ui.label(RichText::new("Alerts").size(18.0).strong().color(TEXT));
                     ui.add_space(6.0);
                     match active.len() {
+                        0 if self.internet_unreachable => chip(ui, AMBER, "Offline"),
                         0 => chip(ui, GOOD, "All healthy"),
                         1 => chip(ui, severity_color(active[0].spec.severity), "1 active"),
                         n => chip(
@@ -294,6 +445,31 @@ impl Alerts {
                 });
 
                 ui.add_space(10.0);
+
+                if self.internet_unreachable {
+                    egui::Frame::new()
+                        .fill(AMBER.gamma_multiply(0.12))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Cannot reach Starlink")
+                                    .strong()
+                                    .color(AMBER)
+                                    .size(13.0),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "This computer cannot reach Starlink — check your internet \
+                                     connection. Your dish is not marked offline.",
+                                )
+                                .color(TEXT)
+                                .size(12.0),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
 
                 // System notifications toggle row
                 egui::Frame::new()
@@ -333,7 +509,7 @@ impl Alerts {
                                     if changed {
                                         self.notifications.wanted = Some(enabled);
                                         if self.persist_prefs {
-                                            save_pref(enabled);
+                                            notify::save_pref(enabled);
                                         }
                                     }
                                 },
@@ -345,11 +521,32 @@ impl Alerts {
                         }
                     });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+
+                // Router alert freshness line
+                let router_note = match self.router_status_read_ms {
+                    None => "Router alerts: Not checked yet — open Network to read router alerts."
+                        .to_owned(),
+                    Some(at) if router_stale => format!(
+                        "Router alerts: Last checked {} (stale) — open Network to refresh.",
+                        time_since(at)
+                    ),
+                    Some(at) => format!(
+                        "Router alerts: Checked {} — open Network to refresh.",
+                        time_since(at)
+                    ),
+                };
+                ui.label(
+                    RichText::new(router_note)
+                        .color(if router_stale { AMBER } else { MUTED })
+                        .size(11.5),
+                );
+
+                ui.add_space(10.0);
 
                 egui::ScrollArea::vertical()
-                    .min_scrolled_height(420.0)
-                    .max_height(460.0)
+                    .min_scrolled_height(380.0)
+                    .max_height(440.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         // Active alerts
@@ -380,7 +577,22 @@ impl Alerts {
                                 });
                         } else {
                             for alert in &active {
-                                active_alert_row(ui, alert);
+                                active_alert_row(ui, alert, false);
+                                ui.add_space(5.0);
+                            }
+                        }
+
+                        if !stale_router.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Last known router alerts (stale)")
+                                    .color(AMBER)
+                                    .size(12.0)
+                                    .strong(),
+                            );
+                            ui.add_space(5.0);
+                            for alert in &stale_router {
+                                active_alert_row(ui, alert, true);
                                 ui.add_space(5.0);
                             }
                         }
@@ -419,14 +631,26 @@ impl Alerts {
                     });
             });
 
-        if close || modal.should_close() {
+        if close || (!self.opened_just_now && modal.should_close()) {
             self.open = false;
         }
+        self.opened_just_now = false;
     }
 }
 
-fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState) {
-    let color = severity_color(alert.spec.severity);
+fn outage_key(event: &OutageEvent) -> (i64, String) {
+    (
+        event.start_ms as i64,
+        canonical_cause(&event.cause).to_owned(),
+    )
+}
+
+fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState, stale: bool) {
+    let color = if stale {
+        MUTED
+    } else {
+        severity_color(alert.spec.severity)
+    };
     let sev_label = severity_label(alert.spec.severity);
     let src_label = source_label(alert.source);
     let title = text(&alert.spec.firing).unwrap_or(&alert.spec.key);
@@ -440,6 +664,9 @@ fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 chip(ui, color, sev_label);
                 chip(ui, MUTED, src_label);
+                if stale {
+                    chip(ui, AMBER, "Stale");
+                }
                 ui.label(RichText::new(title).strong().color(TEXT).size(13.0));
             });
             if let Some(advice) = alert.spec.advice.as_deref().and_then(text) {
@@ -527,113 +754,4 @@ fn source_label(source: AlertSource) -> &'static str {
         AlertSource::Router => "Router",
         AlertSource::System => "App",
     }
-}
-
-fn translate_alert<'a>(key: &str, vars: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    let mut out = if key == "alerts.deviceApp" {
-        text(key)
-            .map(|s| s.replace("Dishylink", "Uplook"))
-            .unwrap_or_else(|| "Uplook".into())
-    } else {
-        text(key).unwrap_or(key).to_owned()
-    };
-    for (name, value) in vars {
-        out = out.replace(&format!("{{{{{name}}}}}"), value);
-    }
-    out
-}
-
-fn prefs_path() -> Option<PathBuf> {
-    uplook_recorder::folder().ok().map(|f| f.join(PREFS_FILE))
-}
-
-fn load_pref() -> Option<bool> {
-    let path = prefs_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let parsed: Value = serde_json::from_str(&content).ok()?;
-    parsed["systemNotifications"].as_bool()
-}
-
-fn save_pref(enabled: bool) {
-    let Some(path) = prefs_path() else {
-        return;
-    };
-    let payload = json!({ "systemNotifications": enabled });
-    if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let _ = std::fs::write(path, text);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn detect_notification_support() -> (bool, Option<String>) {
-    if std::path::Path::new("/usr/bin/osascript").exists() {
-        (true, None)
-    } else {
-        (
-            false,
-            Some("osascript was not found, so macOS notifications cannot be sent.".into()),
-        )
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn detect_notification_support() -> (bool, Option<String>) {
-    let found = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.join("notify-send").is_file())
-    });
-    if found {
-        (true, None)
-    } else {
-        (
-            false,
-            Some("Install notify-send (libnotify) to receive desktop notifications.".into()),
-        )
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn detect_notification_support() -> (bool, Option<String>) {
-    (
-        false,
-        Some("System notifications are not supported on this operating system yet.".into()),
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn escape_applescript(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn send_system_notification(title: String, body: String) {
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        {
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape_applescript(&body),
-                escape_applescript(&title)
-            );
-            let _ = Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .status();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("notify-send").args([&title, &body]).status();
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (title, body);
-        }
-    });
 }

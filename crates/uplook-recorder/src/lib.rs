@@ -3,6 +3,7 @@
 
 pub mod autostart;
 mod former;
+pub mod notify;
 mod record;
 mod store;
 mod usage;

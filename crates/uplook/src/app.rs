@@ -133,8 +133,29 @@ impl App {
         self.speedtest.is_running_with_samples()
     }
 
+    pub fn speedtest_retrying(&self) -> bool {
+        self.speedtest.is_retrying()
+    }
+
     pub fn speedtest_done(&self) -> bool {
         self.speedtest.is_done()
+    }
+
+    pub fn show_network_page(&mut self) {
+        self.page = Page::Network;
+    }
+
+    pub fn has_router_status(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.overview().router.status_read_ms.is_some())
+    }
+
+    pub fn offline_state_ready(&self) -> bool {
+        self.account.as_ref().is_some_and(|a| {
+            let ov = a.overview();
+            ov.dish_unreachable || ov.internet_unreachable
+        })
     }
 
     pub fn sky_ready(&self) -> bool {
@@ -198,9 +219,19 @@ impl App {
                             self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
                         }
 
-                        self.alerts.bell_button(ui);
+                        self.alerts.bell_button(ui, feed::now_ms());
+
+                        let (acct_dish_off, acct_inet_off) = self
+                            .account_shown()
+                            .map(|a| {
+                                let ov = a.overview();
+                                (ov.dish_unreachable, ov.internet_unreachable)
+                            })
+                            .unwrap_or((false, false));
 
                         let (color, text) = match self.source {
+                            _ if acct_inet_off => (AMBER, "Cannot reach Starlink"),
+                            _ if acct_dish_off => (CRITICAL, "Dish offline"),
                             _ if through_starlink => (GOOD, "Connected via Starlink"),
                             Source::Demo => (AMBER, "Sample data"),
                             Source::Dish if error.is_none() => (GOOD, "Local dish"),
@@ -474,29 +505,51 @@ impl eframe::App for App {
                 skies: Arc::default(),
             }
         };
-        let (router_status, feed_key) = if let Some(account) = self.account_shown() {
+        let (
+            router_id,
+            router_status,
+            router_status_read_ms,
+            feed_key,
+            acct_dish_off,
+            acct_inet_off,
+        ) = if let Some(account) = self.account_shown() {
             let overview = account.overview();
             shown.skies = overview.skies.clone();
             shown.events = with_past(&overview.past_events, &shown.events);
             let rs = overview.router.status.clone();
+            let rid = overview.main_router.as_ref().ok().cloned();
+            let rs_ms = overview.router.status_read_ms;
             let key = format!("account:{}", overview.dish.as_deref().unwrap_or("none"));
-            (rs.is_object().then_some(rs), key)
+            (
+                rid,
+                rs.is_object().then_some(rs),
+                rs_ms,
+                key,
+                overview.dish_unreachable,
+                overview.internet_unreachable,
+            )
         } else {
             let key = match self.source {
                 Source::Demo => "demo".to_owned(),
                 Source::Dish => "local-dish".to_owned(),
             };
-            (None, key)
+            (None, None, None, key, false, false)
         };
-        let dish_unreachable = self.source == Source::Dish
+        let local_dish_unreachable = self.source == Source::Dish
             && self.account_shown().is_none()
             && self.shared.read().error.is_some();
+        let dish_unreachable = local_dish_unreachable || acct_dish_off;
+        let now = feed::now_ms();
         self.alerts.observe(
             &feed_key,
             &shown.status,
+            router_id.as_deref(),
             router_status.as_ref(),
+            router_status_read_ms,
+            &shown.events,
             dish_unreachable,
-            feed::now_ms(),
+            acct_inet_off,
+            now,
         );
 
         egui::CentralPanel::default()
@@ -524,7 +577,7 @@ impl eframe::App for App {
                         }
                     });
             });
-        self.alerts.show_popover(ui.ctx());
+        self.alerts.show_popover(ui.ctx(), now);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

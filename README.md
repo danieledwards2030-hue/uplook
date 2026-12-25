@@ -62,6 +62,22 @@ that version kept: its history, login and settings.
 
 What is done and what is next: [ROADMAP.md](ROADMAP.md).
 
+## Fake Starlink (local testing)
+
+`tools/fake-starlink.py` is a small Python 3 stdlib server bound strictly to `127.0.0.1`
+that speaks synthetic Starlink account JSON and gRPC-web responses (and refuses field
+`1009` / `get_ping`). It never touches real hardware or logins.
+
+```bash
+python3 tools/fake-starlink.py --port 18427 --scenario normal
+cargo run --release -p uplook -- --fake-starlink 18427
+```
+
+Supported scenarios include `normal`, `speedtest-already-running`,
+`speedtest-stale-result`, `speedtest-no-id`, `speedtest-flaky-status`,
+`router-alerts`, `dish-offline`, `no-internet`, `outage`, and
+`clients-in-status-only`.
+
 ## Checking it
 
 There is no ported unit-test suite. Correctness is judged by the validator, which

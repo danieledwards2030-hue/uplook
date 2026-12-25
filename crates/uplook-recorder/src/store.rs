@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS sky (
     PRIMARY KEY (dish, taken_ms)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS note (name TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS notified (
+    key TEXT PRIMARY KEY,
+    at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
 ";
 
 pub struct Store(Connection);
@@ -278,5 +282,20 @@ impl Store {
                 row.get(0)
             })
             .optional()
+    }
+
+    /// Atomically claim a notification slot across processes (GUI + background recorder).
+    /// Returns `true` only if `key` was never notified or last notified at least
+    /// `window_ms` ago.
+    pub fn claim_notification(&self, key: &str, now_ms: f64, window_ms: f64) -> Result<bool> {
+        let now = now_ms.round() as i64;
+        let window = window_ms.round() as i64;
+        let changed = self.0.execute(
+            "INSERT INTO notified (key, at_ms) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET at_ms = excluded.at_ms
+             WHERE excluded.at_ms - at_ms >= ?",
+            params![key, now, window],
+        )?;
+        Ok(changed > 0)
     }
 }

@@ -1,12 +1,17 @@
 use crate::store::Store;
-use crate::{autostart, now_ms, usage};
-use std::collections::HashMap;
+use crate::{autostart, notify, now_ms, usage};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use uplook_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, main_router, vault};
+use uplook_core::alert_definitions::AlertFlags;
+use uplook_core::alert_engine::{AlertEngine, AlertObservation, DishReading, describe_transition};
+use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
-    RouterReadings, TelemetryAccumulator, decode_history_window, decode_outage_events,
+    EventKind, OutageEvent, RouterReadings, TelemetryAccumulator, canonical_cause,
+    decode_history_window, decode_outage_events, outage_event_kind,
 };
 use uplook_core::{energy_buckets, latency_buckets};
 
@@ -94,6 +99,10 @@ struct Kit {
     samples: TelemetryAccumulator,
     /// Its main router, and when the dish named it.
     router: Option<(String, f64)>,
+    alerts: AlertEngine,
+    dish_baseline_taken: bool,
+    outages_baseline_taken: bool,
+    seen_outages: HashSet<(i64, String)>,
 }
 
 fn claim(folder: &Path) -> Option<File> {
@@ -220,9 +229,20 @@ fn read_dish(
         // What was kept before a restart, so that a minute cut in two is still whole.
         let mut before = TelemetryAccumulator::new(HELD_MS);
         before.seed(&store.samples(dish, now - HELD_MS)?);
+        let stored_events = store.events(dish).unwrap_or_default();
+        let outages_baseline_taken = !stored_events.is_empty();
+        let seen_outages = stored_events
+            .iter()
+            .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+            .map(outage_key)
+            .collect();
         let kit = Kit {
             samples: before,
             router: None,
+            alerts: AlertEngine::default(),
+            dish_baseline_taken: false,
+            outages_baseline_taken,
+            seen_outages,
         };
         held.insert(dish.to_owned(), kit);
     }
@@ -232,6 +252,7 @@ fn read_dish(
         RouterReadings::default(),
     );
     let events = decode_outage_events(&history).unwrap_or_default();
+    notify_new_outages(store, dish, kit, &events, now);
     // Every minute that gained a sample, counted whole.
     let from = fresh.first().map_or(f64::MAX, |first| {
         (first.timestamp_ms / 60_000.0).floor() * 60_000.0
@@ -258,12 +279,18 @@ fn read_dish(
 fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str) {
     let now = now_ms();
     let known = kit.router.take();
+    let mut fetched_status = None;
     let router = known
         .filter(|(_, named_ms)| now - named_ms < ROUTER_KNOWN_MS)
         .or_else(|| {
             let status = account.read(dish, Read::DishStatus).ok()?;
-            Some((main_router(&status).ok()?, now))
+            let id = main_router(&status).ok();
+            fetched_status = Some(status);
+            Some((id?, now))
         });
+    if let Some(status) = fetched_status {
+        notify_dish_status(store, dish, kit, &status, now);
+    }
     // Left unknown after a failure, so that the dish is asked again.
     let Some(router) = router else { return };
     let Ok(reply) = account.read(&router.0, Read::RouterClients) else {
@@ -274,5 +301,93 @@ fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str
         && let Err(error) = usage::count(store, dish, clients, now_ms())
     {
         let _ = store.note("device totals problem", &error);
+    }
+}
+
+fn outage_key(event: &OutageEvent) -> (i64, String) {
+    (
+        event.start_ms as i64,
+        canonical_cause(&event.cause).to_owned(),
+    )
+}
+
+fn notify_new_outages(
+    store: &Store,
+    dish: &str,
+    kit: &mut Kit,
+    events: &[OutageEvent],
+    now_ms: f64,
+) {
+    let outages: Vec<_> = events
+        .iter()
+        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
+        .collect();
+    if !kit.outages_baseline_taken {
+        for event in outages {
+            kit.seen_outages.insert(outage_key(event));
+        }
+        kit.outages_baseline_taken = true;
+        return;
+    }
+    let wants_notify = notify::load_pref() == Some(true) && notify::detect_support().0;
+    for event in outages {
+        let key = outage_key(event);
+        if !kit.seen_outages.insert(key.clone()) {
+            continue;
+        }
+        if !wants_notify {
+            continue;
+        }
+        let cause_label = notify::text(&format!("events.{}.label", key.1))
+            .map(str::to_owned)
+            .unwrap_or_else(|| key.1.replace('_', " ").to_lowercase());
+        let dur_s = (event.duration_ms / 1000.0).max(0.0).round() as u64;
+        let body = if dur_s > 0 {
+            format!("{cause_label} ({dur_s}s)")
+        } else {
+            cause_label
+        };
+        let dedup_key = format!("outage-{dish}:{}:{}", key.0, key.1);
+        notify::send_deduped(
+            Some(store),
+            &dedup_key,
+            "Starlink outage".into(),
+            body,
+            now_ms,
+        );
+    }
+}
+
+fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, now_ms: f64) {
+    let mut flags = AlertFlags::new();
+    if let Some(map) = status["alerts"].as_object() {
+        for (k, v) in map {
+            flags.insert(k.clone(), v == true);
+        }
+    }
+    let obs = AlertObservation {
+        dish: Some(DishReading {
+            alerts: Some(flags),
+            at_ms: now_ms,
+            eth_speed_mbps: uplook_cloud::number(&status["ethSpeedMbps"]),
+            router_presence: Some(router_presence(status, now_ms)),
+        }),
+        ..AlertObservation::default()
+    };
+    let transitions = kit.alerts.update(&obs);
+    if !kit.dish_baseline_taken {
+        kit.dish_baseline_taken = true;
+        return;
+    }
+    if notify::load_pref() != Some(true) || !notify::detect_support().0 {
+        return;
+    }
+    for transition in &transitions {
+        if let Some(notif) = describe_transition(transition, &|key, vars| {
+            notify::translate_alert(key, vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        }) {
+            let dedup_key = format!("dish-{dish}:{}", notif.key);
+            notify::send_deduped(Some(store), &dedup_key, notif.title, notif.body, now_ms);
+        }
     }
 }

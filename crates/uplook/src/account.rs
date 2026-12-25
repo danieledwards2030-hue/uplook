@@ -37,6 +37,8 @@ const DISH_REMEMBERS_MS: f64 = 14.0 * 60_000.0;
 #[derive(Clone, Default)]
 pub struct Router {
     pub status: Value,
+    /// When `Read::RouterStatus` last succeeded.
+    pub status_read_ms: Option<f64>,
     pub radios: Value,
     /// Why there are no temperatures.
     pub radios_problem: Option<String>,
@@ -78,6 +80,14 @@ pub struct Overview {
     pub plan: Option<Arc<ServiceLine>>,
     pub loaded_ms: Option<f64>,
     pub error: Option<String>,
+    /// Consecutive `CloudError::Device` failures (dish unreachable through Starlink relay).
+    pub dish_offline_streak: u32,
+    /// Consecutive `CloudError::Unreachable` failures (this computer cannot reach Starlink).
+    pub internet_down_streak: u32,
+    /// True after 3 consecutive `CloudError::Device` failures.
+    pub dish_unreachable: bool,
+    /// True when Starlink itself cannot be reached from this computer.
+    pub internet_unreachable: bool,
     pub signed_out: bool,
     /// When the last load ended, however it went.
     finished: Option<Instant>,
@@ -102,6 +112,10 @@ impl Default for Overview {
             plan: None,
             loaded_ms: None,
             error: None,
+            dish_offline_streak: 0,
+            internet_down_streak: 0,
+            dish_unreachable: false,
+            internet_unreachable: false,
             signed_out: false,
             finished: None,
         }
@@ -111,6 +125,7 @@ impl Default for Overview {
 pub enum SpeedTestOutcome {
     Started,
     Status(Value),
+    SignedOut,
     Failed(String),
 }
 
@@ -331,14 +346,47 @@ impl Worker {
                     let mut overview = lock(&self.overview);
                     overview.busy = false;
                     overview.loading &= asked.timed;
-                    overview.failures = if outcome.is_ok() {
-                        0
-                    } else {
-                        overview.failures + 1
-                    };
+                    match &outcome {
+                        Ok(()) => {
+                            overview.failures = 0;
+                            overview.dish_offline_streak = 0;
+                            overview.internet_down_streak = 0;
+                            overview.dish_unreachable = false;
+                            overview.internet_unreachable = false;
+                        }
+                        Err(CloudError::Device(_)) => {
+                            overview.failures += 1;
+                            overview.dish_offline_streak += 1;
+                            overview.internet_down_streak = 0;
+                            overview.internet_unreachable = false;
+                            overview.dish_unreachable = overview.dish_offline_streak >= 3;
+                        }
+                        Err(CloudError::Unreachable(_)) => {
+                            overview.failures += 1;
+                            overview.internet_down_streak += 1;
+                            overview.dish_offline_streak = 0;
+                            overview.dish_unreachable = false;
+                            overview.internet_unreachable = true;
+                        }
+                        Err(CloudError::Http { .. }) => {
+                            overview.failures += 1;
+                            overview.dish_unreachable = false;
+                            overview.internet_unreachable = false;
+                        }
+                        Err(_) => {
+                            overview.failures += 1;
+                        }
+                    }
                     overview.finished = Some(Instant::now());
                     overview.signed_out = outcome == Err(CloudError::SignedOut);
-                    overview.error = outcome.err().map(|error| self.describe(&error));
+                    overview.error = match &outcome {
+                        Err(CloudError::Unreachable(_)) => Some(
+                            "This computer cannot reach Starlink — check your internet connection."
+                                .into(),
+                        ),
+                        Err(error) => Some(self.describe(error)),
+                        Ok(()) => None,
+                    };
                     drop(overview);
                     wake();
                 }
@@ -419,7 +467,7 @@ impl Worker {
                 Ok(value) => SpeedTestOutcome::Status(value),
                 Err(CloudError::SignedOut) => {
                     lock(&self.overview).signed_out = true;
-                    SpeedTestOutcome::Failed("Starlink did not accept the login.".into())
+                    SpeedTestOutcome::SignedOut
                 }
                 Err(CloudError::Device(err)) => {
                     let msg = err.to_string().replace(&router_id, "the router");
@@ -486,6 +534,10 @@ impl Worker {
             overview.main_router = Err("Your dish has not named its router yet.".into());
             overview.router = Arc::default();
             overview.plan = self.plan_of(&dish.id);
+            overview.dish_offline_streak = 0;
+            overview.internet_down_streak = 0;
+            overview.dish_unreachable = false;
+            overview.internet_unreachable = false;
         }
         {
             let of = |column: &str| dish.get(column).and_then(number);
@@ -614,6 +666,7 @@ impl Worker {
         if due(self.router_read, ROUTER_EVERY) {
             self.router_read = Some(Instant::now());
             self.router.status = self.account.read(id, Read::RouterStatus)?;
+            self.router.status_read_ms = Some(now_ms());
             // Some firmware refuses this one through the account. The rest still counts.
             if self.router.radios_problem.is_none() {
                 match self.account.read(id, Read::RouterRadios) {

@@ -14,6 +14,9 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   minute and its log every five minutes. In the background: the dish's history and the
   router's client list every five minutes, the dish's obstruction map every hour, and its
   status hourly to learn which router is its own (every five minutes until it has one).
+  Only while a user-started speed test is running: one `getSpeedtestStatus` check before
+  starting (to follow a test already in progress and record any previous test id), then
+  `getSpeedtestStatus` every 1.5 seconds for up to 90 seconds.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account

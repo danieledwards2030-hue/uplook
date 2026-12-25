@@ -22,8 +22,8 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | Done (macOS & Linux; Windows pending) |
-| Speed test on demand | Done |
+| Alert bell and system notifications | Done (macOS & Linux, incl. recorder dedup; Windows pending; router alerts checked while Network is open; dish status in recorder is hourly) |
+| Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
 | Light, dark and system themes | To do; Material 3 dark only |
 
 ## Account
@@ -38,10 +38,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 
 | Feature | State |
 | :-- | :-- |
-| Devices, their speeds, vendor, type and last seen | Done, through the account |
+| Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; confirm on real hardware) |
 | Speeds by device over hours, not only while the page is open | To do |
 | Naming devices, and joining two records of one device | To do; naming needs an account write |
-| Data use by device this month | Done, counted by the recorder |
+| Data use by device this month | In progress (recorder lacks status fallback pending confirmation) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
 | Pausing a device, never the one the app runs on | Logic ported; needs an account write |
 | Network rules: allowance, schedule or countdown, for a device or a group | Logic ported; needs pausing |

@@ -86,16 +86,21 @@ impl SelfTest {
 /// Drives Stage 1 screens against a local fake Starlink (`127.0.0.1`) and saves PNGs.
 pub struct PreviewTour {
     folder: PathBuf,
+    mode: String,
     step: usize,
     due: Instant,
+    retries: usize,
 }
 
 impl PreviewTour {
     pub fn new(folder: PathBuf) -> Self {
+        let mode = std::env::var("UPLOOK_PREVIEW_MODE").unwrap_or_else(|_| "speedtest".into());
         Self {
             folder,
+            mode,
             step: 0,
             due: Instant::now() + Duration::from_millis(1200),
+            retries: 0,
         }
     }
 
@@ -125,15 +130,152 @@ impl PreviewTour {
         if Instant::now() < self.due {
             return;
         }
+        match self.mode.as_str() {
+            "router-alerts" => self.advance_router_alerts(app, ctx),
+            "offline" => self.advance_offline(app, ctx),
+            "outage" => self.advance_outage(app, ctx),
+            "flaky" => self.advance_flaky(app, ctx),
+            _ => self.advance_speedtest(app, ctx),
+        }
+    }
+
+    fn advance_router_alerts(&mut self, app: &mut App, ctx: &egui::Context) {
         match self.step {
             0 => {
-                // Wait until fake Starlink status & alerts have loaded.
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                app.show_network_page();
+                self.due = Instant::now() + Duration::from_millis(2000);
+            }
+            1 => {
+                if !app.has_router_status() {
+                    self.retries += 1;
+                    if self.retries < 35 {
+                        self.due = Instant::now() + Duration::from_millis(400);
+                        return;
+                    }
+                }
+                app.open_alerts_popover(true);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            2 => {
+                self.save(ctx, "router_alerts_modal.png");
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_offline(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.offline_state_ready() {
+                    self.retries += 1;
+                    if self.retries < 80 {
+                        self.due = Instant::now() + Duration::from_millis(400);
+                        return;
+                    }
+                }
+                app.open_alerts_popover(true);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            1 => {
+                self.save(ctx, "offline_modal.png");
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_outage(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                // Wait long enough for at least 2 history polls (~7s) so new outage arrives.
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(8000);
+            }
+            1 => {
+                app.open_alerts_popover(true);
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            2 => {
+                self.save(ctx, "outage_modal.png");
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_flaky(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                app.show_speedtest_page();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if !app.start_fake_speedtest() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                if !app.speedtest_retrying() {
+                    self.retries += 1;
+                    if self.retries < 60 {
+                        self.due = Instant::now() + Duration::from_millis(250);
+                        return;
+                    }
+                }
+                self.save(ctx, "speedtest_retrying.png");
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            3 => {
+                if !app.speedtest_done() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.save(ctx, "speedtest_done.png");
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_speedtest(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
                 if !app.fake_ready() {
                     self.due = Instant::now() + Duration::from_millis(300);
                     return;
                 }
                 self.save(ctx, "overview_alerts.png");
-                self.due = Instant::now() + Duration::from_millis(700);
+                self.due = Instant::now() + Duration::from_millis(600);
             }
             1 => {
                 app.open_alerts_popover(true);
@@ -141,7 +283,7 @@ impl PreviewTour {
             }
             2 => {
                 self.save(ctx, "alerts_popover.png");
-                self.due = Instant::now() + Duration::from_millis(700);
+                self.due = Instant::now() + Duration::from_millis(600);
             }
             3 => {
                 app.open_alerts_popover(false);
@@ -150,22 +292,25 @@ impl PreviewTour {
             }
             4 => {
                 self.save(ctx, "speedtest_idle.png");
-                self.due = Instant::now() + Duration::from_millis(500);
+                self.due = Instant::now() + Duration::from_millis(400);
             }
             5 => {
                 if !app.start_fake_speedtest() {
                     self.due = Instant::now() + Duration::from_millis(300);
                     return;
                 }
-                self.due = Instant::now() + Duration::from_millis(500);
+                self.due = Instant::now() + Duration::from_millis(400);
             }
             6 => {
                 if !app.speedtest_running_with_samples() {
-                    self.due = Instant::now() + Duration::from_millis(300);
-                    return;
+                    self.retries += 1;
+                    if self.retries < 60 && !app.speedtest_done() {
+                        self.due = Instant::now() + Duration::from_millis(250);
+                        return;
+                    }
                 }
                 self.save(ctx, "speedtest_running.png");
-                self.due = Instant::now() + Duration::from_millis(600);
+                self.due = Instant::now() + Duration::from_millis(500);
             }
             7 => {
                 if !app.speedtest_done() {
@@ -173,7 +318,7 @@ impl PreviewTour {
                     return;
                 }
                 self.save(ctx, "speedtest_done.png");
-                self.due = Instant::now() + Duration::from_millis(700);
+                self.due = Instant::now() + Duration::from_millis(600);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

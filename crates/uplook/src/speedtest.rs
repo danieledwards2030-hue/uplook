@@ -1,9 +1,11 @@
 //! On-demand Starlink router speed test page.
-//! Sends `startSpeedtest` once when clicked, then polls `getSpeedtestStatus` every ~1.5s
-//! strictly while `running` is true (stopping immediately on completion, error, cancel,
-//! dish switch, or ~90s timeout).
+//! Before starting, sends one `getSpeedtestStatus` check to follow any test already
+//! running and record the previous test's id / sample fingerprint. Only sends
+//! `startSpeedtest` once when idle, then polls `getSpeedtestStatus` every ~1.5s
+//! strictly while active (stopping immediately on completion, error, cancel, dish
+//! switch, or ~90s timeout).
 
-use crate::account::{AccountFeed, SpeedTestReply};
+use crate::account::{AccountFeed, SpeedTestOutcome, SpeedTestReply};
 use crate::look::{
     AMBER, CANVAS, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, PRIMARY, SURFACE_ALT, TEXT, TRACK, UP,
     card, card_header, chip, duration, kpi_box, outlined_button, primary_button, status_text,
@@ -13,13 +15,16 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const POLL_EVERY: Duration = Duration::from_millis(1500);
 const TIMEOUT: Duration = Duration::from_secs(90);
-/// Brief grace window when a router takes a moment after `startSpeedtest` to flip `running: true`.
-const START_GRACE: Duration = Duration::from_secs(5);
+/// Wait up to 10s after `startSpeedtest` for the router to leave the stale pre-start result.
+const START_GRACE: Duration = Duration::from_secs(10);
+/// Allow up to 3 consecutive failed status checks before failing (never retries `startSpeedtest`).
+const MAX_POLL_FAILURES: u32 = 3;
 
 #[derive(Clone, Debug, Default)]
 struct DirectionResult {
@@ -40,9 +45,42 @@ impl DirectionResult {
 #[derive(Clone, Debug, Default)]
 struct SpeedTestReading {
     running: bool,
+    /// `None` when omitted or `0` (proto3 default).
     id: Option<u64>,
     down: DirectionResult,
     up: DirectionResult,
+}
+
+impl SpeedTestReading {
+    fn fingerprint(&self) -> Vec<u64> {
+        let mut fp =
+            Vec::with_capacity(self.down.samples_mbps.len() + self.up.samples_mbps.len() + 1);
+        fp.push(self.down.samples_mbps.len() as u64);
+        fp.extend(
+            self.down
+                .samples_mbps
+                .iter()
+                .map(|v| (v * 100.0).round() as u64),
+        );
+        fp.extend(
+            self.up
+                .samples_mbps
+                .iter()
+                .map(|v| (v * 100.0).round() as u64),
+        );
+        fp
+    }
+
+    fn is_stale(&self, baseline_id: Option<u64>, baseline_fp: &[u64]) -> bool {
+        if let Some(base_id) = baseline_id {
+            if self.id == Some(base_id) {
+                return true;
+            }
+        } else if self.id.is_none() && self.fingerprint() == baseline_fp {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,21 +89,41 @@ struct CompletedResult {
     up: DirectionResult,
     elapsed_s: f64,
     id: Option<u64>,
+    attached: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RouterMemory {
+    last_id: Option<u64>,
+    last_fp: Vec<u64>,
 }
 
 enum Phase {
     Idle {
         note: Option<String>,
     },
+    /// Pre-start `getSpeedtestStatus` check before sending `startSpeedtest`.
+    Checking {
+        started_at: Instant,
+    },
     Starting {
         started_at: Instant,
+        baseline_id: Option<u64>,
+        baseline_fp: Vec<u64>,
     },
     Running {
         started_at: Instant,
+        attached: bool,
         saw_running: bool,
+        saw_new_result: bool,
+        baseline_id: Option<u64>,
+        baseline_fp: Vec<u64>,
         reading: SpeedTestReading,
         next_poll: Instant,
         poll_in_flight: bool,
+        consecutive_failures: u32,
+        retry_note: Option<String>,
+        info_note: Option<String>,
     },
     Done(CompletedResult),
     Failed {
@@ -82,6 +140,7 @@ pub struct SpeedTest {
     active_router: Option<String>,
     tx: Option<Sender<SpeedTestReply>>,
     rx: Option<Receiver<SpeedTestReply>>,
+    router_memory: HashMap<String, RouterMemory>,
 }
 
 impl Default for SpeedTest {
@@ -93,6 +152,7 @@ impl Default for SpeedTest {
             active_router: None,
             tx: None,
             rx: None,
+            router_memory: HashMap::new(),
         }
     }
 }
@@ -101,7 +161,10 @@ impl SpeedTest {
     /// Reset immediately whenever the selected dish changes so stale polls never leak.
     pub fn sync_dish(&mut self, dish_id: Option<&str>) {
         if self.active_dish.as_deref() != dish_id {
-            let was_running = matches!(self.phase, Phase::Starting { .. } | Phase::Running { .. });
+            let was_running = matches!(
+                self.phase,
+                Phase::Checking { .. } | Phase::Starting { .. } | Phase::Running { .. }
+            );
             self.run_id += 1;
             self.tx = None;
             self.rx = None;
@@ -116,7 +179,10 @@ impl SpeedTest {
     /// Drive active speed test polling and handle replies. Called from `App::logic`.
     pub fn tick(&mut self, ctx: &egui::Context, account: Option<&AccountFeed>) {
         let Some(account) = account else {
-            if matches!(self.phase, Phase::Starting { .. } | Phase::Running { .. }) {
+            if matches!(
+                self.phase,
+                Phase::Checking { .. } | Phase::Starting { .. } | Phase::Running { .. }
+            ) {
                 self.run_id += 1;
                 self.tx = None;
                 self.rx = None;
@@ -137,19 +203,20 @@ impl SpeedTest {
             {
                 continue;
             }
-            self.handle_reply(reply);
+            self.handle_reply(account, reply);
         }
 
-        // Check timeout and poll schedule.
+        // Check timeouts and poll schedule.
         match &mut self.phase {
-            Phase::Starting { started_at } => {
+            Phase::Checking { started_at, .. } | Phase::Starting { started_at, .. } => {
                 if started_at.elapsed() >= TIMEOUT {
                     let elapsed_s = started_at.elapsed().as_secs_f64();
                     self.run_id += 1;
                     self.tx = None;
                     self.rx = None;
                     self.phase = Phase::Failed {
-                        message: "Timed out after 90 seconds waiting for the router to start the speed test.".into(),
+                        message: "Timed out after 90 seconds waiting for the router to respond."
+                            .into(),
                         elapsed_s,
                         partial: None,
                     };
@@ -206,7 +273,7 @@ impl SpeedTest {
         let (Some(dish), Ok(router)) = (dish_id, main_router) else {
             return false;
         };
-        self.start(account, dish, router);
+        self.begin_check(account, dish, router);
         true
     }
 
@@ -218,21 +285,32 @@ impl SpeedTest {
         )
     }
 
+    pub fn is_retrying(&self) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Running {
+                retry_note: Some(_),
+                ..
+            }
+        )
+    }
+
     pub fn is_done(&self) -> bool {
         matches!(self.phase, Phase::Done(_) | Phase::Failed { .. })
     }
 
-    fn start(&mut self, account: &AccountFeed, dish_id: String, router_id: String) {
+    /// Always run one `getSpeedtestStatus` check before sending `startSpeedtest`.
+    fn begin_check(&mut self, account: &AccountFeed, dish_id: String, router_id: String) {
         self.run_id += 1;
         let (tx, rx) = channel();
         self.tx = Some(tx.clone());
         self.rx = Some(rx);
         self.active_dish = Some(dish_id.clone());
         self.active_router = Some(router_id.clone());
-        self.phase = Phase::Starting {
+        self.phase = Phase::Checking {
             started_at: Instant::now(),
         };
-        account.start_speed_test(dish_id, router_id, self.run_id, tx);
+        account.poll_speed_test(dish_id, router_id, self.run_id, tx);
     }
 
     fn cancel(&mut self) {
@@ -247,106 +325,306 @@ impl SpeedTest {
         };
     }
 
-    fn handle_reply(&mut self, reply: SpeedTestReply) {
+    fn handle_reply(&mut self, account: &AccountFeed, reply: SpeedTestReply) {
         match reply.outcome {
-            crate::account::SpeedTestOutcome::Started => {
-                if let Phase::Starting { started_at } = &self.phase {
-                    let started_at = *started_at;
-                    self.phase = Phase::Running {
-                        started_at,
-                        saw_running: false,
-                        reading: SpeedTestReading::default(),
-                        next_poll: Instant::now() + POLL_EVERY,
-                        poll_in_flight: false,
-                    };
-                }
-            }
-            crate::account::SpeedTestOutcome::Status(value) => {
-                let parsed = parse_status(&value);
-                let (started_at, saw_running) = match &self.phase {
-                    Phase::Running {
-                        started_at,
-                        saw_running,
-                        ..
-                    } => (*started_at, *saw_running),
-                    _ => return,
-                };
-                let elapsed_s = started_at.elapsed().as_secs_f64();
-                let has_data =
-                    !parsed.down.samples_mbps.is_empty() || !parsed.up.samples_mbps.is_empty();
-                let has_err = parsed.down.err.is_some() || parsed.up.err.is_some();
-
-                if parsed.running {
-                    self.phase = Phase::Running {
-                        started_at,
-                        saw_running: true,
-                        reading: parsed,
-                        next_poll: Instant::now() + POLL_EVERY,
-                        poll_in_flight: false,
-                    };
-                    return;
-                }
-
-                // If the router hasn't flipped `running` yet and returned completely empty
-                // status within the first few seconds, give it a brief grace window.
-                if !saw_running && !has_data && !has_err && started_at.elapsed() < START_GRACE {
-                    self.phase = Phase::Running {
-                        started_at,
-                        saw_running: false,
-                        reading: parsed,
-                        next_poll: Instant::now() + POLL_EVERY,
-                        poll_in_flight: false,
-                    };
-                    return;
-                }
-
-                // Done or errored — stop polling immediately.
-                self.tx = None;
-                self.rx = None;
-                self.run_id += 1;
-                if has_err && !has_data {
-                    let msg = format_errors(&parsed.down.err, &parsed.up.err);
-                    self.phase = Phase::Failed {
-                        message: msg,
-                        elapsed_s,
-                        partial: Some(parsed),
-                    };
-                } else if !has_data {
-                    self.phase = Phase::Failed {
-                        message: "The router finished without reporting any speed measurements."
-                            .into(),
-                        elapsed_s,
-                        partial: None,
-                    };
-                } else {
-                    self.phase = Phase::Done(CompletedResult {
-                        down: parsed.down,
-                        up: parsed.up,
-                        elapsed_s,
-                        id: parsed.id,
-                    });
-                }
-            }
-            crate::account::SpeedTestOutcome::Failed(message) => {
-                let (elapsed_s, partial) = match &self.phase {
-                    Phase::Starting { started_at } => (started_at.elapsed().as_secs_f64(), None),
-                    Phase::Running {
-                        started_at,
-                        reading,
-                        ..
-                    } => (started_at.elapsed().as_secs_f64(), Some(reading.clone())),
-                    _ => (0.0, None),
-                };
+            SpeedTestOutcome::SignedOut => {
                 self.run_id += 1;
                 self.tx = None;
                 self.rx = None;
                 self.phase = Phase::Failed {
-                    message,
-                    elapsed_s,
-                    partial,
+                    message: "Starlink did not accept the login.".into(),
+                    elapsed_s: 0.0,
+                    partial: None,
                 };
             }
+            SpeedTestOutcome::Started => {
+                if let Phase::Starting {
+                    started_at,
+                    baseline_id,
+                    baseline_fp,
+                } = &self.phase
+                {
+                    let started_at = *started_at;
+                    let baseline_id = *baseline_id;
+                    let baseline_fp = baseline_fp.clone();
+                    self.phase = Phase::Running {
+                        started_at,
+                        attached: false,
+                        saw_running: false,
+                        saw_new_result: false,
+                        baseline_id,
+                        baseline_fp,
+                        reading: SpeedTestReading::default(),
+                        next_poll: Instant::now() + POLL_EVERY,
+                        poll_in_flight: false,
+                        consecutive_failures: 0,
+                        retry_note: None,
+                        info_note: None,
+                    };
+                }
+            }
+            SpeedTestOutcome::Status(value) => {
+                let parsed = parse_status(&value);
+                self.handle_status(account, parsed);
+            }
+            SpeedTestOutcome::Failed(message) => {
+                self.handle_failure(message);
+            }
         }
+    }
+
+    fn handle_status(&mut self, account: &AccountFeed, parsed: SpeedTestReading) {
+        if let Phase::Checking { started_at } = &self.phase {
+            let started_at = *started_at;
+            let prior = self
+                .active_router
+                .as_ref()
+                .and_then(|r| self.router_memory.get(r))
+                .cloned();
+            let baseline_id = parsed.id.or_else(|| prior.as_ref().and_then(|m| m.last_id));
+            let baseline_fp =
+                if !parsed.down.samples_mbps.is_empty() || !parsed.up.samples_mbps.is_empty() {
+                    parsed.fingerprint()
+                } else {
+                    prior.map(|m| m.last_fp).unwrap_or_default()
+                };
+            if let Some(router) = &self.active_router {
+                self.router_memory.insert(
+                    router.clone(),
+                    RouterMemory {
+                        last_id: baseline_id,
+                        last_fp: baseline_fp.clone(),
+                    },
+                );
+            }
+            if parsed.running {
+                // Attach to the test already running on this router; never start a second one!
+                self.phase = Phase::Running {
+                    started_at,
+                    attached: true,
+                    saw_running: true,
+                    saw_new_result: true,
+                    baseline_id: None,
+                    baseline_fp: Vec::new(),
+                    reading: parsed,
+                    next_poll: Instant::now() + POLL_EVERY,
+                    poll_in_flight: false,
+                    consecutive_failures: 0,
+                    retry_note: None,
+                    info_note: Some(
+                        "A speed test is already running on this router — following it.".into(),
+                    ),
+                };
+                return;
+            }
+            // Idle: record baseline and send `startSpeedtest` ONCE.
+            self.phase = Phase::Starting {
+                started_at,
+                baseline_id,
+                baseline_fp,
+            };
+            if let (Some(dish), Some(router), Some(tx)) = (
+                self.active_dish.clone(),
+                self.active_router.clone(),
+                self.tx.clone(),
+            ) {
+                account.start_speed_test(dish, router, self.run_id, tx);
+            }
+            return;
+        }
+
+        let (
+            started_at,
+            attached,
+            saw_running,
+            saw_new_result,
+            baseline_id,
+            baseline_fp,
+            info_note,
+        ) = match &self.phase {
+            Phase::Running {
+                started_at,
+                attached,
+                saw_running,
+                saw_new_result,
+                baseline_id,
+                baseline_fp,
+                info_note,
+                ..
+            } => (
+                *started_at,
+                *attached,
+                *saw_running,
+                *saw_new_result,
+                *baseline_id,
+                baseline_fp.clone(),
+                info_note.clone(),
+            ),
+            _ => return,
+        };
+
+        let elapsed_s = started_at.elapsed().as_secs_f64();
+        let has_data = !parsed.down.samples_mbps.is_empty() || !parsed.up.samples_mbps.is_empty();
+        let has_err = parsed.down.err.is_some() || parsed.up.err.is_some();
+
+        if parsed.running {
+            self.phase = Phase::Running {
+                started_at,
+                attached,
+                saw_running: true,
+                saw_new_result: true,
+                baseline_id,
+                baseline_fp,
+                reading: parsed,
+                next_poll: Instant::now() + POLL_EVERY,
+                poll_in_flight: false,
+                consecutive_failures: 0,
+                retry_note: None,
+                info_note,
+            };
+            return;
+        }
+
+        let is_stale = !saw_running
+            && !saw_new_result
+            && !has_err
+            && parsed.is_stale(baseline_id, &baseline_fp);
+
+        // Ignore stale pre-start results (or completely empty replies) during START_GRACE.
+        if !saw_running && (is_stale || (!has_data && !has_err)) {
+            if started_at.elapsed() < START_GRACE {
+                self.phase = Phase::Running {
+                    started_at,
+                    attached,
+                    saw_running: false,
+                    saw_new_result: false,
+                    baseline_id,
+                    baseline_fp,
+                    reading: SpeedTestReading::default(),
+                    next_poll: Instant::now() + POLL_EVERY,
+                    poll_in_flight: false,
+                    consecutive_failures: 0,
+                    retry_note: None,
+                    info_note: Some("Waiting for the router to start the new speed test…".into()),
+                };
+                return;
+            }
+            self.tx = None;
+            self.rx = None;
+            self.run_id += 1;
+            self.phase = Phase::Failed {
+                message: if is_stale {
+                    "The router did not report a new speed test — only an earlier result was returned."
+                        .into()
+                } else {
+                    "The router finished without reporting any speed measurements.".into()
+                },
+                elapsed_s,
+                partial: None,
+            };
+            return;
+        }
+
+        // Done or errored — stop polling immediately and remember latest result.
+        if let Some(router) = &self.active_router {
+            self.router_memory.insert(
+                router.clone(),
+                RouterMemory {
+                    last_id: parsed.id,
+                    last_fp: parsed.fingerprint(),
+                },
+            );
+        }
+        self.tx = None;
+        self.rx = None;
+        self.run_id += 1;
+        if has_err && !has_data {
+            let msg = format_errors(&parsed.down.err, &parsed.up.err);
+            self.phase = Phase::Failed {
+                message: msg,
+                elapsed_s,
+                partial: Some(parsed),
+            };
+        } else if !has_data {
+            self.phase = Phase::Failed {
+                message: "The router finished without reporting any speed measurements.".into(),
+                elapsed_s,
+                partial: None,
+            };
+        } else {
+            self.phase = Phase::Done(CompletedResult {
+                down: parsed.down,
+                up: parsed.up,
+                elapsed_s,
+                id: parsed.id,
+                attached,
+            });
+        }
+    }
+
+    fn handle_failure(&mut self, message: String) {
+        if let Phase::Running {
+            started_at,
+            attached,
+            saw_running,
+            saw_new_result,
+            baseline_id,
+            baseline_fp,
+            reading,
+            consecutive_failures,
+            info_note,
+            ..
+        } = &mut self.phase
+        {
+            *consecutive_failures += 1;
+            if *consecutive_failures < MAX_POLL_FAILURES {
+                let n = *consecutive_failures;
+                self.phase = Phase::Running {
+                    started_at: *started_at,
+                    attached: *attached,
+                    saw_running: *saw_running,
+                    saw_new_result: *saw_new_result,
+                    baseline_id: *baseline_id,
+                    baseline_fp: baseline_fp.clone(),
+                    reading: reading.clone(),
+                    next_poll: Instant::now() + POLL_EVERY,
+                    poll_in_flight: false,
+                    consecutive_failures: n,
+                    retry_note: Some(format!(
+                        "Status check failed — retrying ({n}/{MAX_POLL_FAILURES})…"
+                    )),
+                    info_note: info_note.clone(),
+                };
+                return;
+            }
+            let elapsed_s = started_at.elapsed().as_secs_f64();
+            let partial = reading.clone();
+            self.run_id += 1;
+            self.tx = None;
+            self.rx = None;
+            self.phase = Phase::Failed {
+                message,
+                elapsed_s,
+                partial: Some(partial),
+            };
+            return;
+        }
+
+        // Checking or Starting failure: NEVER retry `startSpeedtest`.
+        let elapsed_s = match &self.phase {
+            Phase::Checking { started_at, .. } | Phase::Starting { started_at, .. } => {
+                started_at.elapsed().as_secs_f64()
+            }
+            _ => 0.0,
+        };
+        self.run_id += 1;
+        self.tx = None;
+        self.rx = None;
+        self.phase = Phase::Failed {
+            message,
+            elapsed_s,
+            partial: None,
+        };
     }
 
     /// Render the Speed test page.
@@ -363,7 +641,10 @@ impl SpeedTest {
         };
         self.sync_dish(dish_id.as_deref());
 
-        let is_active = matches!(self.phase, Phase::Starting { .. } | Phase::Running { .. });
+        let is_active = matches!(
+            self.phase,
+            Phase::Checking { .. } | Phase::Starting { .. } | Phase::Running { .. }
+        );
         let is_bypass = main_router
             .as_ref()
             .err()
@@ -467,11 +748,7 @@ impl SpeedTest {
                                 AMBER,
                             )
                         } else {
-                            (
-                                "No main router available",
-                                reason.as_str(),
-                                MUTED,
-                            )
+                            ("No main router available", reason.as_str(), MUTED)
                         };
                         egui::Frame::new()
                             .fill(color.gamma_multiply(0.10))
@@ -489,7 +766,7 @@ impl SpeedTest {
             if action_cancel {
                 self.cancel();
             } else if let Some((dish, router)) = action_start {
-                self.start(account, dish, router);
+                self.begin_check(account, dish, router);
             }
 
             ui.add_space(12.0);
@@ -505,18 +782,35 @@ impl SpeedTest {
                         ui.label(
                             RichText::new(
                                 "Click Start speed test to measure download and upload speeds directly \
-                                 from your Starlink router. Uplook reports the typical (median) and \
-                                 best (peak) throughput across the router's samples.",
+                                 from your Starlink router. Uplook checks whether a test is already \
+                                 running first, then reports typical (median) and best (peak) throughput.",
                             )
                             .color(MUTED)
                             .size(13.0),
                         );
                     });
                 }
-                Phase::Starting { started_at } => {
+                Phase::Checking { started_at, .. } => {
+                    card(ui, "Checking router…", |ui| {
+                        ui.horizontal(|ui| {
+                            painted_spinner(ui);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Checking whether a speed test is already running ({}).",
+                                    duration(started_at.elapsed().as_secs_f64())
+                                ))
+                                .color(TEXT)
+                                .size(13.0),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        progress_bar(ui, 0.06, true);
+                    });
+                }
+                Phase::Starting { started_at, .. } => {
                     card(ui, "Starting speed test…", |ui| {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            painted_spinner(ui);
                             ui.label(
                                 RichText::new(format!(
                                     "Asking the router to begin ({}).",
@@ -533,6 +827,8 @@ impl SpeedTest {
                 Phase::Running {
                     started_at,
                     reading,
+                    retry_note,
+                    info_note,
                     ..
                 } => {
                     let elapsed = started_at.elapsed().as_secs_f64();
@@ -541,20 +837,7 @@ impl SpeedTest {
                         "Running speed test",
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                            let t = ui.input(|i| i.time) as f32 * 4.5;
-                            let center = rect.center();
-                            let r = 5.5;
-                            let pts: Vec<Pos2> = (0..=16)
-                                .map(|i| {
-                                    let a = t + (i as f32 / 16.0) * std::f32::consts::PI * 1.45;
-                                    Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r)
-                                })
-                                .collect();
-                            ui.painter().circle_stroke(center, r, Stroke::new(1.8, TRACK));
-                            ui.painter().line(pts, Stroke::new(2.0, PRIMARY));
-                            ui.ctx().request_repaint();
+                            painted_spinner(ui);
                             ui.label(
                                 RichText::new(format!("Elapsed {}", duration(elapsed)))
                                     .color(MUTED)
@@ -562,6 +845,14 @@ impl SpeedTest {
                             );
                         },
                         |ui| {
+                            if let Some(note) = info_note {
+                                ui.label(RichText::new(note).color(PRIMARY).size(12.5));
+                                ui.add_space(6.0);
+                            }
+                            if let Some(note) = retry_note {
+                                ui.label(RichText::new(note).color(AMBER).size(12.5));
+                                ui.add_space(6.0);
+                            }
                             let approx_frac = (elapsed / 30.0).clamp(0.08, 0.96) as f32;
                             progress_bar(ui, approx_frac, true);
                             ui.add_space(14.0);
@@ -585,6 +876,16 @@ impl SpeedTest {
                             );
                         },
                         |ui| {
+                            if result.attached {
+                                ui.label(
+                                    RichText::new(
+                                        "Followed a speed test that was already running on this router (did not start a second test).",
+                                    )
+                                    .color(PRIMARY)
+                                    .size(12.5),
+                                );
+                                ui.add_space(8.0);
+                            }
                             kpi_row(ui, &result.down, &result.up);
                             if result.down.err.is_some() || result.up.err.is_some() {
                                 ui.add_space(10.0);
@@ -652,6 +953,23 @@ impl SpeedTest {
             }
         });
     }
+}
+
+fn painted_spinner(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let t = ui.input(|i| i.time) as f32 * 4.5;
+    let center = rect.center();
+    let r = 5.5;
+    let pts: Vec<Pos2> = (0..=16)
+        .map(|i| {
+            let a = t + (i as f32 / 16.0) * std::f32::consts::PI * 1.45;
+            Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r)
+        })
+        .collect();
+    ui.painter()
+        .circle_stroke(center, r, Stroke::new(1.8, TRACK));
+    ui.painter().line(pts, Stroke::new(2.0, PRIMARY));
+    ui.ctx().request_repaint();
 }
 
 fn kpi_row(ui: &mut egui::Ui, down: &DirectionResult, up: &DirectionResult) {
@@ -739,7 +1057,6 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
             let pad = 10.0;
             let plot = rect.shrink2(Vec2::new(pad, 14.0));
 
-            // Horizontal reference lines
             for frac in [0.25_f32, 0.5, 0.75] {
                 let y = plot.bottom() - plot.height() * frac;
                 p.hline(
@@ -782,9 +1099,10 @@ fn parse_status(reply: &Value) -> SpeedTestReading {
         .get("status")
         .filter(|v| v.is_object())
         .unwrap_or(reply);
+    let raw_id = uplook_cloud::number(&status["id"]).map(|n| n as u64);
     SpeedTestReading {
         running: status["running"].as_bool().unwrap_or(false),
-        id: uplook_cloud::number(&status["id"]).map(|n| n as u64),
+        id: raw_id.filter(|&id| id > 0),
         down: parse_direction(&status["down"]),
         up: parse_direction(&status["up"]),
     }
