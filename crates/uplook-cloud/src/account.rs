@@ -374,11 +374,63 @@ impl Account {
         self.relay(router, "startSpeedtest").map(drop)
     }
 
+    /// Read the router's saved configuration (`wifiGetConfig`). Approved only immediately
+    /// before and once after a user- or rule-initiated pause/unpause or rename.
+    pub fn router_config(&mut self, router: &str) -> Result<Value, CloudError> {
+        let mut reply =
+            self.signed_in(|account| retry_unreachable(|| account.relay(router, "wifiGetConfig")))?;
+        Ok(reply["wifiGetConfig"]["wifiConfig"].take())
+    }
+
+    /// Pause or unpause one device on the router via `wifiSetConfig`.
+    /// Sent at most once (never retried automatically). Preserves every other device's entry
+    /// from `config`, which must have been freshly read immediately before calling.
+    pub fn set_device_paused(
+        &mut self,
+        router: &str,
+        config: &Value,
+        client_id: u64,
+        paused: bool,
+        live: &Value,
+    ) -> Result<Value, CloudError> {
+        let body = uplook_core::router_config::build_router_pause_request(
+            router, config, client_id, paused, live,
+        )
+        .map_err(|_| CloudError::Unreadable("device pause request"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
+    }
+
+    /// Rename one device on the router via `wifiSetConfig`.
+    /// Sent at most once (never retried automatically). Preserves every other device's entry
+    /// from `config`, which must have been freshly read immediately before calling.
+    pub fn rename_device(
+        &mut self,
+        router: &str,
+        config: &Value,
+        client_id: u64,
+        given_name: &str,
+        live: &Value,
+    ) -> Result<Value, CloudError> {
+        let body = uplook_core::router_config::build_router_rename_request(
+            router, config, client_id, given_name, live,
+        )
+        .map_err(|_| CloudError::Unreadable("device rename request"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
+    }
+
     fn relay(&self, target: &str, request: &str) -> Result<Value, CloudError> {
         let body = json!({ "targetId": target, request: {} });
+        self.relay_json(&body)
+    }
+
+    fn relay_json(&self, body: &Value) -> Result<Value, CloudError> {
         let message = self
             .schema
-            .encode_request(&body)
+            .encode_request(body)
             .map_err(|_| CloudError::Unreadable("the request"))?;
         let url = format!("{}/SpaceX.API.Device.Device/Handle", self.api_url);
         let mut reply = self
@@ -478,6 +530,22 @@ pub fn number(value: &Value) -> Option<f64> {
         .as_f64()
         .or_else(|| value.as_str()?.parse().ok())
         .filter(|n: &f64| n.is_finite())
+}
+
+/// Checks that a `wifiGetConfig` reply is safe to build a full `clientConfigs` write from.
+pub fn router_config_is_complete(config: &Value) -> bool {
+    let Some(obj) = config.as_object() else {
+        return false;
+    };
+    match obj.get("clientConfigs") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.iter().all(|c| {
+            c.is_object()
+                && (c["clientId"].as_u64().is_some()
+                    || c["macAddress"].as_str().is_some_and(|m| !m.is_empty()))
+        }),
+        Some(_) => false,
+    }
 }
 
 /// The main router on a dish, as the dish's own status names it. An account may hold

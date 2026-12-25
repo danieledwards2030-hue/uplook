@@ -144,6 +144,8 @@ impl PreviewTour {
             "state-pair" => self.advance_state_pair(app, ctx),
             "expired-after" => self.advance_expired_after(app, ctx),
             "off-quiet-return" => self.advance_off_quiet_return(app, ctx),
+            "part3-writes" => self.advance_part3_writes(app, ctx),
+            "part3-write-err" => self.advance_part3_write_err(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -405,6 +407,182 @@ impl PreviewTour {
             }
             5 => {
                 self.save(ctx, "expired_with_data_small.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part3_writes(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                app.show_network_page();
+                self.due = Instant::now() + Duration::from_millis(900);
+            }
+            1 => {
+                if app.fake_router_clients().is_none() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                // Screenshot 1: host unknown safety banner locking pausing!
+                self.save(ctx, "part3_host_unknown.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                if let Some((dish, _router, clients)) = app.fake_router_clients() {
+                    let host_key = crate::network::key(&clients[0]);
+                    app.fake_mark_host(&dish, &host_key);
+                    if let Some(target) = clients.get(1) {
+                        app.fake_open_pause_confirm(target);
+                    }
+                }
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            3 => {
+                // Screenshot 2: pause confirmation modal!
+                self.save(ctx, "part3_confirm_pause.png");
+                if let Some((dish, router, clients)) = app.fake_router_clients()
+                    && let Some(target) = clients.get(1)
+                {
+                    app.fake_trigger_pause(&dish, &router, target, true);
+                }
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            4 => {
+                let (busy, msg) = app.fake_write_status();
+                if (busy || msg.is_none()) && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_PAUSE={msg:?}");
+                if let Some((_, _, clients)) = app.fake_router_clients() {
+                    let paused_102 = clients
+                        .iter()
+                        .find(|c| c["clientId"].as_u64() == Some(102))
+                        .is_some_and(|c| c["blocked"] == true);
+                    println!("P3_PAUSED_102={paused_102}");
+                }
+                // Close modal by triggering confirm view cleared; open Network main list showing paused device!
+                app.fake_open_device(None);
+                self.save(ctx, "part3_paused_list.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            5 => {
+                if let Some((dish, router, clients)) = app.fake_router_clients()
+                    && let Some(target) =
+                        clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    app.fake_trigger_rename(&dish, &router, target, "Garden Lamp");
+                }
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            6 => {
+                let (busy, msg) = app.fake_write_status();
+                if busy && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_RENAME={msg:?}");
+                if let Some((_, _, clients)) = app.fake_router_clients()
+                    && let Some(target) =
+                        clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    println!("P3_NAME_102={:?}", target["givenName"].as_str());
+                    app.fake_open_device(Some(crate::network::key(target)));
+                }
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            7 => {
+                self.save(ctx, "part3_device_detail.png");
+                if let Some((dish, router, clients)) = app.fake_router_clients()
+                    && let Some(target) =
+                        clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    app.fake_trigger_pause(&dish, &router, target, false);
+                }
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            8 => {
+                let (busy, msg) = app.fake_write_status();
+                if busy && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_UNPAUSE={msg:?}");
+                if let Some((_, _, clients)) = app.fake_router_clients() {
+                    let paused_102 = clients
+                        .iter()
+                        .find(|c| c["clientId"].as_u64() == Some(102))
+                        .is_some_and(|c| c["blocked"] == true);
+                    println!("P3_PAUSED_AFTER_UNPAUSE={paused_102}");
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_part3_write_err(&mut self, app: &mut App, ctx: &egui::Context) {
+        let tag = std::env::var("UPLOOK_P3_TAG").unwrap_or_else(|_| "err".into());
+        match self.step {
+            0 => {
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                app.show_network_page();
+                self.due = Instant::now() + Duration::from_millis(900);
+            }
+            1 => {
+                if app.fake_router_clients().is_none() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(350);
+                    return;
+                }
+                if let Some((dish, router, clients)) = app.fake_router_clients() {
+                    app.fake_mark_host(&dish, &crate::network::key(&clients[0]));
+                    if let Some(target) = clients.get(1) {
+                        app.fake_trigger_pause(&dish, &router, target, true);
+                    }
+                }
+                self.retries = 0;
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            2 => {
+                let (busy, msg) = app.fake_write_status();
+                if (busy || msg.is_none()) && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P3_ERR_{tag}={msg:?}");
+                if let Some((_, _, clients)) = app.fake_router_clients() {
+                    let paused_102 = clients
+                        .iter()
+                        .find(|c| c["clientId"].as_u64() == Some(102))
+                        .is_some_and(|c| c["blocked"] == true);
+                    println!("P3_PAUSED_{tag}={paused_102}");
+                }
+                self.save(ctx, &format!("part3_{tag}.png"));
                 self.due = Instant::now() + Duration::from_millis(500);
             }
             _ => {

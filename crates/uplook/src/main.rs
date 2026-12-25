@@ -6,6 +6,7 @@ mod activity;
 mod alerts;
 mod app;
 mod charts;
+mod device_prefs;
 mod devices;
 mod dish;
 mod events;

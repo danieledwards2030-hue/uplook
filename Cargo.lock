@@ -4937,6 +4937,7 @@ dependencies = [
  "eframe",
  "egui_plot",
  "image",
+ "serde",
  "serde_json",
  "uplook-cloud",
  "uplook-core",

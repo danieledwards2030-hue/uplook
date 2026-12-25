@@ -9,7 +9,7 @@ use crate::look::{
     brand_mark, dish_icon, nav_tab, outlined_button, primary_button, sample_data_note, status_text,
     time_since,
 };
-use crate::network::Network;
+use crate::network::{Network, NetworkContext};
 use crate::overview::{HomeAction, HomeContext, Overview};
 use crate::plan::Plan;
 use crate::selftest::{Failures, PreviewTour, SelfTest};
@@ -125,6 +125,10 @@ impl App {
         } else {
             None
         };
+        let mut network = Network::default();
+        if !persist_prefs {
+            network.use_temp_prefs_folder(None);
+        }
         Ok(Self {
             shared: feed::start(source, wake.clone()),
             sky: Sky::new(gl),
@@ -132,7 +136,7 @@ impl App {
             subview: None,
             overview: Overview::default(),
             activity: Activity::default(),
-            network: Network::default(),
+            network,
             speedtest: SpeedTest::default(),
             plan: Plan::default(),
             settings: Settings::new(),
@@ -218,6 +222,81 @@ impl App {
         self.account
             .as_ref()
             .is_some_and(|a| a.overview().loaded_ms.is_some())
+    }
+
+    pub fn fake_router_clients(&self) -> Option<(String, String, Vec<serde_json::Value>)> {
+        let a = self.account.as_ref()?;
+        let ov = a.overview();
+        let dish = ov.dish.clone()?;
+        let router = ov.main_router.as_ref().ok()?.clone();
+        let clients: Vec<_> = ov
+            .router
+            .clients
+            .iter()
+            .filter(|c| uplook_recorder::is_device(c))
+            .cloned()
+            .collect();
+        if clients.is_empty() {
+            None
+        } else {
+            Some((dish, router, clients))
+        }
+    }
+
+    pub fn fake_mark_host(&mut self, dish_id: &str, client_key: &str) {
+        if self.fake_mode {
+            self.network
+                .set_host_for_dish(dish_id, Some(client_key.to_owned()));
+        }
+    }
+
+    pub fn fake_open_pause_confirm(&mut self, client: &serde_json::Value) {
+        if self.fake_mode {
+            self.network.open_pause_confirm(client);
+        }
+    }
+
+    pub fn fake_trigger_pause(
+        &mut self,
+        dish_id: &str,
+        router_id: &str,
+        client: &serde_json::Value,
+        paused: bool,
+    ) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            self.network
+                .trigger_pause_write(a, dish_id, router_id, client, paused);
+        }
+    }
+
+    pub fn fake_trigger_rename(
+        &mut self,
+        dish_id: &str,
+        router_id: &str,
+        client: &serde_json::Value,
+        new_name: &str,
+    ) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            self.network
+                .trigger_rename_write(a, dish_id, router_id, client, new_name);
+        }
+    }
+
+    pub fn fake_open_device(&mut self, client_key: Option<String>) {
+        if self.fake_mode {
+            self.network.open_device_by_key(client_key);
+        }
+    }
+
+    pub fn fake_write_status(&self) -> (bool, Option<String>) {
+        (
+            self.network.is_write_in_flight(),
+            self.network.last_write_message().map(str::to_owned),
+        )
     }
 
     pub fn open_alerts_popover(&mut self, open: bool) {
@@ -601,9 +680,18 @@ impl App {
             if let Some(snap) = &self.expired
                 && snap.router.read_ms.is_some()
             {
+                let nctx = NetworkContext {
+                    account: None,
+                    dish_id: None,
+                    router_id: None,
+                    dish_reachable: false,
+                    login_expired: true,
+                    fake_mode: self.fake_mode,
+                };
                 ui.scope(|ui| {
                     ui.set_opacity(0.6);
-                    self.network.show(ui, &snap.router, &snap.main_router);
+                    self.network
+                        .show(ui, &snap.router, &snap.main_router, &nctx);
                 });
             } else {
                 empty_signin_state(
@@ -624,11 +712,26 @@ impl App {
             );
             return;
         };
-        let (router, main_router) = {
+        let (router, main_router, dish_id, dish_reachable) = {
             let ov = account.overview();
-            (ov.router.clone(), ov.main_router.clone())
+            let reachable = !ov.dish_unreachable && !ov.dish_quiet && !ov.internet_unreachable;
+            (
+                ov.router.clone(),
+                ov.main_router.clone(),
+                ov.dish.clone(),
+                reachable,
+            )
         };
-        self.network.show(ui, &router, &main_router);
+        let router_id = main_router.as_ref().ok().map(String::as_str);
+        let nctx = NetworkContext {
+            account: Some(account),
+            dish_id: dish_id.as_deref(),
+            router_id,
+            dish_reachable,
+            login_expired: false,
+            fake_mode: self.fake_mode,
+        };
+        self.network.show(ui, &router, &main_router, &nctx);
     }
 
     fn plan_page(&mut self, ui: &mut egui::Ui) {

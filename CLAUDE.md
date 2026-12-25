@@ -17,6 +17,9 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   Only while a user-started speed test is running: one `getSpeedtestStatus` check before
   starting (to follow a test already in progress and record any previous test id), then
   `getSpeedtestStatus` every 1.5 seconds for up to 90 seconds.
+  Only around a pause/unpause or rename made by the user or by a rule the user created:
+  one `wifiGetConfig` immediately before the write (to keep every other device's settings
+  unchanged), and one `wifiGetConfig` read-back immediately after to confirm.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account
@@ -25,7 +28,8 @@ Called dishylink-rs before; that name stays only where old data is carried over.
 - On disk it lives only in `uplook-cloud`'s `Vault`, encrypted. Every process refreshes it
   through there, one at a time, because Starlink may replace it on any refresh.
 - `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
-  user has asked for. Do not add a general "send any request".
+  user has asked for, and the narrow `router_config`, `set_device_paused`, and
+  `rename_device` requests. Do not add a general "send any request".
 
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the

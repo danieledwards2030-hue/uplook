@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uplook_cloud::{
     Account, CloudError, Device, DeviceKind, Read, ServiceLine, Session, main_router, number,
+    router_config_is_complete,
 };
 use uplook_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
@@ -153,6 +154,22 @@ pub struct SpeedTestReply {
     pub outcome: SpeedTestOutcome,
 }
 
+#[derive(Debug, Clone)]
+pub enum DeviceWriteOutcome {
+    Confirmed {
+        paused: Option<bool>,
+        name: Option<String>,
+    },
+    NoEffect {
+        message: String,
+    },
+    Failed {
+        message: String,
+        detail: Option<String>,
+    },
+    SignedOut,
+}
+
 enum WorkerMsg {
     Load(Load),
     StartSpeedTest {
@@ -166,6 +183,22 @@ enum WorkerMsg {
         router_id: String,
         run_id: u64,
         reply: Sender<SpeedTestReply>,
+    },
+    SetDevicePaused {
+        dish_id: String,
+        router_id: String,
+        client_id: u64,
+        paused: bool,
+        live: Value,
+        reply: Sender<DeviceWriteOutcome>,
+    },
+    RenameDevice {
+        dish_id: String,
+        router_id: String,
+        client_id: u64,
+        new_name: String,
+        live: Value,
+        reply: Sender<DeviceWriteOutcome>,
     },
 }
 
@@ -286,6 +319,46 @@ impl AccountFeed {
             dish_id,
             router_id,
             run_id,
+            reply,
+        });
+    }
+
+    /// Pause or unpause one device on the selected dish's main router (read -> write once -> read-back).
+    pub fn set_device_paused(
+        &self,
+        dish_id: String,
+        router_id: String,
+        client_id: u64,
+        paused: bool,
+        live: Value,
+        reply: Sender<DeviceWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::SetDevicePaused {
+            dish_id,
+            router_id,
+            client_id,
+            paused,
+            live,
+            reply,
+        });
+    }
+
+    /// Rename one device on the selected dish's main router (read -> write once -> read-back).
+    pub fn rename_device(
+        &self,
+        dish_id: String,
+        router_id: String,
+        client_id: u64,
+        new_name: String,
+        live: Value,
+        reply: Sender<DeviceWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::RenameDevice {
+            dish_id,
+            router_id,
+            client_id,
+            new_name,
+            live,
             reply,
         });
     }
@@ -501,7 +574,208 @@ impl Worker {
                 } => {
                     self.run_poll_speed_test(dish_id, router_id, run_id, &reply, wake);
                 }
+                WorkerMsg::SetDevicePaused {
+                    dish_id,
+                    router_id,
+                    client_id,
+                    paused,
+                    live,
+                    reply,
+                } => {
+                    let out = self.run_device_write(
+                        &dish_id,
+                        &router_id,
+                        client_id,
+                        Some(paused),
+                        None,
+                        &live,
+                    );
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::RenameDevice {
+                    dish_id,
+                    router_id,
+                    client_id,
+                    new_name,
+                    live,
+                    reply,
+                } => {
+                    let out = self.run_device_write(
+                        &dish_id,
+                        &router_id,
+                        client_id,
+                        None,
+                        Some(&new_name),
+                        &live,
+                    );
+                    let _ = reply.send(out);
+                    wake();
+                }
             }
+        }
+    }
+
+    /// Safe read -> write once -> single read-back confirm for pause/unpause or rename.
+    /// Never retries a write and never queues changes while unreachable.
+    fn run_device_write(
+        &mut self,
+        dish_id: &str,
+        router_id: &str,
+        client_id: u64,
+        paused: Option<bool>,
+        new_name: Option<&str>,
+        live: &Value,
+    ) -> DeviceWriteOutcome {
+        let offline = {
+            let ov = lock(&self.overview);
+            ov.dish_unreachable || ov.dish_quiet || ov.internet_unreachable
+        };
+        if offline {
+            return DeviceWriteOutcome::Failed {
+                message: "Can't make this change right now — your dish isn't reachable. Nothing was saved to send later.".into(),
+                detail: None,
+            };
+        }
+        if self.showing.as_deref() != Some(dish_id) {
+            return DeviceWriteOutcome::Failed {
+                message: "Cancelled because you switched dishes.".into(),
+                detail: None,
+            };
+        }
+        if self.main_router.as_deref() != Ok(router_id) {
+            return DeviceWriteOutcome::Failed {
+                message: self
+                    .main_router
+                    .clone()
+                    .err()
+                    .unwrap_or("This dish's main router changed.")
+                    .into(),
+                detail: None,
+            };
+        }
+
+        let redact = |s: String| {
+            s.replace(router_id, "the router")
+                .replace(dish_id, "the dish")
+        };
+        // 1. Pre-write read immediately before sending.
+        let before = match self.account.router_config(router_id) {
+            Ok(cfg) => cfg,
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                return DeviceWriteOutcome::SignedOut;
+            }
+            Err(err) => {
+                return DeviceWriteOutcome::Failed {
+                    message: "Couldn't read current router settings, so nothing was changed."
+                        .into(),
+                    detail: Some(redact(err.to_string())),
+                };
+            }
+        };
+        if !router_config_is_complete(&before) {
+            return DeviceWriteOutcome::Failed {
+                message: "Router settings looked incomplete, so nothing was changed.".into(),
+                detail: None,
+            };
+        }
+
+        // 2. Single narrow write (never retried automatically).
+        let write_res = if let Some(want_paused) = paused {
+            self.account
+                .set_device_paused(router_id, &before, client_id, want_paused, live)
+        } else if let Some(name) = new_name {
+            self.account
+                .rename_device(router_id, &before, client_id, name, live)
+        } else {
+            return DeviceWriteOutcome::Failed {
+                message: "Nothing to change.".into(),
+                detail: None,
+            };
+        };
+        if let Err(err) = write_res {
+            return match err {
+                CloudError::SignedOut => {
+                    lock(&self.overview).signed_out = true;
+                    DeviceWriteOutcome::SignedOut
+                }
+                CloudError::Device(dev) => {
+                    let msg = if dev.grpc_status == 10.0 {
+                        "The router's device list changed while saving, so the change wasn't applied. Try again."
+                    } else if dev.grpc_status == 14.0 {
+                        "Can't make this change right now — your dish or router didn't answer. Nothing was saved to send later."
+                    } else {
+                        "Your router refused this change."
+                    };
+                    DeviceWriteOutcome::Failed {
+                        message: msg.into(),
+                        detail: Some(redact(dev.to_string())),
+                    }
+                }
+                other => DeviceWriteOutcome::Failed {
+                    message:
+                        "Couldn't apply the change right now. Nothing was saved to send later."
+                            .into(),
+                    detail: Some(redact(other.to_string())),
+                },
+            };
+        }
+
+        // 3. Single read-back to confirm the change actually took effect.
+        let after = match self.account.router_config(router_id) {
+            Ok(cfg) => cfg,
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                return DeviceWriteOutcome::SignedOut;
+            }
+            Err(err) => {
+                return DeviceWriteOutcome::Failed {
+                    message: "The change was sent, but Uplook couldn't confirm it with your router. Refresh Network to check.".into(),
+                    detail: Some(redact(err.to_string())),
+                };
+            }
+        };
+        let entry = after["clientConfigs"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|c| c["clientId"].as_u64() == Some(client_id))
+        });
+        let confirmed = match (paused, new_name, entry) {
+            (Some(want_paused), _, Some(c)) => {
+                let is_blocked = c["weeklyBlockSchedules"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().any(|x| x["groupId"] == "_permanent"));
+                is_blocked == want_paused
+            }
+            (Some(false), _, None) => true,
+            (_, Some(want_name), Some(c)) => c["givenName"].as_str() == Some(want_name),
+            _ => false,
+        };
+        if !confirmed {
+            return DeviceWriteOutcome::NoEffect {
+                message: "The router accepted the request, but the change did not take effect."
+                    .into(),
+            };
+        }
+
+        // 4. Update cached live client only after router confirmed it.
+        if let Some(client) = self
+            .router
+            .clients
+            .iter_mut()
+            .find(|c| c["clientId"].as_u64() == Some(client_id))
+        {
+            if let Some(want_paused) = paused {
+                client["blocked"] = Value::Bool(want_paused);
+            }
+            if let Some(want_name) = new_name {
+                client["givenName"] = Value::String(want_name.to_owned());
+            }
+        }
+        lock(&self.overview).router = Arc::new(self.router.clone());
+        DeviceWriteOutcome::Confirmed {
+            paused,
+            name: new_name.map(str::to_owned),
         }
     }
 

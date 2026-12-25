@@ -1,20 +1,24 @@
 //! The router, what is connected to it, and how much each device uses.
 
-use crate::account::Router;
+use crate::account::{AccountFeed, DeviceWriteOutcome, Router};
 use crate::charts::{Chart, Range, Reduce};
+use crate::device_prefs::{DevicePrefs, detect_host_identity, is_host_client, resolve_joined_key};
 use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE_ALT, TEXT, card, duration, fact,
-    outlined_button, status_text, time_since,
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, card, chip, duration,
+    fact, outlined_button, primary_button, status_text, time_since,
 };
 use crate::overview::{DOWNLOAD, UPLOAD};
-use eframe::egui::{self, Color32, RichText, Sense, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use uplook_cloud::number;
 use uplook_core::alert_definitions::AlertSource;
 use uplook_core::client_rates::{throughput_mbps, usage_key};
 use uplook_core::client_totals::ClientTotal;
+use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_recorder::is_device;
 
 /// Devices are read about every fifteen seconds. Longer than two misses is a gap.
@@ -22,12 +26,71 @@ const GAP_MS: f64 = 50_000.0;
 /// Background chatter makes a device look idle for a few seconds at a time.
 const IDLE_AFTER_S: f64 = 30.0;
 /// Where each column of the list starts, as a share of its width.
-const COLUMNS: [f32; 6] = [0.0, 0.42, 0.61, 0.72, 0.83, 1.0];
+const COLUMNS: [f32; 7] = [0.0, 0.32, 0.49, 0.59, 0.68, 0.80, 1.0];
 
-#[derive(Default)]
+struct PendingPause {
+    client_key: String,
+    client_id: u64,
+    display_name: String,
+    live: Value,
+}
+
+#[derive(Clone)]
+struct WriteBanner {
+    is_error: bool,
+    message: String,
+    detail: Option<String>,
+}
+
 pub struct Network {
     /// The device opened, by the key its use is kept under.
     opened: Option<String>,
+    /// Per-dish host override and joined record pairs.
+    prefs: DevicePrefs,
+    prefs_folder: Option<PathBuf>,
+    auto_host: HostNetworkIdentity,
+    /// Pending manual pause waiting for user confirmation.
+    confirm_pause: Option<PendingPause>,
+    /// Write request currently in flight.
+    in_flight: Option<Receiver<DeviceWriteOutcome>>,
+    /// Status of the most recent write attempt.
+    write_banner: Option<WriteBanner>,
+    /// Inline rename buffer for the opened device.
+    rename_for: Option<String>,
+    rename_draft: String,
+    /// Target key picked in the "Join with another record" dropdown.
+    join_pick: Option<String>,
+    /// Keep `in_flight` safe across dish switches.
+    active_dish: Option<String>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        let prefs_folder = uplook_recorder::folder().ok();
+        let prefs = DevicePrefs::load(prefs_folder.as_ref());
+        Self {
+            opened: None,
+            prefs,
+            prefs_folder,
+            auto_host: detect_host_identity(),
+            confirm_pause: None,
+            in_flight: None,
+            write_banner: None,
+            rename_for: None,
+            rename_draft: String::new(),
+            join_pick: None,
+            active_dish: None,
+        }
+    }
+}
+
+pub struct NetworkContext<'a> {
+    pub account: Option<&'a AccountFeed>,
+    pub dish_id: Option<&'a str>,
+    pub router_id: Option<&'a str>,
+    pub dish_reachable: bool,
+    pub login_expired: bool,
+    pub fake_mode: bool,
 }
 
 pub fn key(client: &Value) -> String {
@@ -79,12 +142,184 @@ fn about(client: &Value) -> String {
 }
 
 impl Network {
+    pub fn use_temp_prefs_folder(&mut self, folder: Option<PathBuf>) {
+        self.prefs_folder = folder;
+        self.prefs = DevicePrefs::load(self.prefs_folder.as_ref());
+    }
+
+    pub fn last_write_message(&self) -> Option<&str> {
+        self.write_banner.as_ref().map(|b| b.message.as_str())
+    }
+
+    pub fn is_write_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub fn open_device_by_key(&mut self, key: Option<String>) {
+        self.opened = key;
+        self.rename_for = None;
+    }
+
+    pub fn set_host_for_dish(&mut self, dish_id: &str, client_key: Option<String>) {
+        self.prefs.set_host(dish_id, client_key);
+        self.prefs.save(self.prefs_folder.as_ref());
+    }
+
+    pub fn open_pause_confirm(&mut self, client: &Value) {
+        if let Some(client_id) = client["clientId"].as_u64() {
+            self.confirm_pause = Some(PendingPause {
+                client_key: key(client),
+                client_id,
+                display_name: name(client).to_owned(),
+                live: client.clone(),
+            });
+        }
+    }
+
+    pub fn trigger_pause_write(
+        &mut self,
+        account: &AccountFeed,
+        dish_id: &str,
+        router_id: &str,
+        client: &Value,
+        paused: bool,
+    ) {
+        let Some(client_id) = client["clientId"].as_u64() else {
+            self.write_banner = Some(WriteBanner {
+                is_error: true,
+                message: "This device has no router ID, so it can't be changed right now.".into(),
+                detail: None,
+            });
+            return;
+        };
+        if self.in_flight.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.confirm_pause = None;
+        self.in_flight = Some(rx);
+        self.write_banner = None;
+        account.set_device_paused(
+            dish_id.to_owned(),
+            router_id.to_owned(),
+            client_id,
+            paused,
+            client.clone(),
+            tx,
+        );
+    }
+
+    pub fn trigger_rename_write(
+        &mut self,
+        account: &AccountFeed,
+        dish_id: &str,
+        router_id: &str,
+        client: &Value,
+        new_name: &str,
+    ) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.write_banner = Some(WriteBanner {
+                is_error: true,
+                message: "Enter a name first.".into(),
+                detail: None,
+            });
+            return;
+        }
+        let Some(client_id) = client["clientId"].as_u64() else {
+            self.write_banner = Some(WriteBanner {
+                is_error: true,
+                message: "This device has no router ID, so it can't be renamed right now.".into(),
+                detail: None,
+            });
+            return;
+        };
+        if self.in_flight.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.confirm_pause = None;
+        self.in_flight = Some(rx);
+        self.write_banner = None;
+        account.rename_device(
+            dish_id.to_owned(),
+            router_id.to_owned(),
+            client_id,
+            trimmed.to_owned(),
+            client.clone(),
+            tx,
+        );
+    }
+
+    fn poll_write(&mut self) {
+        let Some(rx) = &self.in_flight else {
+            return;
+        };
+        if let Ok(outcome) = rx.try_recv() {
+            self.in_flight = None;
+            match outcome {
+                DeviceWriteOutcome::Confirmed { paused, name, .. } => {
+                    let message = if let Some(true) = paused {
+                        "Device paused (confirmed by your router).".to_owned()
+                    } else if let Some(false) = paused {
+                        "Device unpaused (confirmed by your router).".to_owned()
+                    } else if let Some(n) = name {
+                        format!("Renamed to \"{n}\" (confirmed by your router).")
+                    } else {
+                        "Change confirmed by your router.".to_owned()
+                    };
+                    self.write_banner = Some(WriteBanner {
+                        is_error: false,
+                        message,
+                        detail: None,
+                    });
+                }
+                DeviceWriteOutcome::NoEffect { message } => {
+                    self.write_banner = Some(WriteBanner {
+                        is_error: true,
+                        message,
+                        detail: None,
+                    });
+                }
+                DeviceWriteOutcome::Failed { message, detail } => {
+                    self.write_banner = Some(WriteBanner {
+                        is_error: true,
+                        message,
+                        detail,
+                    });
+                }
+                DeviceWriteOutcome::SignedOut => {
+                    self.write_banner = Some(WriteBanner {
+                        is_error: true,
+                        message: "Your Starlink login expired. Sign in again to make changes."
+                            .into(),
+                        detail: None,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         router: &Router,
         main_router: &Result<String, String>,
+        nctx: &NetworkContext<'_>,
     ) {
+        if nctx.dish_id.map(str::to_owned) != self.active_dish {
+            self.active_dish = nctx.dish_id.map(str::to_owned);
+            self.opened = None;
+            self.confirm_pause = None;
+            self.write_banner = None;
+            self.rename_for = None;
+            self.join_pick = None;
+        }
+        self.poll_write();
+        if self.in_flight.is_some() {
+            ui.ctx().request_repaint_after_secs(0.15);
+        }
+
         let is_bypass = main_router
             .as_ref()
             .err()
@@ -124,22 +359,147 @@ impl Network {
             }
             return;
         };
-        let opened = self
+
+        let dish_prefs = nctx.dish_id.map(|d| self.prefs.dish(d)).unwrap_or_default();
+        let chosen_host = dish_prefs.host_client_key.as_deref();
+        let live_devices: Vec<&Value> = router.clients.iter().filter(|c| is_device(c)).collect();
+        let detected_host_key = live_devices
+            .iter()
+            .find(|c| is_host_client(c, &key(c), &self.auto_host, chosen_host))
+            .map(|c| key(c));
+
+        let opened_client = self
             .opened
             .as_ref()
             .and_then(|opened| router.clients.iter().find(|client| key(client) == *opened));
+
+        let mut pending_pause_modal: Option<PendingPause> = None;
+        let mut pending_unpause: Option<Value> = None;
+        let mut pending_rename: Option<(Value, String)> = None;
+        let mut pending_set_host: Option<Option<String>> = None;
+        let mut pending_join: Option<(String, String)> = None;
+        let mut pending_undo_join: Option<String> = None;
+        let can_write = nctx.account.is_some()
+            && nctx.dish_id.is_some()
+            && nctx.router_id.is_some()
+            && nctx.dish_reachable
+            && !nctx.login_expired
+            && self.in_flight.is_none();
+
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(client) = opened {
+            // Write feedback / offline notice
+            if self.in_flight.is_some() {
+                egui::Frame::new()
+                    .fill(SURFACE_ALT)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Saving to your router and confirming…")
+                                    .color(TEXT)
+                                    .size(12.5),
+                            );
+                        });
+                    });
+                ui.add_space(8.0);
+            } else if let Some(banner) = &self.write_banner {
+                let color = if banner.is_error { AMBER } else { GOOD };
+                egui::Frame::new()
+                    .fill(color.gamma_multiply(0.12))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let resp = ui.label(RichText::new(&banner.message).color(color).size(12.5));
+                        if let Some(detail) = &banner.detail {
+                            resp.on_hover_text(detail);
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+
+            if !nctx.dish_reachable && !nctx.login_expired {
+                egui::Frame::new()
+                    .fill(AMBER.gamma_multiply(0.12))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Can't pause or rename devices right now — your dish isn't reachable. Nothing is saved to send later.",
+                            )
+                            .color(TEXT)
+                            .size(12.5),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
+
+            if let Some(client) = opened_client {
                 if outlined_button(ui, "< Back to Network").clicked() {
                     self.opened = None;
+                    self.rename_for = None;
+                    self.join_pick = None;
+                    return;
                 }
                 ui.add_space(10.0);
-                device(ui, router, client);
+                let ck = key(client);
+                let is_host = detected_host_key.as_deref() == Some(ck.as_str());
+                let host_unknown = detected_host_key.is_none();
+                if self.rename_for.as_deref() != Some(ck.as_str()) {
+                    self.rename_for = Some(ck.clone());
+                    self.rename_draft = name(client).to_owned();
+                }
+                self.device_detail(
+                    ui,
+                    router,
+                    client,
+                    &dish_prefs.joined,
+                    is_host,
+                    host_unknown,
+                    can_write,
+                    &mut pending_pause_modal,
+                    &mut pending_unpause,
+                    &mut pending_rename,
+                    &mut pending_set_host,
+                    &mut pending_join,
+                    &mut pending_undo_join,
+                );
                 return;
             }
             // It has left the network.
             self.opened = None;
-            let devices: Vec<_> = router.clients.iter().filter(|c| is_device(c)).collect();
+            self.rename_for = None;
+
+            if !live_devices.is_empty() && detected_host_key.is_none() {
+                egui::Frame::new()
+                    .fill(AMBER.gamma_multiply(0.12))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Pick which device is this computer to enable pausing")
+                                .strong()
+                                .color(AMBER)
+                                .size(13.0),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Uplook never pauses the computer it runs on. A Mac can use a private WiFi address that differs between dishes, so pick your computer below using the \"This PC\" button.",
+                            )
+                            .color(TEXT)
+                            .size(12.0),
+                        );
+                    });
+                ui.add_space(10.0);
+            }
+
+            let devices = live_devices.clone();
             card(
                 ui,
                 &format!("Connected devices ({})", devices.len()),
@@ -164,50 +524,188 @@ impl Network {
                         ui.label(RichText::new(text).color(AMBER));
                         if !router.clients_diag.is_empty() {
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Details (counts and roles only — no names, addresses, or IDs):",
-                                )
-                                .color(MUTED)
-                                .size(11.5),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&router.clients_diag)
-                                        .color(MUTED)
-                                        .monospace()
-                                        .size(11.5),
-                                )
-                                .selectable(true),
-                            );
+                            egui::CollapsingHeader::new(
+                                RichText::new("Details").color(MUTED).size(11.5),
+                            )
+                            .id_salt("network_clients_diag")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&router.clients_diag)
+                                            .color(MUTED)
+                                            .monospace()
+                                            .size(11.5),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
                         }
                         return;
                     }
-                    self.list(ui, router, devices);
+                    self.list(
+                        ui,
+                        router,
+                        devices,
+                        &dish_prefs.joined,
+                        detected_host_key.as_deref(),
+                        chosen_host.is_some(),
+                        can_write,
+                        &mut pending_pause_modal,
+                        &mut pending_unpause,
+                        &mut pending_set_host,
+                    );
                 },
             );
             ui.add_space(12.0);
             card(ui, "Router", |ui| about_router(ui, router));
-            away(ui, router);
+            away(ui, router, &dish_prefs.joined);
+            joined_card(ui, router, &dish_prefs.joined, &mut pending_undo_join);
             nodes(ui, router);
             ui.add_space(12.0);
             card(ui, "Router log", |ui| log(ui, router));
         });
+
+        // Handle pending actions cleanly after borrow ends.
+        if let Some(p) = pending_pause_modal {
+            self.confirm_pause = Some(p);
+        }
+        if let Some(dish_id) = nctx.dish_id {
+            if let Some(host_choice) = pending_set_host {
+                self.prefs.set_host(dish_id, host_choice);
+                if !nctx.fake_mode || self.prefs_folder.is_some() {
+                    self.prefs.save(self.prefs_folder.as_ref());
+                }
+            }
+            if let Some((from_k, to_k)) = pending_join {
+                if self.prefs.add_join(dish_id, from_k, to_k)
+                    && (!nctx.fake_mode || self.prefs_folder.is_some())
+                {
+                    self.prefs.save(self.prefs_folder.as_ref());
+                }
+                self.join_pick = None;
+            }
+            if let Some(from_k) = pending_undo_join
+                && self.prefs.undo_join(dish_id, &from_k)
+                && (!nctx.fake_mode || self.prefs_folder.is_some())
+            {
+                self.prefs.save(self.prefs_folder.as_ref());
+            }
+        }
+        if let (Some(account), Some(dish_id), Some(router_id)) =
+            (nctx.account, nctx.dish_id, nctx.router_id)
+        {
+            if let Some(client) = pending_unpause {
+                self.trigger_pause_write(account, dish_id, router_id, &client, false);
+            }
+            if let Some((client, new_name)) = pending_rename {
+                self.trigger_rename_write(account, dish_id, router_id, &client, &new_name);
+            }
+        }
+
+        // Manual pause confirmation modal
+        let mut confirmed_pause: Option<PendingPause> = None;
+        let mut close_confirm = false;
+        if let Some(pending) = &self.confirm_pause {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_pause_device"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(400.0);
+                    ui.label(
+                        RichText::new(format!("Pause {}?", pending.display_name))
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "This disconnects {} from this Starlink's WiFi until you unpause it.",
+                            pending.display_name
+                        ))
+                        .color(TEXT)
+                        .size(13.0),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Pause")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(20, 20, 22)),
+                                    )
+                                    .fill(AMBER)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                confirmed_pause = Some(PendingPause {
+                                    client_key: pending.client_key.clone(),
+                                    client_id: pending.client_id,
+                                    display_name: pending.display_name.clone(),
+                                    live: pending.live.clone(),
+                                });
+                                close_confirm = true;
+                            }
+                            if outlined_button(ui, "Cancel").clicked() {
+                                close_confirm = true;
+                            }
+                        });
+                    });
+                });
+            if close_confirm || modal.should_close() {
+                self.confirm_pause = None;
+            }
+        }
+        if let (Some(p), Some(account), Some(dish_id), Some(router_id)) =
+            (confirmed_pause, nctx.account, nctx.dish_id, nctx.router_id)
+        {
+            self.trigger_pause_write(account, dish_id, router_id, &p.live, true);
+        }
     }
 
-    fn list(&mut self, ui: &mut egui::Ui, router: &Router, mut devices: Vec<&Value>) {
+    #[allow(clippy::too_many_arguments)]
+    fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        router: &Router,
+        mut devices: Vec<&Value>,
+        joined: &[(String, String)],
+        host_key: Option<&str>,
+        host_was_chosen: bool,
+        can_write: bool,
+        pending_pause: &mut Option<PendingPause>,
+        pending_unpause: &mut Option<Value>,
+        pending_set_host: &mut Option<Option<String>>,
+    ) {
         let busy = |client: &Value| {
             let (down, up) = rates(client);
             down + up
         };
         devices.sort_by(|a, b| {
-            let busier = busy(b).total_cmp(&busy(a));
-            busier.then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
+            // Paused devices stand out right at the top.
+            let paused_cmp = (b["blocked"] == true).cmp(&(a["blocked"] == true));
+            paused_cmp
+                .then_with(|| busy(b).total_cmp(&busy(a)))
+                .then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
         });
         let compact = ui.available_width() < 760.0;
-        cells(ui, 26.0, false, |at, ui| {
+        let host_unknown = host_key.is_none();
+        cells(ui, 26.0, false, false, |at, ui| {
             let title = if compact {
-                ["Device", "Connection", "Down", "Up", "Month"][at]
+                ["Device", "Link", "Down", "Up", "Month", ""][at]
             } else {
                 [
                     "Device",
@@ -215,21 +713,28 @@ impl Network {
                     "Down, Mbps",
                     "Up, Mbps",
                     "This month",
+                    "",
                 ][at]
             };
             ui.label(RichText::new(title).color(MUTED).size(11.5).strong());
         });
         for client in devices {
+            let ck = key(client);
             let (down, up) = rates(client);
-            let month = router.use_of(&key(client));
+            let month_bytes = router.combined_bytes(&ck, joined);
+            let has_joined = joined
+                .iter()
+                .any(|(_, to)| resolve_joined_key(joined, to) == ck);
             let paused = client["blocked"] == true;
-            let id = ui.scope_id().with(("device", key(client)));
+            let is_host = host_key == Some(ck.as_str());
+            let id = ui.scope_id().with(("device", &ck));
             let hovered = ui.ctx().pointer_hover_pos().is_some_and(|pos| {
                 ui.ctx()
                     .data(|d| d.get_temp::<egui::Rect>(id))
                     .is_some_and(|rect| rect.contains(pos))
             });
-            let shown = cells(ui, 44.0, hovered, |at, ui| {
+            let mut action_clicked = false;
+            let shown = cells(ui, 48.0, hovered, paused, |at, ui| {
                 let words = |ui: &mut egui::Ui, text: String, color: Color32| {
                     ui.add(
                         egui::Label::new(RichText::new(text).color(color))
@@ -239,8 +744,21 @@ impl Network {
                 };
                 match at {
                     0 => {
-                        words(ui, name(client).into(), Color32::WHITE);
-                        words(ui, about(client), MUTED);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            words(ui, name(client).into(), Color32::WHITE);
+                            if paused {
+                                chip(ui, AMBER, "Paused");
+                            } else if is_host {
+                                chip(ui, GOOD, "This PC");
+                            }
+                        });
+                        let sub = if has_joined {
+                            format!("{} (joined)", about(client))
+                        } else {
+                            about(client)
+                        };
+                        words(ui, sub, MUTED);
                     }
                     1 => {
                         words(
@@ -248,9 +766,7 @@ impl Network {
                             band(client["iface"].as_str().unwrap_or("")).into(),
                             TEXT,
                         );
-                        if paused {
-                            words(ui, "Paused".into(), AMBER);
-                        } else if client["iface"] != "ETH"
+                        if client["iface"] != "ETH"
                             && let Some((signal, color)) = signal(client)
                         {
                             words(ui, signal, color);
@@ -258,16 +774,97 @@ impl Network {
                     }
                     2 => words(ui, format!("{down:.1}"), DOWNLOAD.color),
                     3 => words(ui, format!("{up:.1}"), UPLOAD.color),
-                    _ => words(
-                        ui,
-                        month.map_or("—".into(), |month| bytes(month.rx_bytes + month.tx_bytes)),
-                        TEXT,
-                    ),
+                    4 => words(ui, month_bytes.map_or("—".into(), bytes), TEXT),
+                    _ => {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if paused {
+                                let resp = ui.add_enabled(
+                                    can_write,
+                                    egui::Button::new(
+                                        RichText::new("Unpause")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(20, 20, 22)),
+                                    )
+                                    .fill(AMBER)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                );
+                                if resp.clicked() {
+                                    *pending_unpause = Some(client.clone());
+                                    action_clicked = true;
+                                }
+                            } else if is_host {
+                                if host_was_chosen {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Clear PC").size(11.0).color(MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::new(1.0, OUTLINE))
+                                            .corner_radius(CornerRadius::same(99)),
+                                        )
+                                        .clicked()
+                                    {
+                                        *pending_set_host = Some(None);
+                                        action_clicked = true;
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Protected").color(MUTED).size(11.0));
+                                }
+                            } else if host_unknown {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("This PC").size(11.0).color(TEXT),
+                                        )
+                                        .fill(SURFACE_ALT)
+                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .corner_radius(CornerRadius::same(99)),
+                                    )
+                                    .on_hover_text(
+                                        "Mark this device as the computer Uplook runs on",
+                                    )
+                                    .clicked()
+                                {
+                                    *pending_set_host = Some(Some(ck.clone()));
+                                    action_clicked = true;
+                                }
+                            } else {
+                                let resp = ui.add_enabled(
+                                    can_write && client["clientId"].as_u64().is_some(),
+                                    egui::Button::new(
+                                        RichText::new("Pause").size(11.5).color(TEXT),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, OUTLINE))
+                                    .corner_radius(CornerRadius::same(99)),
+                                );
+                                if resp.clicked()
+                                    && let Some(cid) = client["clientId"].as_u64()
+                                {
+                                    *pending_pause = Some(PendingPause {
+                                        client_key: ck.clone(),
+                                        client_id: cid,
+                                        display_name: name(client).to_owned(),
+                                        live: client.clone(),
+                                    });
+                                    action_clicked = true;
+                                }
+                            }
+                        });
+                    }
                 }
             });
-            ui.ctx().data_mut(|d| d.insert_temp(id, shown));
+            // Click anywhere outside the action column opens the device detail view.
+            let row_click_rect = egui::Rect::from_min_max(
+                shown.min,
+                egui::pos2(shown.left() + shown.width() * COLUMNS[5], shown.bottom()),
+            );
+            ui.ctx().data_mut(|d| d.insert_temp(id, row_click_rect));
             let response = ui
-                .interact(shown, id, Sense::click())
+                .interact(row_click_rect, id, Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name(client)));
@@ -276,8 +873,8 @@ impl Network {
                 ui.painter()
                     .rect_stroke(shown, 10, edge, egui::StrokeKind::Inside);
             }
-            if response.clicked() {
-                self.opened = Some(key(client));
+            if response.clicked() && !action_clicked {
+                self.opened = Some(ck);
             }
         }
         ui.add_space(6.0);
@@ -294,17 +891,21 @@ fn cells(
     ui: &mut egui::Ui,
     height: f32,
     highlighted: bool,
+    paused: bool,
     mut cell: impl FnMut(usize, &mut egui::Ui),
 ) -> egui::Rect {
     let size = egui::vec2(ui.available_width(), height);
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-    if highlighted {
+    if paused {
+        ui.painter()
+            .rect_filled(row, 10.0, AMBER.gamma_multiply(0.11));
+    } else if highlighted {
         ui.painter().rect_filled(row, 10.0, SURFACE_ALT);
     }
     let edge = |share: f32| row.left() + row.width() * share;
     for (at, pair) in COLUMNS.windows(2).enumerate() {
         let place = egui::Rect::from_x_y_ranges(
-            edge(pair[0]) + 8.0..=edge(pair[1]) - 8.0,
+            edge(pair[0]) + 6.0..=edge(pair[1]) - 6.0,
             row.top() + 4.0..=row.bottom() - 4.0,
         );
         // Not a scope, which would move the next row up under this one.
@@ -398,14 +999,17 @@ fn in_columns(ui: &mut egui::Ui, facts: &[(String, String, Color32)]) {
     });
 }
 
-/// Devices counted this month that are not connected now.
-fn away(ui: &mut egui::Ui, router: &Router) {
+/// Devices counted this month that are not connected now (skipping records joined into another).
+fn away(ui: &mut egui::Ui, router: &Router, joined: &[(String, String)]) {
     let here: Vec<_> = router.clients.iter().map(key).collect();
     let away: Vec<_> = router
         .usage
         .devices
         .iter()
-        .filter(|device| !here.contains(&key_of(device)))
+        .filter(|device| {
+            let dk = key_of(device);
+            !here.contains(&dk) && !joined.iter().any(|(from, _)| from == &dk)
+        })
         .collect();
     if away.is_empty() {
         return;
@@ -413,15 +1017,49 @@ fn away(ui: &mut egui::Ui, router: &Router) {
     ui.add_space(12.0);
     card(ui, &format!("Not connected now ({})", away.len()), |ui| {
         for device in away {
-            let used = bytes(device.rx_bytes + device.tx_bytes);
+            let dk = key_of(device);
+            let used = router
+                .combined_bytes(&dk, joined)
+                .unwrap_or(device.rx_bytes + device.tx_bytes);
             let seen = time_since(device.last_seen_ms);
             let label = device.name.as_deref().unwrap_or(&device.mac_address);
             fact(
                 ui,
                 label,
-                &format!("{used} this month, last seen {seen}"),
+                &format!("{} this month, last seen {seen}", bytes(used)),
                 TEXT,
             );
+        }
+    });
+}
+
+fn joined_card(
+    ui: &mut egui::Ui,
+    router: &Router,
+    joined: &[(String, String)],
+    pending_undo: &mut Option<String>,
+) {
+    if joined.is_empty() {
+        return;
+    }
+    ui.add_space(12.0);
+    card(ui, "Joined device records", |ui| {
+        for (from, to) in joined {
+            let from_label = router.label_for_key(from);
+            let to_label = router.label_for_key(to);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{from_label}  →  {to_label}"))
+                        .color(TEXT)
+                        .size(12.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if outlined_button(ui, "Undo join").clicked() {
+                        *pending_undo = Some(from.clone());
+                    }
+                });
+            });
+            ui.add_space(4.0);
         }
     });
 }
@@ -495,102 +1133,259 @@ fn log(ui: &mut egui::Ui, router: &Router) {
     }
 }
 
-fn device(ui: &mut egui::Ui, router: &Router, client: &Value) {
-    let key = key(client);
-    card(ui, name(client), |ui| {
-        let idle = number(&client["noDataIdleS"]).unwrap_or(0.0);
-        let (color, state) = if client["blocked"] == true {
-            (AMBER, "Paused".to_owned())
-        } else if idle < IDLE_AFTER_S {
-            (GOOD, "Active".into())
-        } else {
-            (MUTED, format!("Idle for {}", duration(idle)))
-        };
-        ui.horizontal(|ui| {
-            status_text(ui, color, &state);
-            ui.label(RichText::new(about(client)).color(MUTED));
+impl Network {
+    #[allow(clippy::too_many_arguments)]
+    fn device_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        router: &Router,
+        client: &Value,
+        joined: &[(String, String)],
+        is_host: bool,
+        host_unknown: bool,
+        can_write: bool,
+        pending_pause: &mut Option<PendingPause>,
+        pending_unpause: &mut Option<Value>,
+        pending_rename: &mut Option<(Value, String)>,
+        pending_set_host: &mut Option<Option<String>>,
+        pending_join: &mut Option<(String, String)>,
+        pending_undo_join: &mut Option<String>,
+    ) {
+        let ck = key(client);
+        let paused = client["blocked"] == true;
+        card(ui, name(client), |ui| {
+            let idle = number(&client["noDataIdleS"]).unwrap_or(0.0);
+            let (color, state) = if paused {
+                (AMBER, "Paused".to_owned())
+            } else if idle < IDLE_AFTER_S {
+                (GOOD, "Active".into())
+            } else {
+                (MUTED, format!("Idle for {}", duration(idle)))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                status_text(ui, color, &state);
+                if is_host {
+                    chip(ui, GOOD, "This computer");
+                }
+                ui.label(RichText::new(about(client)).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if paused {
+                        if ui
+                            .add_enabled(
+                                can_write,
+                                egui::Button::new(
+                                    RichText::new("Unpause")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(20, 20, 22)),
+                                )
+                                .fill(AMBER)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(99)),
+                            )
+                            .clicked()
+                        {
+                            *pending_unpause = Some(client.clone());
+                        }
+                    } else if is_host {
+                        ui.label(
+                            RichText::new("Cannot pause this computer")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    } else if host_unknown {
+                        if outlined_button(ui, "Mark as this computer").clicked() {
+                            *pending_set_host = Some(Some(ck.clone()));
+                        }
+                    } else if ui
+                        .add_enabled(
+                            can_write && client["clientId"].as_u64().is_some(),
+                            egui::Button::new(RichText::new("Pause device").size(12.5).color(TEXT))
+                                .fill(SURFACE_ALT)
+                                .stroke(Stroke::new(1.0, OUTLINE))
+                                .corner_radius(CornerRadius::same(99)),
+                        )
+                        .clicked()
+                        && let Some(cid) = client["clientId"].as_u64()
+                    {
+                        *pending_pause = Some(PendingPause {
+                            client_key: ck.clone(),
+                            client_id: cid,
+                            display_name: name(client).to_owned(),
+                            live: client.clone(),
+                        });
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            // Rename device
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Name").color(MUTED).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rename_draft)
+                        .desired_width(220.0)
+                        .hint_text("Device name"),
+                );
+                if ui
+                    .add_enabled(
+                        can_write && !self.rename_draft.trim().is_empty(),
+                        egui::Button::new(
+                            RichText::new("Save name")
+                                .size(12.0)
+                                .strong()
+                                .color(crate::look::ON_PRIMARY),
+                        )
+                        .fill(crate::look::PRIMARY)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(99)),
+                    )
+                    .clicked()
+                {
+                    *pending_rename = Some((client.clone(), self.rename_draft.trim().to_owned()));
+                }
+            });
+            ui.add_space(8.0);
+
+            let text = |field: &str| first(client, &[field]).map(str::to_owned);
+            let rate = |stats: &str| {
+                let mbps = number(&client[stats]["rateMbps"]).filter(|mbps| *mbps > 0.0)?;
+                Some(format!("{mbps:.0} Mbps"))
+            };
+            let through = router.clients.iter().find(|node| {
+                !is_device(node)
+                    && node["macAddress"].is_string()
+                    && node["macAddress"] == client["upstreamMacAddress"]
+            });
+            let through = through.map(|node| match node["role"].as_str() {
+                Some("CONTROLLER") => "Main router".to_owned(),
+                _ => router.node_name(node).into(),
+            });
+            let measured = |field: &str, unit: &str| {
+                let value = number(&client[field]).filter(|value| *value > 0.0)?;
+                Some(format!("{value:.0} {unit}"))
+            };
+            let connected = number(&client["associatedTimeS"]).filter(|s| *s > 0.0);
+            let both = |down: f64, up: f64| format!("{} down, {} up", bytes(down), bytes(up));
+            let since_connected = || {
+                let of = |stats: &str| number(&client[stats]["bytes"]);
+                Some(both(of("rxStats")?, of("txStats")?))
+            };
+            let month_total = router.combined_bytes(&ck, joined);
+            let mut facts = Vec::new();
+            let mut add = |label: &str, value: Option<String>, color| {
+                facts.extend(value.map(|value| (label.to_owned(), value, color)));
+            };
+            add(
+                "Name it reports",
+                text("name").filter(|n| n != name(client)),
+                TEXT,
+            );
+            add("Connected through", through, TEXT);
+            add(
+                "Connection",
+                Some(band(client["iface"].as_str().unwrap_or("")).into()),
+                TEXT,
+            );
+            if client["iface"] != "ETH"
+                && let Some((signal, color)) = signal(client)
+            {
+                add("Signal", Some(signal), color);
+            }
+            add("Signal above noise", measured("snr", "dB"), TEXT);
+            add("Channel width", measured("channelWidth", "MHz"), TEXT);
+            add("Link speed, receiving", rate("rxStats"), TEXT);
+            add("Link speed, sending", rate("txStats"), TEXT);
+            add("IP address", text("ipAddress"), TEXT);
+            add("Hardware address", text("macAddress"), TEXT);
+            add("Connected for", connected.map(duration), TEXT);
+            add("Used since it connected", since_connected(), TEXT);
+            add("Used this month", month_total.map(bytes), TEXT);
+            in_columns(ui, &facts);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(router.counted_since())
+                    .color(MUTED)
+                    .size(12.0),
+            );
+
+            // Join with another record of the same device (reversible)
+            let others: Vec<(String, String)> = router
+                .all_record_keys()
+                .into_iter()
+                .filter(|(k, _)| k != &ck && !joined.iter().any(|(f, _)| f == k))
+                .collect();
+            let merged_here: Vec<&String> = joined
+                .iter()
+                .filter(|(_, to)| resolve_joined_key(joined, to) == ck)
+                .map(|(from, _)| from)
+                .collect();
+            if !others.is_empty() || !merged_here.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Join duplicate record")
+                        .color(TEXT)
+                        .strong()
+                        .size(13.0),
+                );
+                if !others.is_empty() {
+                    ui.horizontal(|ui| {
+                        let selected_label = self
+                            .join_pick
+                            .as_deref()
+                            .and_then(|pk| others.iter().find(|(k, _)| k == pk))
+                            .map_or("Choose another record…", |(_, lbl)| lbl.as_str());
+                        egui::ComboBox::from_id_salt("join_record_pick")
+                            .width(220.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (k, lbl) in &others {
+                                    if ui
+                                        .selectable_label(self.join_pick.as_deref() == Some(k), lbl)
+                                        .clicked()
+                                    {
+                                        self.join_pick = Some(k.clone());
+                                    }
+                                }
+                            });
+                        if let Some(from_k) = self.join_pick.clone()
+                            && primary_button(ui, "Join").clicked()
+                        {
+                            *pending_join = Some((from_k, ck.clone()));
+                        }
+                    });
+                }
+                for from_k in merged_here {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Joined with {}", router.label_for_key(from_k)))
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                        if outlined_button(ui, "Undo join").clicked() {
+                            *pending_undo_join = Some(from_k.clone());
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(12.0);
+            let speeds = router.speeds.get(&ck).map_or(&[][..], Vec::as_slice);
+            Chart {
+                title: "Throughput while this page is open, Mbps",
+                height: 200.0,
+                range: Range::Quarter,
+                reduce: Reduce::Mean,
+                lines: &[DOWNLOAD, UPLOAD],
+                events: &[],
+                gap_ms: GAP_MS,
+                at_least: 1.0,
+                dimmed: false,
+            }
+            .show(ui, speeds);
         });
-        ui.add_space(8.0);
-        let text = |field: &str| first(client, &[field]).map(str::to_owned);
-        let rate = |stats: &str| {
-            let mbps = number(&client[stats]["rateMbps"]).filter(|mbps| *mbps > 0.0)?;
-            Some(format!("{mbps:.0} Mbps"))
-        };
-        let through = router.clients.iter().find(|node| {
-            !is_device(node)
-                && node["macAddress"].is_string()
-                && node["macAddress"] == client["upstreamMacAddress"]
-        });
-        let through = through.map(|node| match node["role"].as_str() {
-            Some("CONTROLLER") => "Main router".to_owned(),
-            _ => router.node_name(node).into(),
-        });
-        let measured = |field: &str, unit: &str| {
-            let value = number(&client[field]).filter(|value| *value > 0.0)?;
-            Some(format!("{value:.0} {unit}"))
-        };
-        let connected = number(&client["associatedTimeS"]).filter(|s| *s > 0.0);
-        let both = |down: f64, up: f64| format!("{} down, {} up", bytes(down), bytes(up));
-        let since_connected = || {
-            let of = |stats: &str| number(&client[stats]["bytes"]);
-            Some(both(of("rxStats")?, of("txStats")?))
-        };
-        let month = router.use_of(&key);
-        let mut facts = Vec::new();
-        let mut add = |label: &str, value: Option<String>, color| {
-            facts.extend(value.map(|value| (label.to_owned(), value, color)));
-        };
-        add(
-            "Name it reports",
-            text("name").filter(|n| n != name(client)),
-            TEXT,
-        );
-        add("Connected through", through, TEXT);
-        add(
-            "Connection",
-            Some(band(client["iface"].as_str().unwrap_or("")).into()),
-            TEXT,
-        );
-        if client["iface"] != "ETH"
-            && let Some((signal, color)) = signal(client)
-        {
-            add("Signal", Some(signal), color);
-        }
-        add("Signal above noise", measured("snr", "dB"), TEXT);
-        add("Channel width", measured("channelWidth", "MHz"), TEXT);
-        add("Link speed, receiving", rate("rxStats"), TEXT);
-        add("Link speed, sending", rate("txStats"), TEXT);
-        add("IP address", text("ipAddress"), TEXT);
-        add("Hardware address", text("macAddress"), TEXT);
-        add("Connected for", connected.map(duration), TEXT);
-        add("Used since it connected", since_connected(), TEXT);
-        add(
-            "Used this month",
-            month.map(|month| both(month.rx_bytes, month.tx_bytes)),
-            TEXT,
-        );
-        in_columns(ui, &facts);
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(router.counted_since())
-                .color(MUTED)
-                .size(12.0),
-        );
-        ui.add_space(12.0);
-        let speeds = router.speeds.get(&key).map_or(&[][..], Vec::as_slice);
-        Chart {
-            title: "Throughput while this page is open, Mbps",
-            height: 200.0,
-            range: Range::Quarter,
-            reduce: Reduce::Mean,
-            lines: &[DOWNLOAD, UPLOAD],
-            events: &[],
-            gap_ms: GAP_MS,
-            at_least: 1.0,
-            dimmed: false,
-        }
-        .show(ui, speeds);
-    });
+    }
 }
 
 impl Router {
@@ -612,6 +1407,50 @@ impl Router {
             .devices
             .iter()
             .find(|device| key_of(device) == key)
+    }
+
+    fn combined_bytes(&self, target_key: &str, joined: &[(String, String)]) -> Option<f64> {
+        let mut sum = 0.0;
+        let mut any = false;
+        if let Some(d) = self.use_of(target_key) {
+            sum += d.rx_bytes + d.tx_bytes;
+            any = true;
+        }
+        for (from, _) in joined {
+            if resolve_joined_key(joined, from) == target_key
+                && let Some(d) = self.use_of(from)
+            {
+                sum += d.rx_bytes + d.tx_bytes;
+                any = true;
+            }
+        }
+        any.then_some(sum)
+    }
+
+    fn all_record_keys(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for c in self.clients.iter().filter(|c| is_device(c)) {
+            let k = key(c);
+            out.push((k, format!("{} (connected)", name(c))));
+        }
+        for d in &self.usage.devices {
+            let k = key_of(d);
+            if !out.iter().any(|(existing, _)| existing == &k) {
+                let lbl = d.name.as_deref().unwrap_or(&d.mac_address);
+                out.push((k, format!("{lbl} (offline)")));
+            }
+        }
+        out
+    }
+
+    fn label_for_key(&self, k: &str) -> String {
+        if let Some(c) = self.clients.iter().find(|c| key(c) == k) {
+            return name(c).to_owned();
+        }
+        if let Some(d) = self.usage.devices.iter().find(|d| key_of(d) == k) {
+            return d.name.as_deref().unwrap_or(&d.mac_address).to_owned();
+        }
+        k.to_owned()
     }
 
     /// Where the month's figures come from, and what they miss.
