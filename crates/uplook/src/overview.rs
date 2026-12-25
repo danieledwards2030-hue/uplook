@@ -133,159 +133,154 @@ impl Overview {
             || info.restarting_since_ms.is_some()
             || info.login_expired;
 
-        let mut scroll = egui::ScrollArea::vertical().id_salt("home_scroll");
-        if let Some(offset) = ui
-            .ctx()
-            .data(|d| d.get_temp::<f32>(egui::Id::unique("preview_scroll_y")))
-        {
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
-        scroll.show(ui, |ui| {
-            // Sample data / expired login / restarting / asleep / offline / quiet / local dish banners
-            if info.login_expired {
-                action = expired_login_banner(ui, info.loaded_ms, action);
-                ui.add_space(10.0);
-            } else if !info.signed_in && !info.local_dish_mode {
-                sample_data_note(ui);
-                ui.add_space(10.0);
-            }
-
-            if info.signed_in || (info.login_expired && info.loaded_ms.is_some()) {
-                action = status_strip(ui, info, stale, action);
-                ui.add_space(10.0);
-            } else if info.local_dish_mode && !info.login_expired {
-                local_dish_banner(ui, info);
-                ui.add_space(10.0);
-            }
-
-            if let Some(started_ms) = info.restarting_since_ms
-                && !info.login_expired
-            {
-                dish_restarting_banner(ui, started_ms);
-                ui.add_space(10.0);
-            } else if let Some(wake) = info.asleep_until
-                && !info.login_expired
-            {
-                dish_asleep_banner(ui, wake, info.asleep_stale);
-                ui.add_space(10.0);
-            } else if info.dish_quiet && !info.login_expired {
-                quiet_dish_banner(ui, info.loaded_ms);
-                ui.add_space(10.0);
-            } else if info.dish_offline && !info.login_expired {
-                dish_offline_banner(ui, info.loaded_ms);
-                ui.add_space(10.0);
-            } else if info.internet_unreachable && !info.login_expired {
-                internet_banner(ui);
-                ui.add_space(10.0);
-            }
-
-            // 6 KPI tiles (6x1 when wide, 3x2 when narrow like 720x520)
-            let tiles = [
-                (DOWNLOAD, newest.and_then(DOWNLOAD.of)),
-                (UPLOAD, newest.and_then(UPLOAD.of)),
-                (LATENCY, newest.and_then(LATENCY.of)),
-                (POWER, newest.and_then(POWER.of)),
-                (PINGS, ping_success(samples)),
-                (OBSTRUCTED, obstructed_percent(&shown.status)),
-            ];
-            if wide {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.columns(6, |columns| {
-                        for (ui, (metric, value)) in columns.iter_mut().zip(tiles) {
-                            if tile(ui, &metric, value, samples, stale).clicked() {
-                                self.detail = Some(metric);
-                            }
-                        }
-                    });
-                });
-            } else {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                    ui.columns(3, |columns| {
-                        for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[..3]) {
-                            if tile(ui, metric, *value, samples, stale).clicked() {
-                                self.detail = Some(*metric);
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.columns(3, |columns| {
-                        for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[3..]) {
-                            if tile(ui, metric, *value, samples, stale).clicked() {
-                                self.detail = Some(*metric);
-                            }
-                        }
-                    });
-                });
-            }
-
-            ui.add_space(12.0);
-
-            // 3 summary cards directly UNDER the tiles, ABOVE charts & sky view.
-            if ui.available_width() >= 680.0 {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.columns(3, |cols| {
-                        if dish_summary_card(&mut cols[0], &shown.status, stale) {
-                            action = HomeAction::OpenDish;
-                        }
-                        if data_summary_card(&mut cols[1], info, info.login_expired) {
-                            action = HomeAction::OpenPlan;
-                        }
-                        if speedtest_summary_card(&mut cols[2], info) {
-                            action = HomeAction::OpenSpeedTest;
-                        }
-                    });
-                });
-            } else {
-                if dish_summary_card(ui, &shown.status, stale) {
-                    action = HomeAction::OpenDish;
+        egui::ScrollArea::vertical()
+            .id_salt("home_scroll")
+            .show(ui, |ui| {
+                // Sample data / expired login / restarting / asleep / offline / quiet / local dish banners
+                if info.login_expired {
+                    action = expired_login_banner(ui, info.loaded_ms, action);
+                    ui.add_space(10.0);
+                } else if !info.signed_in && !info.local_dish_mode {
+                    sample_data_note(ui);
+                    ui.add_space(10.0);
                 }
-                ui.add_space(8.0);
-                if data_summary_card(ui, info, info.login_expired) {
-                    action = HomeAction::OpenPlan;
-                }
-                ui.add_space(8.0);
-                if speedtest_summary_card(ui, info) {
-                    action = HomeAction::OpenSpeedTest;
-                }
-            }
 
-            ui.add_space(12.0);
+                if info.signed_in || (info.login_expired && info.loaded_ms.is_some()) {
+                    action = status_strip(ui, info, stale, action);
+                    ui.add_space(10.0);
+                } else if info.local_dish_mode && !info.login_expired {
+                    local_dish_banner(ui, info);
+                    ui.add_space(10.0);
+                }
 
-            // Telemetry charts & Sky view
-            if wide {
-                let panel_height = (ui.available_height() - 4.0).clamp(320.0, 440.0);
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.columns(2, |columns| {
-                        self.show_telemetry_card(&mut columns[0], shown, panel_height, stale);
-                        self.show_sky_card(
-                            &mut columns[1],
-                            shown,
-                            sky,
-                            panel_height,
-                            stale,
-                            info.loaded_ms,
-                            info.login_expired,
-                        );
+                if let Some(started_ms) = info.restarting_since_ms
+                    && !info.login_expired
+                {
+                    dish_restarting_banner(ui, started_ms);
+                    ui.add_space(10.0);
+                } else if let Some(wake) = info.asleep_until
+                    && !info.login_expired
+                {
+                    dish_asleep_banner(ui, wake, info.asleep_stale);
+                    ui.add_space(10.0);
+                } else if info.dish_quiet && !info.login_expired {
+                    quiet_dish_banner(ui, info.loaded_ms);
+                    ui.add_space(10.0);
+                } else if info.dish_offline && !info.login_expired {
+                    dish_offline_banner(ui, info.loaded_ms);
+                    ui.add_space(10.0);
+                } else if info.internet_unreachable && !info.login_expired {
+                    internet_banner(ui);
+                    ui.add_space(10.0);
+                }
+
+                // 6 KPI tiles (6x1 when wide, 3x2 when narrow like 720x520)
+                let tiles = [
+                    (DOWNLOAD, newest.and_then(DOWNLOAD.of)),
+                    (UPLOAD, newest.and_then(UPLOAD.of)),
+                    (LATENCY, newest.and_then(LATENCY.of)),
+                    (POWER, newest.and_then(POWER.of)),
+                    (PINGS, ping_success(samples)),
+                    (OBSTRUCTED, obstructed_percent(&shown.status)),
+                ];
+                if wide {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.columns(6, |columns| {
+                            for (ui, (metric, value)) in columns.iter_mut().zip(tiles) {
+                                if tile(ui, &metric, value, samples, stale).clicked() {
+                                    self.detail = Some(metric);
+                                }
+                            }
+                        });
                     });
-                });
-            } else {
-                self.show_telemetry_card(ui, shown, 360.0, stale);
+                } else {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                        ui.columns(3, |columns| {
+                            for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[..3]) {
+                                if tile(ui, metric, *value, samples, stale).clicked() {
+                                    self.detail = Some(*metric);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.columns(3, |columns| {
+                            for (ui, (metric, value)) in columns.iter_mut().zip(&tiles[3..]) {
+                                if tile(ui, metric, *value, samples, stale).clicked() {
+                                    self.detail = Some(*metric);
+                                }
+                            }
+                        });
+                    });
+                }
+
                 ui.add_space(12.0);
-                self.show_sky_card(
-                    ui,
-                    shown,
-                    sky,
-                    320.0,
-                    stale,
-                    info.loaded_ms,
-                    info.login_expired,
-                );
-            }
-        });
+
+                // 3 summary cards directly UNDER the tiles, ABOVE charts & sky view.
+                if ui.available_width() >= 680.0 {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.columns(3, |cols| {
+                            if dish_summary_card(&mut cols[0], &shown.status, stale) {
+                                action = HomeAction::OpenDish;
+                            }
+                            if data_summary_card(&mut cols[1], info, info.login_expired) {
+                                action = HomeAction::OpenPlan;
+                            }
+                            if speedtest_summary_card(&mut cols[2], info) {
+                                action = HomeAction::OpenSpeedTest;
+                            }
+                        });
+                    });
+                } else {
+                    if dish_summary_card(ui, &shown.status, stale) {
+                        action = HomeAction::OpenDish;
+                    }
+                    ui.add_space(8.0);
+                    if data_summary_card(ui, info, info.login_expired) {
+                        action = HomeAction::OpenPlan;
+                    }
+                    ui.add_space(8.0);
+                    if speedtest_summary_card(ui, info) {
+                        action = HomeAction::OpenSpeedTest;
+                    }
+                }
+
+                ui.add_space(12.0);
+
+                // Telemetry charts & Sky view
+                if wide {
+                    let panel_height = (ui.available_height() - 4.0).clamp(320.0, 440.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.columns(2, |columns| {
+                            self.show_telemetry_card(&mut columns[0], shown, panel_height, stale);
+                            self.show_sky_card(
+                                &mut columns[1],
+                                shown,
+                                sky,
+                                panel_height,
+                                stale,
+                                info.loaded_ms,
+                                info.login_expired,
+                            );
+                        });
+                    });
+                } else {
+                    self.show_telemetry_card(ui, shown, 360.0, stale);
+                    ui.add_space(12.0);
+                    self.show_sky_card(
+                        ui,
+                        shown,
+                        sky,
+                        320.0,
+                        stale,
+                        info.loaded_ms,
+                        info.login_expired,
+                    );
+                }
+            });
 
         if let Some(metric) = self.detail
             && self.show_detail(ui.ctx(), &metric, shown)

@@ -2,7 +2,7 @@
 //! Storage and detection live in `uplook_recorder::host` so the app and recorder share them.
 
 pub use uplook_recorder::host::{
-    DevicePrefs, detect_host_identity, host_key_set, resolve_joined_key, set_fake_host_ip_override,
+    DevicePrefs, detect_host_identity, host_key_set, resolve_joined_key,
 };
 
 /// Platform-appropriate label for this computer ("This Mac" on macOS).

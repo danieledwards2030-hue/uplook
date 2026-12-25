@@ -394,9 +394,6 @@ pub fn bar_chart(
         })
         .inner;
 
-    let preview_bar = ui
-        .ctx()
-        .data(|d| d.get_temp::<usize>(egui::Id::unique("preview_tallest_bar")));
     let hovered_slot = if let Some(pointer) = plot_resp.response.hover_pos()
         && plot_resp.response.rect.contains(pointer)
     {
@@ -407,22 +404,6 @@ pub fn bar_chart(
         } else {
             None
         }
-    } else if preview_bar.is_some() {
-        let tallest = (0..count)
-            .filter_map(|i| {
-                let top = series
-                    .iter()
-                    .filter_map(|s| s.values.get(i).and_then(|v| *v))
-                    .fold(f64::NEG_INFINITY, f64::max);
-                top.is_finite().then_some((i, top))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        tallest.map(|(i, top)| {
-            let pos = plot_resp
-                .transform
-                .position_from_point(&egui_plot::PlotPoint::new(i as f64, top));
-            (i, egui::PopupAnchor::Position(pos))
-        })
     } else {
         None
     };

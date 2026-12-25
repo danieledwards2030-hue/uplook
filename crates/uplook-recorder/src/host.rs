@@ -7,20 +7,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use uplook_core::client_rates::usage_key;
 use uplook_core::host_identity::{HostNetworkIdentity, client_is_host, identity_from_env};
 
 pub const PREFS_FILE: &str = "device-prefs.json";
-
-static FAKE_HOST_IP_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
-
-/// Test-only hook for local fake-Starlink runs so host-protection tests never depend on external env vars.
-pub fn set_fake_host_ip_override(ip: Option<String>) {
-    if let Ok(mut guard) = FAKE_HOST_IP_OVERRIDE.lock() {
-        *guard = ip;
-    }
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,15 +164,6 @@ pub fn is_host_client(
 /// Detect local IP and MAC addresses of this computer so Uplook never pauses itself.
 /// Shared by both the desktop app and the background recorder. Never reads or logs credentials.
 pub fn detect_host_identity() -> HostNetworkIdentity {
-    if let Ok(guard) = FAKE_HOST_IP_OVERRIDE.lock()
-        && let Some(ip) = guard.clone()
-    {
-        return HostNetworkIdentity {
-            mac_addresses: Vec::new(),
-            ip_addresses: vec![ip],
-            client_id: None,
-        };
-    }
     if let Some(env_id) = identity_from_env(|name| std::env::var(name).ok()) {
         return env_id;
     }

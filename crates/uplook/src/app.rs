@@ -14,7 +14,7 @@ use crate::network::{Network, NetworkContext};
 use crate::overview::{HomeAction, HomeContext, Overview};
 use crate::plan::Plan;
 use crate::router_settings_ui::RouterSettingsPage;
-use crate::selftest::{Failures, PreviewTour, SelfTest};
+use crate::selftest::{Failures, SelfTest};
 use crate::settings::{Settings, SettingsAction};
 use crate::sky::Sky;
 use crate::speedtest::SpeedTest;
@@ -107,7 +107,6 @@ pub struct App {
     source: Source,
     fake_mode: bool,
     test: Option<SelfTest>,
-    tour: Option<PreviewTour>,
 }
 
 impl App {
@@ -116,7 +115,6 @@ impl App {
         source: Source,
         test_folder: Option<PathBuf>,
         fake_port: Option<u16>,
-        preview_folder: Option<PathBuf>,
         failures: Failures,
     ) -> Result<Self, String> {
         apply_theme(&cc.egui_ctx);
@@ -156,10 +154,7 @@ impl App {
             expired: None,
             source,
             fake_mode,
-            test: test_folder.map(|folder| SelfTest::new(folder, failures.clone())),
-            tour: preview_folder
-                .filter(|_| fake_mode)
-                .map(|folder| PreviewTour::new(folder, failures)),
+            test: test_folder.map(|folder| SelfTest::new(folder, failures)),
         })
     }
 
@@ -167,233 +162,7 @@ impl App {
         self.sky.as_ref().is_ok_and(Sky::has_points)
     }
 
-    pub fn fake_ready(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|a| a.overview().loaded_ms.is_some() && a.overview().main_router.is_ok())
-    }
-
-    pub fn fake_account_loaded(&self) -> bool {
-        self.account.as_ref().is_some_and(|a| {
-            let ov = a.overview();
-            ov.loaded_ms.is_some()
-                || ov.dish_quiet
-                || ov.dish_unreachable
-                || ov.internet_unreachable
-                || ov.dish.is_some()
-        }) || self.login_expired
-    }
-
-    pub fn drop_fake_account(&mut self) {
-        if self.fake_mode {
-            self.account = None;
-            self.login_expired = false;
-            self.expired = None;
-        }
-    }
-
-    pub fn alert_transition_log(&self) -> Vec<(String, String, String)> {
-        self.alerts.transition_log()
-    }
-
-    pub fn bell_is_red(&self) -> bool {
-        self.alerts.bell_is_red(feed::now_ms())
-    }
-
-    pub fn account_status_flags(&self) -> (bool, bool, bool) {
-        if let Some(a) = &self.account {
-            let ov = a.overview();
-            (ov.dish_unreachable, ov.dish_quiet, ov.loaded_ms.is_some())
-        } else {
-            (false, false, false)
-        }
-    }
-
-    pub fn is_login_expired(&self) -> bool {
-        self.login_expired
-    }
-
-    pub fn trigger_fake_refresh(&self) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            let chosen = a.overview().chosen;
-            a.load(chosen);
-        }
-    }
-
-    pub fn use_temp_alert_store(&mut self, folder: &std::path::Path) {
-        if self.fake_mode {
-            self.alerts.use_temp_store(folder);
-        }
-    }
-
-    pub fn has_loaded_once(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|a| a.overview().loaded_ms.is_some())
-    }
-
-    pub fn fake_router_clients(&self) -> Option<(String, String, Vec<serde_json::Value>)> {
-        let a = self.account.as_ref()?;
-        let ov = a.overview();
-        let dish = ov.dish.clone()?;
-        let router = ov.main_router.as_ref().ok()?.clone();
-        let clients: Vec<_> = ov
-            .router
-            .clients
-            .iter()
-            .filter(|c| uplook_recorder::is_device(c))
-            .cloned()
-            .collect();
-        if clients.is_empty() {
-            None
-        } else {
-            Some((dish, router, clients))
-        }
-    }
-
-    pub fn fake_mark_host(&mut self, dish_id: &str, client_key: &str) {
-        if self.fake_mode {
-            self.network
-                .set_host_for_dish(dish_id, Some(client_key.to_owned()));
-        }
-    }
-
-    pub fn fake_open_pause_confirm(&mut self, client: &serde_json::Value) {
-        if self.fake_mode {
-            self.network.open_pause_confirm(client);
-        }
-    }
-
-    pub fn fake_trigger_pause(
-        &mut self,
-        dish_id: &str,
-        router_id: &str,
-        client: &serde_json::Value,
-        paused: bool,
-    ) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            self.network
-                .trigger_pause_write(a, dish_id, router_id, client, paused);
-        }
-    }
-
-    pub fn fake_write_waiting_lock(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|a| a.overview().write_waiting_lock)
-    }
-
-    pub fn fake_show_rules(&mut self, open_form: bool) {
-        if self.fake_mode {
-            if let Some(dir) =
-                std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(std::path::PathBuf::from)
-            {
-                self.network.use_temp_prefs_folder(Some(dir));
-            }
-            let live = self
-                .fake_router_clients()
-                .map(|(_, _, c)| c)
-                .unwrap_or_default();
-            let host = crate::device_prefs::detect_host_identity();
-            let dish_id = self.fake_router_clients().map(|(d, _, _)| d);
-            let prefs = dish_id
-                .as_deref()
-                .and_then(|d| {
-                    std::env::var_os("UPLOOK_PREVIEW_STORE_DIR")
-                        .map(std::path::PathBuf::from)
-                        .map(|dir| crate::device_prefs::DevicePrefs::load(Some(&dir)).dish(d))
-                })
-                .unwrap_or_default();
-            let hk = crate::device_prefs::host_key_set(
-                &live,
-                &host,
-                prefs.host_client_key.as_deref(),
-                &prefs.joined,
-            );
-            self.network.fake_show_rules(open_form, &live, &hk);
-        }
-    }
-
-    pub fn fake_edit_first_group(&mut self) {
-        if self.fake_mode
-            && let Some((dish, _, _)) = self.fake_router_clients()
-        {
-            if let Some(dir) =
-                std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(std::path::PathBuf::from)
-            {
-                self.network.use_temp_prefs_folder(Some(dir));
-            }
-            self.network.fake_edit_first_group(&dish);
-        }
-    }
-
-    pub fn fake_trigger_rename(
-        &mut self,
-        dish_id: &str,
-        router_id: &str,
-        client: &serde_json::Value,
-        new_name: &str,
-    ) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            self.network
-                .trigger_rename_write(a, dish_id, router_id, client, new_name);
-        }
-    }
-
-    pub fn fake_open_device(&mut self, client_key: Option<String>) {
-        if self.fake_mode {
-            self.network.open_device_by_key(client_key);
-        }
-    }
-
-    pub fn fake_write_status(&self) -> (bool, Option<String>) {
-        (
-            self.network.is_write_in_flight(),
-            self.network.last_write_message().map(str::to_owned),
-        )
-    }
-
-    pub fn fake_add_join(&mut self, dish_id: &str, from_key: String, to_key: String) {
-        if self.fake_mode {
-            self.network.add_join_for_dish(dish_id, from_key, to_key);
-        }
-    }
-
-    pub fn fake_set_host_ip(&mut self, ip: Option<&str>) {
-        if self.fake_mode {
-            crate::device_prefs::set_fake_host_ip_override(ip.map(str::to_owned));
-        }
-    }
-
-    pub fn fake_host_keys(&mut self, dish_id: &str, clients: &[serde_json::Value]) -> Vec<String> {
-        let mut keys: Vec<_> = self
-            .network
-            .host_keys_for_dish(dish_id, clients)
-            .into_iter()
-            .collect();
-        keys.sort();
-        keys
-    }
-
-    pub fn fake_switch_dish(&self, index: usize) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            a.load(index);
-        }
-    }
-
-    pub fn open_alerts_popover(&mut self, open: bool) {
-        self.alerts.set_open(open);
-    }
-
-    pub fn show_page(&mut self, page: Page) {
+    fn show_page(&mut self, page: Page) {
         self.page = page;
         self.subview = None;
     }
@@ -409,208 +178,6 @@ impl App {
             self.router_settings.on_open(dish_id.as_deref(), &dish_name);
         }
         self.subview = Some((view, return_to));
-    }
-
-    pub fn fake_open_dish_settings(&mut self) {
-        if self.fake_mode {
-            self.open_subview(Subview::DishSettings, Page::Settings);
-        }
-    }
-
-    pub fn fake_open_router_settings(&mut self) {
-        if self.fake_mode {
-            self.open_subview(Subview::RouterSettings, Page::Settings);
-        }
-    }
-
-    pub fn fake_dish_maint_run(&mut self, action: crate::account::MaintenanceAction) {
-        if self.fake_mode {
-            if let Some(a) = &self.account {
-                let uptime = uplook_cloud::number(&a.live.read().status["deviceState"]["uptimeS"]);
-                self.dish_settings.trigger_fake_maint(a, action, uptime);
-            } else if self.login_expired {
-                self.dish_settings.set_maint_expired_before_send();
-            }
-        }
-    }
-
-    pub fn fake_dish_maint_busy(&self) -> bool {
-        self.dish_settings.is_maint_busy()
-    }
-
-    pub fn fake_dish_maint_banner(&self) -> Option<String> {
-        self.dish_settings
-            .last_maint_banner_text()
-            .map(str::to_owned)
-    }
-
-    pub fn fake_dish_open_maint_confirm(&mut self, action: crate::account::MaintenanceAction) {
-        if self.fake_mode {
-            self.dish_settings.open_fake_maint_confirm(action);
-        }
-    }
-
-    pub fn fake_dish_maint_confirm_open(&self) -> bool {
-        self.dish_settings.has_maint_confirm_open()
-    }
-
-    pub fn fake_router_reboot_run(&mut self, router_id: &str) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-            && let Some(dish_id) = a.dish()
-        {
-            let dish_name = self.active_dish_name();
-            self.router_settings
-                .trigger_fake_reboot(a, &dish_id, &dish_name, router_id);
-        }
-    }
-
-    pub fn fake_router_maint_busy(&self) -> bool {
-        self.router_settings.is_busy()
-    }
-
-    pub fn fake_router_maint_banner(&self) -> Option<String> {
-        self.router_settings.last_banner_text().map(str::to_owned)
-    }
-
-    pub fn fake_open_debug_preview(&mut self) {
-        if self.fake_mode {
-            let dish_status = self
-                .account
-                .as_ref()
-                .map(|a| a.live.read().status.clone())
-                .unwrap_or(Value::Null);
-            let (router_status, client_count) = self
-                .account
-                .as_ref()
-                .map(|a| {
-                    let ov = a.overview();
-                    let rs = ov
-                        .router
-                        .status
-                        .is_object()
-                        .then(|| ov.router.status.clone());
-                    let count = (!ov.router.clients.is_empty()).then_some(ov.router.clients.len());
-                    (rs, count)
-                })
-                .unwrap_or((None, None));
-            let alerts = self.alerts.active_dish_alert_keys();
-            self.dish_settings.open_fake_debug_preview(
-                &dish_status,
-                router_status.as_ref(),
-                &alerts,
-                client_count,
-            );
-        }
-    }
-
-    pub fn fake_debug_preview_text(&self) -> Option<String> {
-        self.dish_settings.debug_preview_text().map(str::to_owned)
-    }
-
-    pub fn fake_login_expired(&self) -> bool {
-        self.login_expired
-    }
-
-    pub fn fake_dish_settings_loaded(&self) -> bool {
-        self.dish_settings.has_loaded()
-    }
-
-    pub fn fake_dish_settings_busy(&self) -> bool {
-        self.dish_settings.is_busy()
-    }
-
-    pub fn fake_dish_settings_banner(&self) -> Option<String> {
-        self.dish_settings.last_banner_text().map(str::to_owned)
-    }
-
-    pub fn fake_dish_settings_write(&mut self, change: crate::account::DishConfigChange) {
-        if self.fake_mode
-            && let Some(a) = &self.account
-        {
-            self.dish_settings.trigger_fake_write(a, change);
-        }
-    }
-
-    pub fn fake_open_sleep_confirm(&mut self, enabled: bool, start_local: &str, wake_local: &str) {
-        if self.fake_mode {
-            self.dish_settings
-                .open_fake_sleep_confirm(enabled, start_local, wake_local);
-        }
-    }
-
-    pub fn fake_dish_settings_writing(&self) -> bool {
-        self.dish_settings.is_writing()
-    }
-
-    pub fn fake_dish_settings_sleep_error(&self) -> Option<String> {
-        self.dish_settings.fake_sleep_error().map(str::to_owned)
-    }
-
-    pub fn fake_dish_settings_confirm_open(&self) -> bool {
-        self.dish_settings.has_confirm_open()
-    }
-
-    pub fn fake_close_dish_settings_confirm(&mut self) {
-        if self.fake_mode {
-            self.dish_settings.close_fake_confirm();
-        }
-    }
-
-    pub fn fake_dish_settings_snow_melt(&self) -> Option<String> {
-        self.dish_settings.fake_snow_melt()
-    }
-
-    pub fn show_speedtest_page(&mut self) {
-        self.open_subview(Subview::SpeedTest, Page::Home);
-    }
-
-    pub fn show_network_page(&mut self) {
-        self.show_page(Page::Network);
-    }
-
-    pub fn has_plan(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|a| a.overview().plan.is_some())
-    }
-
-    pub fn show_plan_page(&mut self) {
-        self.open_subview(Subview::Plan, Page::Home);
-    }
-
-    pub fn start_fake_speedtest(&mut self) -> bool {
-        if !self.fake_mode {
-            return false;
-        }
-        self.account
-            .as_ref()
-            .is_some_and(|a| self.speedtest.trigger_start(a))
-    }
-
-    pub fn speedtest_running_with_samples(&self) -> bool {
-        self.speedtest.is_running_with_samples()
-    }
-
-    pub fn speedtest_retrying(&self) -> bool {
-        self.speedtest.is_retrying()
-    }
-
-    pub fn speedtest_done(&self) -> bool {
-        self.speedtest.is_done()
-    }
-
-    pub fn has_router_status(&self) -> bool {
-        self.account
-            .as_ref()
-            .is_some_and(|a| a.overview().router.status_read_ms.is_some())
-    }
-
-    pub fn offline_state_ready(&self) -> bool {
-        self.account.as_ref().is_some_and(|a| {
-            let ov = a.overview();
-            ov.dish_unreachable || ov.internet_unreachable || ov.dish_quiet
-        }) || self.login_expired
     }
 
     fn account_shown(&self) -> Option<&AccountFeed> {
@@ -653,7 +220,7 @@ impl App {
 
     fn dish_configs_folder(&self) -> Option<PathBuf> {
         if self.fake_mode {
-            std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from)
+            None
         } else {
             uplook_recorder::folder().ok()
         }
@@ -1421,10 +988,6 @@ impl eframe::App for App {
             self.test = Some(test);
         }
         self.network.poll_write();
-        if let Some(mut tour) = self.tour.take() {
-            tour.advance(self, ctx);
-            self.tour = Some(tour);
-        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {

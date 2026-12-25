@@ -316,13 +316,11 @@ impl AccountFeed {
         Self::spawn(account, store, folder, wake)
     }
 
-    /// Connect strictly to a local fake Starlink on `127.0.0.1:<port>` for testing.
+    /// Connect strictly to a local fake Starlink on `127.0.0.1:<port>` for manual viewing.
     pub fn start_local(port: u16, wake: impl Fn() + Send + 'static) -> Self {
         let session = Session::new(vec![("Starlink.Com.Sso".into(), "fake-local".into())]);
         let account = Account::against_local(session, port);
-        // Only persist router-configs in a temp folder explicitly passed for restart tests.
-        let configs_folder = std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from);
-        Self::spawn(account, None, configs_folder, wake)
+        Self::spawn(account, None, None, wake)
     }
 
     fn spawn(

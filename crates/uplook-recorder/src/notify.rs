@@ -131,21 +131,7 @@ fn escape_applescript(input: &str) -> String {
 }
 
 /// Send an OS notification on a background thread so callers never block.
-/// When `UPLOOK_NOTIFY_LOG` is set (fake-Starlink test runs only), also append a JSON line
-/// so tests can count exact notifications emitted by both app and recorder on Linux CI.
 fn send_os_notification(title: String, body: String) {
-    if let Some(path) = std::env::var_os("UPLOOK_NOTIFY_LOG") {
-        let entry = json!({ "title": title, "body": body });
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            use std::io::Write;
-            let _ = writeln!(file, "{entry}");
-        }
-        return;
-    }
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
@@ -170,9 +156,6 @@ fn send_os_notification(title: String, body: String) {
 }
 
 fn wanted() -> bool {
-    if std::env::var_os("UPLOOK_NOTIFY_LOG").is_some() {
-        return true;
-    }
     load_pref() == Some(true) && detect_support().0
 }
 

@@ -288,40 +288,6 @@ impl SpeedTest {
         }
     }
 
-    pub fn trigger_start(&mut self, account: &AccountFeed) -> bool {
-        let (dish_id, main_router) = {
-            let ov = account.overview();
-            (ov.dish.clone(), ov.main_router.clone())
-        };
-        let (Some(dish), Ok(router)) = (dish_id, main_router) else {
-            return false;
-        };
-        self.begin_check(account, dish, router);
-        true
-    }
-
-    pub fn is_running_with_samples(&self) -> bool {
-        matches!(
-            &self.phase,
-            Phase::Running { reading, .. }
-                if !reading.down.samples_mbps.is_empty() || !reading.up.samples_mbps.is_empty()
-        )
-    }
-
-    pub fn is_retrying(&self) -> bool {
-        matches!(
-            &self.phase,
-            Phase::Running {
-                retry_note: Some(_),
-                ..
-            }
-        )
-    }
-
-    pub fn is_done(&self) -> bool {
-        matches!(self.phase, Phase::Done(_) | Phase::Failed { .. })
-    }
-
     pub fn summary(&self) -> SpeedTestSummary {
         match &self.phase {
             Phase::Checking { started_at } => SpeedTestSummary::Running {

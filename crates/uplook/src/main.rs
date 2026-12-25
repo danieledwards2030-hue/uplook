@@ -30,21 +30,18 @@ use eframe::egui;
 use std::process::ExitCode;
 use uplook_recorder::autostart;
 
-const USAGE: &str =
-    "uplook [--dish] [--record] [--self-test <folder>] [--fake-starlink <port>] [--preview <folder>]
+const USAGE: &str = "uplook [--dish] [--record] [--self-test <folder>] [--fake-starlink <port>]
 
   --dish                   poll your dish; without it, samples show until you sign in
   --record                 no window: keep history through your account, as the system
                            does in the background once you have signed in
   --self-test <folder>     check the riskiest parts, save a screenshot, exit
-  --fake-starlink <port>   connect only to a local fake Starlink on 127.0.0.1:<port>
-  --preview <folder>       with --fake-starlink, capture Stage 1 screenshots and exit";
+  --fake-starlink <port>   connect only to a local fake Starlink on 127.0.0.1:<port>";
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut source = feed::Source::Demo;
     let mut test_folder = None;
     let mut fake_port: Option<u16> = None;
-    let mut preview_folder = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -58,7 +55,6 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .map_err(|_| "--fake-starlink expects a numeric localhost port")?;
                 fake_port = Some(port);
             }
-            "--preview" => preview_folder = Some(args.next().ok_or(USAGE)?.into()),
             _ => return Err(USAGE.into()),
         }
     }
@@ -89,7 +85,6 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 source,
                 test_folder,
                 fake_port,
-                preview_folder,
                 seen,
             )?))
         }),

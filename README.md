@@ -62,11 +62,12 @@ that version kept: its history, login and settings.
 
 What is done and what is next: [ROADMAP.md](ROADMAP.md).
 
-## Fake Starlink (local testing)
+## Fake Starlink (manual viewing)
 
 `tools/fake-starlink.py` is a small Python 3 stdlib server bound strictly to `127.0.0.1`
 that speaks synthetic Starlink account JSON and gRPC-web responses (and refuses field
-`1009` / `get_ping`). It never touches real hardware or logins.
+`1009` / `get_ping`). It never touches real hardware or logins. Use it to open the app
+by hand with sample data.
 
 ```bash
 python3 tools/fake-starlink.py --port 18427 --scenario normal
@@ -80,8 +81,9 @@ Supported scenarios include `normal`, `speedtest-already-running`,
 
 ## Checking it
 
-There is no ported unit-test suite. Correctness is judged by the validator, which
-is written against the original app and never against the Rust code.
+There is no unit-test suite, no test scripts, no test examples, and no test-only hooks
+in the app. Correctness is judged by the validator, which is written against the
+original app and never against the Rust code.
 
 Unofficial and not affiliated with SpaceX or Starlink. Based on Dishylink by
 DaveyHert, MIT licensed; see [LICENSE](LICENSE).

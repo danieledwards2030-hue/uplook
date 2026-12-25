@@ -104,31 +104,6 @@ impl Alerts {
         }
     }
 
-    pub fn transition_log(&self) -> Vec<(String, String, String)> {
-        self.history
-            .iter()
-            .rev()
-            .map(|e| {
-                let kind = match e.kind {
-                    TransitionKind::Fired => "Fired",
-                    TransitionKind::Cleared => "Cleared",
-                };
-                (
-                    kind.to_owned(),
-                    source_label(e.source).to_owned(),
-                    e.message.clone(),
-                )
-            })
-            .collect()
-    }
-
-    pub fn bell_is_red(&self, now_ms: f64) -> bool {
-        let (active, _, _, _) = self.split_active(now_ms);
-        active
-            .first()
-            .is_some_and(|a| a.spec.severity == Severity::Critical)
-    }
-
     pub fn active_dish_alert_keys(&self) -> Vec<String> {
         self.engine
             .active_alerts()
@@ -136,11 +111,6 @@ impl Alerts {
             .filter(|a| a.source == AlertSource::Dish)
             .map(|a| a.spec.key.to_string())
             .collect()
-    }
-
-    /// Used by preview tours to exercise the real `Store`/`notify` path in a temp folder.
-    pub fn use_temp_store(&mut self, folder: &std::path::Path) {
-        self.store = Store::open(folder).ok();
     }
 
     /// Feed already-fetched dish, router, event, and system state into `AlertEngine`.

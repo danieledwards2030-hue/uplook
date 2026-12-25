@@ -46,6 +46,7 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   Do not add a general "send any request".
 
 ## Checking work
+- No test scripts, test examples or test-only hooks in the app. The validator is the only automated check of behaviour.
 - No unit-test suite, by decision. `validator/` compares the Rust code with the
   original app through `uplook-probe`; see PROTOCOL.md.
 - Whoever writes or changes `validator/` must never read the Rust code: no opening

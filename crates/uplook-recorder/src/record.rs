@@ -140,23 +140,6 @@ pub fn run() -> Result<u8, String> {
     };
     let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
     let mut held = HashMap::new();
-    // Strictly local fake-Starlink test hook (never hits real Starlink or system keychain).
-    if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1")
-        && let Ok(Ok(port)) = std::env::var(STAND_IN_PORT).map(|p| p.parse::<u16>())
-    {
-        let session = Session::new(vec![("Starlink.Com.Sso".into(), "fake-local".into())]);
-        let mut fake = Account::against_local(session, port);
-        let outcome = read(&mut fake, &mut store, &folder, &mut held);
-        let problem = outcome
-            .as_ref()
-            .err()
-            .map_or(String::new(), Problem::to_string);
-        let _ = store.note(PROBLEM, &problem);
-        if outcome.is_ok() {
-            let _ = store.note(LAST_READ, &now_ms().to_string());
-        }
-        return Ok(u8::from(outcome.is_err()));
-    }
     let app = std::env::current_exe().map_err(|error| error.to_string())?;
     let started_as = built_at(&app);
     let mut recorder = None;
@@ -229,14 +212,7 @@ fn read(
     folder: &Path,
     held: &mut HashMap<String, Kit>,
 ) -> Result<(), Problem> {
-    let now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
-        std::env::var("UPLOOK_FAKE_NOW_MS")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(now_ms)
-    } else {
-        now_ms()
-    };
+    let now = now_ms();
     let mut dishes = account.devices()?;
     for device in dishes.iter().filter(|d| d.kind == DeviceKind::Dish) {
         rules::note_dish_reported(folder, &device.id, device.reported_ms);
@@ -271,14 +247,7 @@ fn read_dish(
     dish: &str,
 ) -> Result<(), Problem> {
     let history = account.read(dish, Read::DishHistory);
-    let rec_now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
-        std::env::var("UPLOOK_FAKE_NOW_MS")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(now_ms)
-    } else {
-        now_ms()
-    };
+    let rec_now = now_ms();
     // One that has not answered since the recorder started may be switched off for good,
     // unless a user-started reboot is pending (in which case track silence and alert after 10 min).
     if let Err(CloudError::Device(_)) = &history {
@@ -435,14 +404,7 @@ fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, 
 /// Suppresses offline alerts while the dish is scheduled asleep or within 15 minutes of waking.
 fn notify_answered(store: &Store, folder: &Path, dish: &str, kit: &mut Kit, answered: bool) {
     kit.unanswered = if answered { 0 } else { kit.unanswered + 1 };
-    let now = if std::env::var("UPLOOK_RECORD_FAKE_ONCE").as_deref() == Ok("1") {
-        std::env::var("UPLOOK_FAKE_NOW_MS")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(now_ms)
-    } else {
-        now_ms()
-    };
+    let now = now_ms();
     if !answered {
         if dish_settings::reboot_in_grace(folder, dish, now).is_some() {
             dish_settings::mark_reboot_saw_silence(folder, dish, now);

@@ -266,150 +266,6 @@ impl DishSettingsPage {
         self.draft_defer_updates = cfg.swupdate_three_day_deferral_enabled;
     }
 
-    /// Test/preview helpers (compiled into binary, only invoked by `--preview` tour).
-    pub fn has_loaded(&self) -> bool {
-        self.loaded.is_some()
-    }
-
-    pub fn last_banner_text(&self) -> Option<&str> {
-        match &self.banner {
-            Some(Banner::Saved(s) | Banner::Warning(s) | Banner::Error(s)) => Some(s.as_str()),
-            None => None,
-        }
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.read_rx.is_some() || self.write_rx.is_some()
-    }
-
-    pub fn is_writing(&self) -> bool {
-        self.write_rx.is_some()
-    }
-
-    pub fn has_confirm_open(&self) -> bool {
-        self.confirm.is_some()
-    }
-
-    pub fn trigger_fake_write(&mut self, account: &AccountFeed, change: DishConfigChange) {
-        if let Some(dish_id) = self.dish_id.clone()
-            && self.write_rx.is_none()
-        {
-            self.banner = None;
-            let (tx, rx) = channel();
-            self.write_dish_id = Some(dish_id.clone());
-            self.write_dish_name = Some(self.dish_name.clone());
-            self.write_rx = Some(rx);
-            account.write_dish_config(dish_id, change, tx);
-        }
-    }
-
-    pub fn open_fake_sleep_confirm(
-        &mut self,
-        enabled: bool,
-        start_local_hhmm: &str,
-        wake_local_hhmm: &str,
-    ) {
-        self.draft_sleep_enabled = enabled;
-        self.draft_sleep_start_local = start_local_hhmm.to_owned();
-        self.draft_sleep_wake_local = wake_local_hhmm.to_owned();
-        if let Some((cfg, _)) = self.loaded.clone() {
-            self.queue_sleep_confirm(&cfg);
-        }
-    }
-
-    pub fn fake_sleep_error(&self) -> Option<&str> {
-        self.draft_sleep_error.as_deref()
-    }
-
-    pub fn close_fake_confirm(&mut self) {
-        self.confirm = None;
-    }
-
-    pub fn fake_snow_melt(&self) -> Option<String> {
-        self.loaded
-            .as_ref()
-            .map(|(cfg, _)| cfg.snow_melt_mode.clone())
-    }
-
-    pub fn is_maint_busy(&self) -> bool {
-        self.maint_rx.is_some()
-    }
-
-    pub fn last_maint_banner_text(&self) -> Option<&str> {
-        match &self.maint_banner {
-            Some(Banner::Saved(s) | Banner::Warning(s) | Banner::Error(s)) => Some(s.as_str()),
-            None => None,
-        }
-    }
-
-    pub fn trigger_fake_maint(
-        &mut self,
-        account: &AccountFeed,
-        action: MaintenanceAction,
-        baseline_uptime_s: Option<f64>,
-    ) {
-        if let Some(dish_id) = self.dish_id.clone()
-            && self.maint_rx.is_none()
-        {
-            self.maint_banner = None;
-            self.maint_banner_seen = false;
-            let (tx, rx) = channel();
-            self.maint_rx = Some(rx);
-            account.run_maintenance(
-                dish_id,
-                self.dish_name.clone(),
-                action,
-                baseline_uptime_s,
-                tx,
-            );
-        }
-    }
-
-    pub fn set_maint_expired_before_send(&mut self) {
-        self.maint_banner_seen = false;
-        self.maint_banner = Some(Banner::Error(format!(
-            "{}: Your Starlink login expired. Nothing was sent. Sign in again.",
-            self.dish_name
-        )));
-    }
-
-    pub fn open_fake_maint_confirm(&mut self, action: MaintenanceAction) {
-        if let Some(dish_id) = self.dish_id.clone() {
-            self.maint_confirm = Some(build_maint_confirm(
-                dish_id,
-                self.dish_name.clone(),
-                action,
-                None,
-            ));
-        }
-    }
-
-    pub fn has_maint_confirm_open(&self) -> bool {
-        self.maint_confirm.is_some()
-    }
-
-    pub fn open_fake_debug_preview(
-        &mut self,
-        dish_status: &Value,
-        router_status: Option<&Value>,
-        active_alerts: &[String],
-        client_count: Option<usize>,
-    ) {
-        let cfg = self.loaded.as_ref().map(|(c, _)| c);
-        self.debug_copied = false;
-        self.debug_preview = Some(build_debug_json(
-            dish_status,
-            cfg,
-            router_status,
-            active_alerts,
-            client_count,
-        ));
-    }
-
-    pub fn debug_preview_text(&self) -> Option<&str> {
-        self.debug_preview.as_deref()
-    }
-
     fn queue_sleep_confirm(&mut self, current: &DishConfigState) {
         self.draft_sleep_error = None;
         let Some(local_start) = parse_hhmm(&self.draft_sleep_start_local) else {
@@ -529,14 +385,9 @@ impl DishSettingsPage {
             && self.write_rx.is_none()
             && self.read_rx.is_none();
 
-        let mut scroll = egui::ScrollArea::vertical().id_salt("dish_settings_scroll");
-        if let Some(offset) = ui
-            .ctx()
-            .data(|d| d.get_temp::<f32>(egui::Id::unique("preview_scroll_y")))
-        {
-            scroll = scroll.vertical_scroll_offset(offset);
-        }
-        scroll.show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("dish_settings_scroll")
+            .show(ui, |ui| {
             // Dish header (Rule 6: show dish name on every page and confirmation).
             ui.horizontal_wrapped(|ui| {
                 ui.label(

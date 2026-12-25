@@ -79,41 +79,6 @@ impl RouterSettingsPage {
         }
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.rx.is_some()
-    }
-
-    pub fn last_banner_text(&self) -> Option<&str> {
-        match &self.banner {
-            Some(Banner::Ok(s) | Banner::Warn(s) | Banner::Err(s)) => Some(s.as_str()),
-            None => None,
-        }
-    }
-
-    pub fn trigger_fake_reboot(
-        &mut self,
-        account: &AccountFeed,
-        dish_id: &str,
-        dish_name: &str,
-        router_id: &str,
-    ) {
-        if self.rx.is_none() {
-            self.banner = None;
-            self.banner_seen = false;
-            let (tx, rx) = channel();
-            self.rx = Some(rx);
-            account.run_maintenance(
-                dish_id.to_owned(),
-                dish_name.to_owned(),
-                MaintenanceAction::RebootRouter {
-                    router_id: router_id.to_owned(),
-                },
-                None,
-                tx,
-            );
-        }
-    }
-
     pub fn open_debug_preview(
         &mut self,
         dish_status: &Value,
