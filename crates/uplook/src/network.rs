@@ -33,6 +33,7 @@ const IDLE_AFTER_S: f64 = 30.0;
 const COLUMNS: [f32; 7] = [0.0, 0.32, 0.49, 0.59, 0.68, 0.80, 1.0];
 
 struct PendingPause {
+    dish_id: Option<String>,
     client_key: String,
     client_id: u64,
     display_name: String,
@@ -40,6 +41,7 @@ struct PendingPause {
 }
 
 struct MissingConfirm {
+    dish_id: Option<String>,
     message: String,
     missing: Vec<String>,
     client_id: u64,
@@ -66,8 +68,9 @@ pub struct Network {
     confirm_pause: Option<PendingPause>,
     /// Pending confirmation when the router's saved list is missing expected devices.
     confirm_missing: Option<MissingConfirm>,
-    /// Write request currently in flight.
+    /// Write request currently in flight, and the dish it was sent for.
     in_flight: Option<Receiver<DeviceWriteOutcome>>,
+    in_flight_dish: Option<String>,
     /// Status of the most recent write attempt.
     write_banner: Option<WriteBanner>,
     /// Inline rename buffer for the opened device.
@@ -91,6 +94,7 @@ impl Default for Network {
             confirm_pause: None,
             confirm_missing: None,
             in_flight: None,
+            in_flight_dish: None,
             write_banner: None,
             rename_for: None,
             rename_draft: String::new(),
@@ -184,6 +188,7 @@ impl Network {
     pub fn open_pause_confirm(&mut self, client: &Value) {
         if let Some(client_id) = client["clientId"].as_u64() {
             self.confirm_pause = Some(PendingPause {
+                dish_id: self.active_dish.clone(),
                 client_key: key(client),
                 client_id,
                 display_name: name(client).to_owned(),
@@ -273,6 +278,7 @@ impl Network {
         self.confirm_pause = None;
         self.confirm_missing = None;
         self.in_flight = Some(rx);
+        self.in_flight_dish = Some(dish_id.to_owned());
         self.write_banner = None;
         account.set_device_paused(
             dish_id.to_owned(),
@@ -339,6 +345,7 @@ impl Network {
         self.confirm_pause = None;
         self.confirm_missing = None;
         self.in_flight = Some(rx);
+        self.in_flight_dish = Some(dish_id.to_owned());
         self.write_banner = None;
         account.rename_device(
             dish_id.to_owned(),
@@ -356,6 +363,7 @@ impl Network {
             return;
         };
         if let Ok(outcome) = rx.try_recv() {
+            let outcome_dish = self.in_flight_dish.take();
             self.in_flight = None;
             match outcome {
                 DeviceWriteOutcome::Confirmed { message } => {
@@ -385,14 +393,17 @@ impl Network {
                         message: message.clone(),
                         detail: None,
                     });
-                    self.confirm_missing = Some(MissingConfirm {
-                        message,
-                        missing,
-                        client_id,
-                        paused,
-                        new_name,
-                        live,
-                    });
+                    if outcome_dish.is_some() && outcome_dish == self.active_dish {
+                        self.confirm_missing = Some(MissingConfirm {
+                            dish_id: outcome_dish,
+                            message,
+                            missing,
+                            client_id,
+                            paused,
+                            new_name,
+                            live,
+                        });
+                    }
                 }
                 DeviceWriteOutcome::NoEffect { message } => {
                     self.write_banner = Some(WriteBanner {
@@ -428,13 +439,15 @@ impl Network {
         nctx: &NetworkContext<'_>,
     ) {
         let new_dish = nctx.dish_id.map(str::to_owned);
+        if new_dish.is_none() || nctx.login_expired || new_dish != self.active_dish {
+            self.confirm_pause = None;
+            self.confirm_missing = None;
+        }
         if new_dish != self.active_dish {
             let switched_dish = self.active_dish.is_some() && new_dish.is_some();
             self.active_dish = new_dish;
             if switched_dish {
                 self.opened = None;
-                self.confirm_pause = None;
-                self.confirm_missing = None;
                 self.write_banner = None;
                 self.rename_for = None;
                 self.join_pick = None;
@@ -697,7 +710,8 @@ impl Network {
         });
 
         // Handle pending actions cleanly after borrow ends.
-        if let Some(p) = pending_pause_modal {
+        if let Some(mut p) = pending_pause_modal {
+            p.dish_id = nctx.dish_id.map(str::to_owned);
             self.confirm_pause = Some(p);
         }
         if let Some(dish_id) = nctx.dish_id {
@@ -782,6 +796,7 @@ impl Network {
                                 .clicked()
                             {
                                 confirmed_pause = Some(PendingPause {
+                                    dish_id: pending.dish_id.clone(),
                                     client_key: pending.client_key.clone(),
                                     client_id: pending.client_id,
                                     display_name: pending.display_name.clone(),
@@ -801,6 +816,7 @@ impl Network {
         }
         if let (Some(p), Some(account), Some(dish_id), Some(router_id)) =
             (confirmed_pause, nctx.account, nctx.dish_id, nctx.router_id)
+            && p.dish_id.as_deref() == Some(dish_id)
         {
             self.trigger_pause_write(account, dish_id, router_id, &p.live, true);
         }
@@ -867,6 +883,7 @@ impl Network {
                                 .clicked()
                             {
                                 proceed_missing = Some(MissingConfirm {
+                                    dish_id: mc.dish_id.clone(),
                                     message: mc.message.clone(),
                                     missing: mc.missing.clone(),
                                     client_id: mc.client_id,
@@ -888,6 +905,7 @@ impl Network {
         }
         if let (Some(mc), Some(account), Some(dish_id), Some(router_id)) =
             (proceed_missing, nctx.account, nctx.dish_id, nctx.router_id)
+            && mc.dish_id.as_deref() == Some(dish_id)
         {
             let _ = mc.client_id;
             if let Some(paused) = mc.paused {
@@ -1070,6 +1088,7 @@ impl Network {
                                     && let Some(cid) = client["clientId"].as_u64()
                                 {
                                     *pending_pause = Some(PendingPause {
+                                        dish_id: None,
                                         client_key: ck.clone(),
                                         client_id: cid,
                                         display_name: name(client).to_owned(),
@@ -1435,6 +1454,7 @@ impl Network {
                         && let Some(cid) = client["clientId"].as_u64()
                     {
                         *pending_pause = Some(PendingPause {
+                            dish_id: None,
                             client_key: ck.clone(),
                             client_id: cid,
                             display_name: name(client).to_owned(),

@@ -1104,13 +1104,27 @@ impl Worker {
             (_, Some(want_name), Some(c)) => c["givenName"].as_str() == Some(want_name),
             _ => false,
         };
-        // Compare the read-back against BOTH `before_entries` and the saved list from disk,
-        // even when the user's own change did not take effect.
+        // Compare names and schedules ONLY with the read made just before the write (`before_entries`).
+        // Use the saved list from disk (`previous`) only to spot missing devices, and do not warn
+        // about ones the user already accepted with "Save anyway".
         let mut changed_others =
             find_changed_other_entries(&before_entries, &after_entries, client_id);
-        for item in find_changed_other_entries(&previous, &after_entries, client_id) {
-            if !changed_others.contains(&item) {
-                changed_others.push(item);
+        if !safety.allow_missing {
+            for old in &previous {
+                let cid = old["clientId"].as_u64();
+                if cid == Some(client_id) {
+                    continue;
+                }
+                let mac = old["macAddress"].as_str();
+                if cid.is_none() && mac.is_none_or(str::is_empty) {
+                    continue;
+                }
+                if !after_entries.iter().any(|n| entry_matches_id(n, cid, mac)) {
+                    let label = format!("{} (missing)", config_entry_label(old));
+                    if !changed_others.contains(&label) {
+                        changed_others.push(label);
+                    }
+                }
             }
         }
 
