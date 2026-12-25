@@ -894,9 +894,23 @@ impl Worker {
             };
         }
 
-        // Never resend the write. Always do the single approved read-back once to verify.
+        // Never resend the write. If the user switched dishes after sending, don't claim it was
+        // cancelled and don't read the other dish's config as proof.
         if self.showing.as_deref() != Some(dish_id.as_str()) {
-            return DishConfigWriteOutcome::DishSwitched;
+            let msg = match write_err {
+                None => {
+                    "Sent, but you switched dishes before Uplook could check the result.".to_owned()
+                }
+                Some(reason) => {
+                    format!("Sent ({reason}), and you switched dishes before Uplook could check.")
+                }
+            };
+            return DishConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                read_back: None,
+                read_ms: None,
+                message: msg,
+            };
         }
         let read_back = self.account.dish_config(&dish_id);
         match (write_err, read_back) {

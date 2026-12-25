@@ -46,7 +46,9 @@ pub struct DishSettingsPage {
     read_rx: Option<Receiver<DishConfigReadOutcome>>,
     write_rx: Option<Receiver<DishConfigWriteOutcome>>,
     write_dish_id: Option<String>,
+    write_dish_name: Option<String>,
     banner: Option<Banner>,
+    banner_seen: bool,
     confirm: Option<PendingConfirm>,
     needs_initial_read: bool,
 
@@ -61,13 +63,17 @@ pub struct DishSettingsPage {
 }
 
 impl DishSettingsPage {
-    /// Called when opening Dish settings. Preserves any in-flight write and its result
-    /// when returning to the same dish (item 8).
+    /// Called every time Dish settings is opened.
+    /// Always triggers one fresh `dishGetConfig` (keeping current values visible while reading),
+    /// clears an already-seen banner, and keeps any in-flight write or unseen result banner.
     pub fn on_open(&mut self, dish_id: Option<&str>, dish_name: &str) {
         if self.dish_id.as_deref() == dish_id {
             self.dish_name = dish_name.to_owned();
-            // Do not wipe in-flight writes or result banners when coming back to the page.
-            if self.loaded.is_none() && self.read_rx.is_none() && self.write_rx.is_none() {
+            if self.banner_seen && self.write_rx.is_none() {
+                self.banner = None;
+                self.banner_seen = false;
+            }
+            if self.read_rx.is_none() && self.write_rx.is_none() {
                 self.needs_initial_read = true;
             }
             return;
@@ -90,10 +96,11 @@ impl DishSettingsPage {
         self.draft_sleep_error = None;
         self.draft_update_hour = None;
         self.draft_defer_updates = false;
-        // Keep `write_rx` alive if a change is still in flight so we block a second write
-        // until the first finishes; clear stale banner only when nothing is in flight.
-        if self.write_rx.is_none() {
+        // Keep `write_rx` (and its target dish id/name) alive if a change is still in flight, and
+        // keep any unseen write result banner until the user actually sees it once.
+        if self.write_rx.is_none() && self.banner_seen {
             self.banner = None;
+            self.banner_seen = false;
         }
     }
 
@@ -132,7 +139,16 @@ impl DishSettingsPage {
             && let Ok(outcome) = rx.try_recv()
         {
             self.write_rx = None;
-            let sent_for = self.write_dish_id.take();
+            let _sent_id = self.write_dish_id.take();
+            let sent_name = self.write_dish_name.take();
+            self.banner_seen = false;
+            let label = |id: &str| {
+                sent_name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(id)
+                    .to_owned()
+            };
             match outcome {
                 DishConfigWriteOutcome::Saved {
                     dish_id: id,
@@ -142,10 +158,8 @@ impl DishSettingsPage {
                     if self.dish_id.as_deref() == Some(id.as_str()) {
                         self.sync_drafts(&config, read_ms);
                         self.loaded = Some((config, read_ms));
-                        self.banner = Some(Banner::Saved("Saved".into()));
-                    } else if sent_for.as_deref() == Some(id.as_str()) {
-                        self.banner = Some(Banner::Saved("Saved".into()));
                     }
+                    self.banner = Some(Banner::Saved(format!("{}: Saved", label(&id))));
                 }
                 DishConfigWriteOutcome::NoEffect {
                     dish_id: id,
@@ -157,7 +171,7 @@ impl DishSettingsPage {
                         self.sync_drafts(&config, read_ms);
                         self.loaded = Some((config, read_ms));
                     }
-                    self.banner = Some(Banner::Warning(message));
+                    self.banner = Some(Banner::Warning(format!("{}: {message}", label(&id))));
                 }
                 DishConfigWriteOutcome::Unconfirmed {
                     dish_id: id,
@@ -171,17 +185,16 @@ impl DishSettingsPage {
                         self.sync_drafts(&cfg, ms);
                         self.loaded = Some((cfg, ms));
                     }
-                    self.banner = Some(Banner::Warning(message));
+                    self.banner = Some(Banner::Warning(format!("{}: {message}", label(&id))));
                 }
                 DishConfigWriteOutcome::Refused { dish_id, message } => {
-                    if self.dish_id.as_deref() == Some(dish_id.as_str()) {
-                        self.banner = Some(Banner::Error(message));
-                    }
+                    self.banner = Some(Banner::Error(format!("{}: {message}", label(&dish_id))));
                 }
                 DishConfigWriteOutcome::DishSwitched => {
-                    self.banner = Some(Banner::Warning(
-                        "Cancelled because you switched dishes.".into(),
-                    ));
+                    let who = sent_name.unwrap_or_else(|| "Previous dish".into());
+                    self.banner = Some(Banner::Warning(format!(
+                        "{who}: Cancelled because you switched dishes."
+                    )));
                 }
             }
         }
@@ -236,6 +249,7 @@ impl DishSettingsPage {
             self.banner = None;
             let (tx, rx) = channel();
             self.write_dish_id = Some(dish_id.clone());
+            self.write_dish_name = Some(self.dish_name.clone());
             self.write_rx = Some(rx);
             account.write_dish_config(dish_id, change, tx);
         }
@@ -261,6 +275,12 @@ impl DishSettingsPage {
 
     pub fn close_fake_confirm(&mut self) {
         self.confirm = None;
+    }
+
+    pub fn fake_snow_melt(&self) -> Option<String> {
+        self.loaded
+            .as_ref()
+            .map(|(cfg, _)| cfg.snow_melt_mode.clone())
     }
 
     fn queue_sleep_confirm(&mut self, current: &DishConfigState) {
@@ -467,6 +487,7 @@ impl DishSettingsPage {
             }
 
             if let Some(banner) = &self.banner {
+                self.banner_seen = true;
                 let (color, msg) = match banner {
                     Banner::Saved(m) => (GOOD, m.as_str()),
                     Banner::Warning(m) => (AMBER, m.as_str()),
@@ -775,6 +796,7 @@ impl DishSettingsPage {
                                 self.banner = None;
                                 let (tx, rx) = channel();
                                 self.write_dish_id = Some(pending.dish_id.clone());
+                                self.write_dish_name = Some(pending.dish_name.clone());
                                 self.write_rx = Some(rx);
                                 feed.write_dish_config(
                                     pending.dish_id.clone(),

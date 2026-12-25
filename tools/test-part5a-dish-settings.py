@@ -183,7 +183,7 @@ def run_real_app_leave_mid_change():
             for line in out.splitlines():
                 if line.startswith("P5A_BANNER="):
                     banner = line.removeprefix("P5A_BANNER=")
-            assert banner == "Saved", f"expected 'Saved' on return, got '{banner}'\n{out}"
+            assert banner == "Home: Saved", f"expected 'Home: Saved' on return, got '{banner}'\n{out}"
             assert stats["dishSetConfig"] == 1, stats
             assert stats["dishConfigs"][DISH]["snowMeltMode"] == 1, stats
             assert stats["getPing1009"] == 0

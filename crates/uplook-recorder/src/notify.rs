@@ -249,19 +249,43 @@ pub fn sleep_wake_overdue(
 ) -> bool {
     let wake_key = format!("sleep-wake-overdue-{dish}-{wake_ms}");
     let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
+    let pending_key = format!("sleep-wake-pending-{dish}");
     let first_wake = store.claim_notice(&wake_key, now_ms).unwrap_or(false);
     let first_unreach = store.claim_notice(&unreach_key, now_ms).unwrap_or(false);
-    if first_wake && first_unreach && wanted() {
-        let stale_note = if is_stale {
-            " (Saved sleep schedule may be out of date.)"
-        } else {
-            ""
-        };
+    if first_wake && first_unreach {
+        let _ = store.claim_notice(&pending_key, now_ms);
+        if wanted() {
+            let stale_note = if is_stale {
+                " (Saved sleep schedule may be out of date.)"
+            } else {
+                ""
+            };
+            send_os_notification(
+                "Dish did not return after sleep".into(),
+                format!(
+                    "Your dish has not reported 15 minutes after its scheduled wake time.{stale_note}"
+                ),
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Shared one-shot notification when a dish answers again after `"Dish did not return after sleep"`.
+/// Atomically releases `sleep-wake-pending-{dish}` and `system:dishUnreachable` so app and recorder
+/// send at most ONE `"Dish is back"` notification (and no duplicate `"Dish is answering"` notice).
+pub fn dish_back_after_sleep(store: &Store, dish: &str) -> bool {
+    let pending_key = format!("sleep-wake-pending-{dish}");
+    if !store.release_notice(&pending_key).unwrap_or(false) {
+        return false;
+    }
+    let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
+    let _ = store.release_notice(&unreach_key);
+    if wanted() {
         send_os_notification(
-            "Dish did not return after sleep".into(),
-            format!(
-                "Your dish has not reported 15 minutes after its scheduled wake time.{stale_note}"
-            ),
+            "Dish is back".into(),
+            "Your dish is answering again after its missed wake time.".into(),
         );
         return true;
     }

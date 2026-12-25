@@ -420,6 +420,9 @@ fn notify_answered(store: &Store, folder: &Path, dish: &str, kit: &mut Kit, answ
     {
         return;
     }
+    if answered {
+        notify::dish_back_after_sleep(store, dish);
+    }
     let silent = kit.unanswered >= SILENT_AFTER;
     let system = SystemReading {
         alerts: AlertFlags::from_iter([(DISH_UNREACHABLE.to_owned(), silent)]),

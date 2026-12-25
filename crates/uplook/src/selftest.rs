@@ -167,6 +167,9 @@ impl PreviewTour {
             "part5a-asleep-ui" => self.advance_part5a_asleep_ui(app, ctx),
             "part5a-leave-mid-change" => self.advance_part5a_leave_mid_change(app, ctx),
             "part5a-overdue-app" => self.advance_part5a_overdue_app(app, ctx),
+            "pre5b-reopen" => self.advance_pre5b_reopen(app, ctx),
+            "pre5b-answering-asleep" => self.advance_pre5b_answering_asleep(app, ctx),
+            "pre5b-switch-mid-write" => self.advance_pre5b_switch_mid_write(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -1638,6 +1641,166 @@ impl PreviewTour {
                 let (unreach, quiet, loaded) = app.account_status_flags();
                 println!("P5A_OVERDUE_APP unreachable={unreach} quiet={quiet} loaded={loaded}");
                 self.due = Instant::now() + Duration::from_millis(400);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_pre5b_reopen(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if !app.fake_dish_settings_loaded() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_dish_settings_write(crate::account::DishConfigChange::SnowMelt(
+                    uplook_cloud::SnowMeltMode::AlwaysOn,
+                ));
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                if app.fake_dish_settings_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                println!(
+                    "PRE5B_BANNER1={}",
+                    app.fake_dish_settings_banner().unwrap_or_default()
+                );
+                // Simulate an external change made in the Starlink app while away.
+                if let Some(port) = std::env::var("UPLOOK_FAKE_PORT")
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    && let Ok(mut sock) = std::net::TcpStream::connect(("127.0.0.1", port))
+                {
+                    use std::io::{Read, Write};
+                    let _ = sock.write_all(
+                        b"GET /__set_dish_cfg/ut-fake-001/snowMeltMode/2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    );
+                    let mut buf = [0u8; 256];
+                    let _ = sock.read(&mut buf);
+                }
+                app.show_page(Page::Home);
+                self.due = Instant::now() + Duration::from_millis(200);
+            }
+            3 => {
+                app.fake_open_dish_settings();
+                // Immediately check whether old values stay visible while re-reading!
+                println!(
+                    "PRE5B_SNOW_WHILE_REREAD={}",
+                    app.fake_dish_settings_snow_melt().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            4 => {
+                if app.fake_dish_settings_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                println!(
+                    "PRE5B_SNOW_AFTER_REOPEN={}",
+                    app.fake_dish_settings_snow_melt().unwrap_or_default()
+                );
+                println!(
+                    "PRE5B_BANNER2={}",
+                    app.fake_dish_settings_banner().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_pre5b_answering_asleep(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            1 => {
+                if app.fake_dish_settings_busy() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                println!("PRE5B_ASLEEP_LOADED={}", app.fake_dish_settings_loaded());
+                self.due = Instant::now() + Duration::from_millis(150);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    fn advance_pre5b_switch_mid_write(&mut self, app: &mut App, ctx: &egui::Context) {
+        match self.step {
+            0 => {
+                if !app.fake_account_loaded() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_open_dish_settings();
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            1 => {
+                if !app.fake_dish_settings_loaded() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(200);
+                    return;
+                }
+                self.retries = 0;
+                app.fake_dish_settings_write(crate::account::DishConfigChange::SnowMelt(
+                    uplook_cloud::SnowMeltMode::AlwaysOn,
+                ));
+                // Switch to Dish 2 while the change is being sent for Dish 1!
+                app.fake_switch_dish(1);
+                self.due = Instant::now() + Duration::from_millis(400);
+            }
+            2 => {
+                if app.fake_dish_settings_writing() && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!(
+                    "PRE5B_SWITCH_BANNER={}",
+                    app.fake_dish_settings_banner().unwrap_or_default()
+                );
+                self.due = Instant::now() + Duration::from_millis(150);
             }
             _ => {
                 ctx.send_viewport_cmd(ViewportCommand::Close);

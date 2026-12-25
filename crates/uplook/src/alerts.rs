@@ -236,6 +236,10 @@ impl Alerts {
             .take_if(|_| feed_key != "demo" && feed_key != "expired");
 
         if changed {
+            let answers = dish_status.is_object() && dish_unreachable == Some(false);
+            if answers && let Some(store) = &store {
+                notify::dish_back_after_sleep(store, dish);
+            }
             let transitions = self.engine.update(&observation);
             let had_dish = observation.dish.is_some();
             let had_router = observation.router.is_some();

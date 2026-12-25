@@ -454,6 +454,10 @@ impl App {
         }
     }
 
+    pub fn fake_dish_settings_snow_melt(&self) -> Option<String> {
+        self.dish_settings.fake_snow_melt()
+    }
+
     pub fn show_speedtest_page(&mut self) {
         self.open_subview(Subview::SpeedTest, Page::Home);
     }
@@ -1027,29 +1031,38 @@ impl App {
                 }
             }
             Subview::DishSettings => {
-                let (dish_id, dish_name, dish_off_reason) = if let Some(account) = &self.account {
-                    let ov = account.overview();
-                    let off = if ov.internet_unreachable {
-                        Some("this computer cannot reach Starlink right now.")
-                    } else if ov.dish_quiet {
-                        Some("this dish is off or has not reported in over an hour.")
-                    } else if ov.dish_unreachable {
-                        Some("this dish is offline right now.")
+                let (dish_id, dish_name, dish_off_reason, dish_not_answering) =
+                    if let Some(account) = &self.account {
+                        let ov = account.overview();
+                        let off = if ov.internet_unreachable {
+                            Some("this computer cannot reach Starlink right now.")
+                        } else if ov.dish_quiet {
+                            Some("this dish is off or has not reported in over an hour.")
+                        } else if ov.dish_unreachable {
+                            Some("this dish is offline right now.")
+                        } else {
+                            None
+                        };
+                        let not_answering =
+                            ov.dish_quiet || ov.dish_unreachable || ov.error.is_some();
+                        let dish_name = ov
+                            .dish_names
+                            .get(ov.chosen)
+                            .and_then(|n| n.as_deref())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                        (ov.dish.clone(), dish_name, off, not_answering)
                     } else {
-                        None
+                        (
+                            None,
+                            "Dish".into(),
+                            Some("not signed in to Starlink."),
+                            false,
+                        )
                     };
-                    let dish_name = ov
-                        .dish_names
-                        .get(ov.chosen)
-                        .and_then(|n| n.as_deref())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
-                    (ov.dish.clone(), dish_name, off)
-                } else {
-                    (None, "Dish".into(), Some("not signed in to Starlink."))
-                };
                 let asleep_owned = if self.account.is_some()
                     && !self.login_expired
+                    && dish_not_answering
                     && let Some(folder) = self.dish_configs_folder()
                     && let Some(id) = dish_id.as_deref()
                     && let Some((
