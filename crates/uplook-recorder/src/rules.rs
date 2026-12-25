@@ -7,7 +7,7 @@ use crate::store::Store;
 use crate::{notify, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
 use uplook_cloud::{
@@ -22,8 +22,8 @@ use uplook_core::data_meter::{
 };
 use uplook_core::device_group::{DeviceGroup, GroupAllowance, new_group_id, project_group_rules};
 use uplook_core::device_pause::{
-    DevicePause, DevicePauses, PauseAction, PauseState, clear_settled_overrides, forget_settled,
-    note_pause,
+    DevicePause, DevicePauses, PauseAction, PauseState, blocks_landed, clear_settled_overrides,
+    forget_settled, note_pause, released_by_hand,
 };
 use uplook_core::host_identity::{HostNetworkIdentity, client_is_host};
 use uplook_core::local_time::wall;
@@ -250,6 +250,11 @@ pub struct PauseOwnership {
     /// True when Uplook confirmed this device is currently paused by rules.
     #[serde(default)]
     pub rule_paused: bool,
+    /// True only after a `wifiGetClients` read showed `blocked: true` since this pause started.
+    /// Legacy `confirmed_ms` entries written before this field existed have `false` and are
+    /// treated as not yet seen.
+    #[serde(default)]
+    pub list_confirmed: bool,
 }
 
 impl PauseOwnership {
@@ -450,6 +455,7 @@ pub fn note_manual_pause(
             entry.in_doubt = false;
             entry.rule_paused = false;
             entry.still_paused = false;
+            entry.list_confirmed = false;
             entry.pause_attempts = 0;
             entry.release_attempts = 0;
             entry.last_error = None;
@@ -459,6 +465,7 @@ pub fn note_manual_pause(
             entry.in_doubt = false;
             entry.rule_paused = false;
             entry.still_paused = false;
+            entry.list_confirmed = false;
             entry.rule_keys.clear();
             entry.pause_attempts = 0;
             entry.release_attempts = 0;
@@ -857,6 +864,7 @@ pub fn delete_group(
                     own.rule_paused = false;
                     own.still_paused = false;
                     own.in_doubt = false;
+                    own.list_confirmed = false;
                     own.rule_keys.clear();
                     own.next_retry_ms = None;
                 }
@@ -968,6 +976,7 @@ pub fn delete_rule(
                     own.rule_paused = false;
                     own.still_paused = false;
                     own.in_doubt = false;
+                    own.list_confirmed = false;
                     own.rule_keys.clear();
                     own.next_retry_ms = None;
                 }
@@ -1138,48 +1147,119 @@ pub fn evaluate_and_apply_dish(
             dish.rules = updated_rules;
             dish.last_eval_ms = Some(now_ms);
 
-            // Items 1 & 2: protobuf JSON omits false booleans, so a device present in the client
-            // read without `blocked: true` is unblocked. Clear `by_hand` always; clear
-            // `rule_paused` (when not `in_doubt`) only if an enabled rule still holds it so
-            // Uplook marks it `overridden` instead of re-pausing it. When no rule holds it, let
-            // the release path verify the authoritative `wifiGetConfig` state first (item 3).
+            // Treat legacy `confirmed_ms` values written right after `wifiSetConfig`/
+            // `wifiGetConfig` (before `list_confirmed` existed) as not yet seen.
+            for (ck, pause) in dish.pauses.iter_mut() {
+                if pause.state == PauseState::Applied
+                    && pause.confirmed_ms.is_some()
+                    && !dish.ownership.get(ck).is_some_and(|o| o.list_confirmed)
+                {
+                    pause.confirmed_ms = None;
+                }
+            }
+
+            // Protobuf JSON omits false booleans, so a device present in the client read
+            // without `blocked: true` is unblocked.
+            // - For a rule pause (`PauseState::Applied`), only treat it as unpaused by hand
+            //   after an earlier client read showed `blocked: true` (`blocks_landed` sets
+            //   `confirmed_ms` + `list_confirmed`, then a later read triggers `released_by_hand`).
+            //   Until then, keep `rule_paused` so a lagging client list cannot strand the device.
+            // - When no rule holds it, leave release verification to `wifiGetConfig` (item 3).
+            // - For a manual/Starlink-app pause (`by_hand`), clear `by_hand` once unblocked.
             if let Some(clients) = fresh_clients {
+                let mut blocked_map: HashMap<String, bool> = HashMap::new();
                 for client in clients {
                     let ck = usage_key(client["clientId"].as_u64(), client["macAddress"].as_str());
                     let is_blocked = client["blocked"] == true;
-                    if !is_blocked {
-                        let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
-                        if let Some(own) = dish.ownership.get_mut(&ck)
-                            && (own.by_hand
-                                || (own.rule_paused && !own.in_doubt && !held.is_empty()))
-                        {
-                            own.by_hand = false;
-                            own.rule_paused = false;
-                            own.still_paused = false;
-                            own.in_doubt = false;
-                            own.rule_keys.clear();
-                            own.pause_attempts = 0;
-                            own.release_attempts = 0;
-                            own.next_retry_ms = None;
-                            own.last_error = None;
-                            own.notified_pause_stopped = false;
-                            own.notified_release_stuck = false;
-                            if !held.is_empty() {
-                                note_pause(
-                                    &mut dish.pauses,
-                                    DevicePause {
-                                        client_key: ck.clone(),
-                                        state: PauseState::None,
-                                        checked_ms: Some(now_ms),
-                                        attempted: None,
-                                        error: None,
-                                        confirmed_ms: None,
-                                        overridden: Some(true),
-                                    },
-                                );
-                            } else {
-                                dish.pauses.shift_remove(&ck);
-                            }
+                    blocked_map
+                        .entry(ck)
+                        .and_modify(|v| *v |= is_blocked)
+                        .or_insert(is_blocked);
+                }
+
+                for ck in blocks_landed(&dish.pauses, &blocked_map) {
+                    if let Some(pause) = dish.pauses.get_mut(&ck) {
+                        pause.confirmed_ms = Some(now_ms);
+                    }
+                    let own = dish
+                        .ownership
+                        .entry(ck.clone())
+                        .or_insert_with(|| PauseOwnership {
+                            client_key: ck.clone(),
+                            ..Default::default()
+                        });
+                    own.list_confirmed = true;
+                }
+
+                for ck in released_by_hand(&dish.pauses, &blocked_map) {
+                    let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
+                    if !held.is_empty()
+                        && let Some(own) = dish.ownership.get_mut(&ck)
+                        && own.rule_paused
+                        && !own.in_doubt
+                    {
+                        own.by_hand = false;
+                        own.rule_paused = false;
+                        own.still_paused = false;
+                        own.in_doubt = false;
+                        own.list_confirmed = false;
+                        own.rule_keys.clear();
+                        own.pause_attempts = 0;
+                        own.release_attempts = 0;
+                        own.next_retry_ms = None;
+                        own.last_error = None;
+                        own.notified_pause_stopped = false;
+                        own.notified_release_stuck = false;
+                        note_pause(
+                            &mut dish.pauses,
+                            DevicePause {
+                                client_key: ck.clone(),
+                                state: PauseState::None,
+                                checked_ms: Some(now_ms),
+                                attempted: None,
+                                error: None,
+                                confirmed_ms: None,
+                                overridden: Some(true),
+                            },
+                        );
+                    }
+                }
+
+                for (ck, &is_blocked) in &blocked_map {
+                    if is_blocked {
+                        continue;
+                    }
+                    let held = holding_rule_keys(&dish.rules, &dish.meta, ck);
+                    if let Some(own) = dish.ownership.get_mut(ck)
+                        && own.by_hand
+                    {
+                        own.by_hand = false;
+                        own.rule_paused = false;
+                        own.still_paused = false;
+                        own.in_doubt = false;
+                        own.list_confirmed = false;
+                        own.rule_keys.clear();
+                        own.pause_attempts = 0;
+                        own.release_attempts = 0;
+                        own.next_retry_ms = None;
+                        own.last_error = None;
+                        own.notified_pause_stopped = false;
+                        own.notified_release_stuck = false;
+                        if !held.is_empty() {
+                            note_pause(
+                                &mut dish.pauses,
+                                DevicePause {
+                                    client_key: ck.clone(),
+                                    state: PauseState::None,
+                                    checked_ms: Some(now_ms),
+                                    attempted: None,
+                                    error: None,
+                                    confirmed_ms: None,
+                                    overridden: Some(true),
+                                },
+                            );
+                        } else {
+                            dish.pauses.shift_remove(ck);
                         }
                     }
                 }
@@ -1356,6 +1436,7 @@ pub fn evaluate_and_apply_dish(
                                     own.in_doubt = false;
                                     own.rule_paused = true;
                                     own.still_paused = false;
+                                    own.list_confirmed = false;
                                     own.next_retry_ms = None;
                                     note_pause(
                                         &mut d.pauses,
@@ -1365,7 +1446,7 @@ pub fn evaluate_and_apply_dish(
                                             checked_ms: Some(now_ms),
                                             attempted: Some(PauseAction::Pause),
                                             error: None,
-                                            confirmed_ms: Some(now_ms),
+                                            confirmed_ms: None,
                                             overridden: None,
                                         },
                                     );
@@ -1374,6 +1455,7 @@ pub fn evaluate_and_apply_dish(
                                     own.in_doubt = false;
                                     own.rule_paused = false;
                                     own.still_paused = false;
+                                    own.list_confirmed = false;
                                     own.rule_keys.clear();
                                     own.next_retry_ms = None;
                                     d.pauses.shift_remove(ck);
@@ -1382,6 +1464,7 @@ pub fn evaluate_and_apply_dish(
                                     own.in_doubt = false;
                                     own.rule_paused = false;
                                     own.still_paused = false;
+                                    own.list_confirmed = false;
                                     own.rule_keys.clear();
                                     own.next_retry_ms = None;
                                     d.pauses.shift_remove(ck);
@@ -1557,6 +1640,7 @@ pub fn evaluate_and_apply_dish(
                     own.rule_keys = self.holding.to_vec();
                     own.by_hand = false;
                     own.in_doubt = true;
+                    own.list_confirmed = false;
                     own.waiting_reconnect = false;
                     own.last_attempt_ms = Some(self.now_ms);
                     note_pause(
@@ -1610,6 +1694,7 @@ pub fn evaluate_and_apply_dish(
                             own.in_doubt = false;
                             own.rule_paused = true;
                             own.still_paused = false;
+                            own.list_confirmed = false;
                             own.pause_attempts = 0;
                             own.release_attempts = 0;
                             own.next_retry_ms = None;
@@ -1625,7 +1710,7 @@ pub fn evaluate_and_apply_dish(
                                 checked_ms: Some(now_ms),
                                 attempted: Some(PauseAction::Pause),
                                 error: None,
-                                confirmed_ms: Some(now_ms),
+                                confirmed_ms: None,
                                 overridden: None,
                             },
                         );
@@ -1786,6 +1871,7 @@ pub fn evaluate_and_apply_dish(
                             o.rule_paused = false;
                             o.still_paused = false;
                             o.in_doubt = false;
+                            o.list_confirmed = false;
                             o.rule_keys.clear();
                             o.release_attempts = 0;
                             o.next_retry_ms = None;
@@ -1805,6 +1891,7 @@ pub fn evaluate_and_apply_dish(
                             o.rule_paused = false;
                             o.still_paused = false;
                             o.in_doubt = false;
+                            o.list_confirmed = false;
                             o.rule_keys.clear();
                             o.release_attempts = 0;
                             o.next_retry_ms = None;
@@ -1890,6 +1977,7 @@ pub fn evaluate_and_apply_dish(
                             o.rule_paused = false;
                             o.still_paused = false;
                             o.in_doubt = false;
+                            o.list_confirmed = false;
                             o.rule_keys.clear();
                             o.release_attempts = 0;
                             o.next_retry_ms = None;
@@ -2027,6 +2115,7 @@ pub fn release_devices_now(
                             o.rule_paused = false;
                             o.still_paused = false;
                             o.in_doubt = false;
+                            o.list_confirmed = false;
                             o.rule_keys.clear();
                             o.release_attempts = 0;
                             o.next_retry_ms = None;

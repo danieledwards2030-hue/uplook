@@ -460,7 +460,7 @@ def is_permanently_blocked(cfg: dict) -> bool:
     return any(s.get("groupId") == "_permanent" for s in cfg.get("weeklyBlockSchedules", []))
 
 
-def encode_wifi_clients(scenario: str, client_configs=None) -> bytes:
+def encode_wifi_clients(scenario: str, client_configs=None, hide_block_cids=None) -> bytes:
     # WifiGetClientsResponse: 1=repeated clients (Role: 3=CONTROLLER, 1=CLIENT)
     if scenario == "clients-in-status-only":
         return f_bytes(
@@ -478,6 +478,9 @@ def encode_wifi_clients(scenario: str, client_configs=None) -> bytes:
             }.get(cid, f"Device-{cid}")
             iface = 1 if cid == 104 else 3
             ip = "192.168.1.50" if cid in (101, 104) and scenario == "write-host-twice" else f"192.168.1.{40 + (cid % 50)}"
+            reported_blocked = (
+                False if (hide_block_cids and cid in hide_block_cids) else is_permanently_blocked(cfg)
+            )
             raw += f_bytes(
                 1,
                 encode_wifi_client(
@@ -487,7 +490,7 @@ def encode_wifi_clients(scenario: str, client_configs=None) -> bytes:
                     iface=iface,
                     client_id=cid,
                     given_name=cfg.get("givenName", ""),
-                    blocked=is_permanently_blocked(cfg),
+                    blocked=reported_blocked,
                     ip=ip,
                 ),
             )
@@ -527,6 +530,7 @@ class State:
         self.drop_next_write_reply = False
         self.fail_readback_after_write = False
         self.short_list_step = 0
+        self.hide_block_cids = set()
         # Initial router clientConfigs with multiple devices, schedules, and groups.
         self.client_configs = [
             {
@@ -683,6 +687,21 @@ def make_handler(state: State):
                                     )
                                 c["weeklyBlockSchedules"] = scheds
                     self.send_json({"ok": True, "clientId": cid, "blocked": blocked})
+                    return
+                self.send_response(400)
+                self.end_headers()
+                return
+            if self.path.startswith("/__hide_block/"):
+                parts = self.path.removeprefix("/__hide_block/").strip().split("/")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1] in ("0", "1"):
+                    cid = int(parts[0])
+                    hide = parts[1] == "1"
+                    with state.lock:
+                        if hide:
+                            state.hide_block_cids.add(cid)
+                        else:
+                            state.hide_block_cids.discard(cid)
+                    self.send_json({"ok": True, "clientId": cid, "hideBlock": hide})
                     return
                 self.send_response(400)
                 self.end_headers()
@@ -932,7 +951,8 @@ def make_handler(state: State):
                 with st.lock:
                     st.router_clients_calls += 1
                     use_cfgs = list(st.client_configs) if sc.startswith("write-") or sc == "router-writes" else None
-                return grpc_frame(encode_wifi_clients(sc, use_cfgs))
+                    hide_cids = set(st.hide_block_cids)
+                return grpc_frame(encode_wifi_clients(sc, use_cfgs, hide_cids))
             if op == 3009:  # wifiGetConfig
                 with st.lock:
                     st.router_get_config_calls += 1

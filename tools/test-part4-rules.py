@@ -290,8 +290,271 @@ def run_real_recorder_starlink_app_unpause():
             srv.wait(timeout=5)
 
 
+def client_is_blocked(stats: dict, cid: int) -> bool:
+    for c in stats["clientConfigs"]:
+        if c["clientId"] == cid:
+            return any(s.get("groupId") == "_permanent" for s in c.get("weeklyBlockSchedules", []))
+    raise AssertionError(f"client {cid} missing from fake router clientConfigs")
+
+
+def end_rule_schedule(data_dir: Path):
+    """Switch the seeded rule to a non-blocking schedule so it naturally ends."""
+    path = data_dir / "rules.json"
+    rj = json.loads(path.read_text())
+    for r in rj["dishes"][DISH]["rules"]:
+        r["schedule"] = {
+            "mode": "allow",
+            "windows": [{"weekdays": [0, 1, 2, 3, 4, 5, 6], "startMinute": 0, "endMinute": 1440}],
+        }
+        r["scheduleBlocked"] = False
+        r["windowEndMs"] = 0.0
+    path.write_text(json.dumps(rj))
+
+
+def run_real_recorder_rule_list_lag_one_read():
+    """List lags for one read after pause, then catches up; rule ends -> device is online."""
+    assert UPLOOK.exists(), f"missing {UPLOOK}"
+    with tempfile.TemporaryDirectory(prefix="uplook-rec-lag-one-") as tmp:
+        xdg = Path(tmp)
+        data_dir = xdg / "uplook"
+        data_dir.mkdir(mode=0o700)
+        seed_rule(data_dir, "102", 102, "Porch Lamp", "AA:BB:CC:00:00:02")
+
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "fake-starlink.py"),
+                "--port",
+                "0",
+                "--scenario",
+                "router-writes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            line = srv.stdout.readline()
+            port = int(line.split("PORT=")[1].split()[0])
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(xdg)
+            env["UPLOOK_ACCOUNT_PORT"] = str(port)
+            env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
+            env["HOST_LAN_IP"] = "192.168.1.41"
+
+            # Hide field 42 in wifiGetClients while router config has the block.
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__hide_block/102/1", timeout=5).read()
+
+            # 1) Rule pauses 102; wifiGetConfig read-back must NOT set confirmedMs.
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"]["102"]
+            assert own["rulePaused"] is True, own
+            assert own.get("listConfirmed", False) is False, own
+            assert pause.get("confirmedMs") is None, f"wifiGetConfig read-back must not confirm: {pause}"
+            assert client_is_blocked(get_stats(port), 102) is True
+
+            # 2) Lagging client read (still omits field 42): must NOT treat as unpaused by hand!
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"]["102"]
+            assert own["rulePaused"] is True, f"lagging read cleared rulePaused: {own}"
+            assert own.get("listConfirmed", False) is False, own
+            assert pause.get("overridden") is not True, f"lagging read set overridden: {pause}"
+            assert pause.get("confirmedMs") is None, pause
+
+            # 3) Client list catches up and reports blocked: true -> now confirmed.
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__hide_block/102/0", timeout=5).read()
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"]["102"]
+            assert own["rulePaused"] is True, own
+            assert own.get("listConfirmed") is True, own
+            assert pause.get("confirmedMs") is not None, pause
+
+            # 4) Rule ends -> device must be released and online on the router.
+            end_rule_schedule(data_dir)
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            stats = get_stats(port)
+            assert own["rulePaused"] is False, own
+            assert own.get("listConfirmed", False) is False, own
+            assert client_is_blocked(stats, 102) is False, "device must be online after rule ends"
+            assert stats["getPing1009"] == 0
+            assert stats["routerSetConfig"] == 2, f"expected 2 writes (pause + release), got {stats['routerSetConfig']}"
+            print(
+                f"pass: real --record rule-list-lag-one-read "
+                f"(configReads={stats['routerGetConfig']}, writes={stats['routerSetConfig']}, getPing1009=0)"
+            )
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
+def run_real_recorder_rule_list_never_shows_block():
+    """List never shows blocked: true; rule still keeps rulePaused and releases via wifiGetConfig."""
+    assert UPLOOK.exists(), f"missing {UPLOOK}"
+    with tempfile.TemporaryDirectory(prefix="uplook-rec-never-block-") as tmp:
+        xdg = Path(tmp)
+        data_dir = xdg / "uplook"
+        data_dir.mkdir(mode=0o700)
+        seed_rule(data_dir, "102", 102, "Porch Lamp", "AA:BB:CC:00:00:02")
+
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "fake-starlink.py"),
+                "--port",
+                "0",
+                "--scenario",
+                "router-writes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            line = srv.stdout.readline()
+            port = int(line.split("PORT=")[1].split()[0])
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(xdg)
+            env["UPLOOK_ACCOUNT_PORT"] = str(port)
+            env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
+            env["HOST_LAN_IP"] = "192.168.1.41"
+
+            # Client list never reports blocked: true for 102.
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__hide_block/102/1", timeout=5).read()
+
+            # 1) Rule pauses 102.
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            # 2) Subsequent read still omits field 42 -> must stay rulePaused, not overridden.
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"]["102"]
+            assert own["rulePaused"] is True, own
+            assert own.get("listConfirmed", False) is False, own
+            assert pause.get("confirmedMs") is None, pause
+            assert pause.get("overridden") is not True, pause
+
+            # 3) Rule ends -> still checks wifiGetConfig and releases 102 online!
+            end_rule_schedule(data_dir)
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            stats = get_stats(port)
+            assert own["rulePaused"] is False, own
+            assert client_is_blocked(stats, 102) is False, "device must be online after rule ends"
+            assert stats["getPing1009"] == 0
+            assert stats["routerSetConfig"] == 2, f"expected 2 writes (pause + release), got {stats['routerSetConfig']}"
+            print(
+                f"pass: real --record rule-list-never-shows-block "
+                f"(configReads={stats['routerGetConfig']}, writes={stats['routerSetConfig']}, getPing1009=0)"
+            )
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
+def run_real_recorder_legacy_confirmed_ms():
+    """Legacy entry with premature confirmedMs (no listConfirmed) is treated as not yet seen."""
+    assert UPLOOK.exists(), f"missing {UPLOOK}"
+    with tempfile.TemporaryDirectory(prefix="uplook-rec-legacy-conf-") as tmp:
+        xdg = Path(tmp)
+        data_dir = xdg / "uplook"
+        data_dir.mkdir(mode=0o700)
+        seed_rule(data_dir, "102", 102, "Porch Lamp", "AA:BB:CC:00:00:02")
+        # Simulate rules.json saved by previous version right after write/read-back.
+        rj_path = data_dir / "rules.json"
+        rj = json.loads(rj_path.read_text())
+        now_ms = time.time() * 1000.0
+        rj["dishes"][DISH]["ownership"] = {
+            "102": {
+                "clientKey": "102",
+                "clientId": 102,
+                "label": "Porch Lamp",
+                "macAddress": "AA:BB:CC:00:00:02",
+                "ruleKeys": ["device:102"],
+                "rulePaused": True,
+            }
+        }
+        rj["dishes"][DISH]["pauses"] = {
+            "102": {
+                "clientKey": "102",
+                "state": "applied",
+                "checkedMs": now_ms,
+                "attempted": "pause",
+                "confirmedMs": now_ms,
+            }
+        }
+        rj_path.write_text(json.dumps(rj))
+
+        srv = subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "fake-starlink.py"),
+                "--port",
+                "0",
+                "--scenario",
+                "router-writes",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            line = srv.stdout.readline()
+            port = int(line.split("PORT=")[1].split()[0])
+            env = os.environ.copy()
+            env["XDG_DATA_HOME"] = str(xdg)
+            env["UPLOOK_ACCOUNT_PORT"] = str(port)
+            env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
+            env["HOST_LAN_IP"] = "192.168.1.41"
+
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__block/102/1", timeout=5).read()
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/__hide_block/102/1", timeout=5).read()
+
+            # 1) Client list lacks blocked: true -> legacy confirmedMs must be cleared, NOT overridden!
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads(rj_path.read_text())
+            own = rj["dishes"][DISH]["ownership"]["102"]
+            pause = rj["dishes"][DISH]["pauses"]["102"]
+            assert own["rulePaused"] is True, own
+            assert own.get("listConfirmed", False) is False, own
+            assert pause.get("confirmedMs") is None, f"legacy confirmedMs was not cleared: {pause}"
+            assert pause.get("overridden") is not True, pause
+
+            # 2) Rule ends -> releases 102 online!
+            end_rule_schedule(data_dir)
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            stats = get_stats(port)
+            assert client_is_blocked(stats, 102) is False, "device must be online after rule ends"
+            assert stats["getPing1009"] == 0
+            assert stats["routerSetConfig"] == 1, f"expected 1 write (release only), got {stats['routerSetConfig']}"
+            print(
+                f"pass: real --record legacy-confirmed-ms "
+                f"(configReads={stats['routerGetConfig']}, writes={stats['routerSetConfig']}, getPing1009=0)"
+            )
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
+
+
 def run_real_recorder_rule_unpause_in_app():
-    """Item 1 & 2: rule pauses 102, user unpauses in Starlink app (omitted blocked field), Uplook clears rulePaused and marks overridden."""
+    """Rule pauses 102, client list confirms blocked: true, user unpauses in Starlink app -> clears rulePaused and marks overridden."""
     assert UPLOOK.exists(), f"missing {UPLOOK}"
     with tempfile.TemporaryDirectory(prefix="uplook-rec-rule-unpause-") as tmp:
         xdg = Path(tmp)
@@ -321,13 +584,21 @@ def run_real_recorder_rule_unpause_in_app():
             env["UPLOOK_RECORD_FAKE_ONCE"] = "1"
             env["HOST_LAN_IP"] = "192.168.1.41"
 
-            # 1) Rule pauses 102.
+            # 1) Rule pauses 102; wifiGetConfig read-back must NOT set confirmedMs yet.
             res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
             assert res.returncode == 0, res.stderr
             rj = json.loads((data_dir / "rules.json").read_text())
             assert rj["dishes"][DISH]["ownership"]["102"]["rulePaused"] is True, rj
+            assert rj["dishes"][DISH]["pauses"]["102"].get("confirmedMs") is None, rj
 
-            # 2) User unpauses 102 in Starlink app (protobuf omits field 42!).
+            # 2) Encoded client list shows blocked: true -> confirms pause!
+            res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, res.stderr
+            rj = json.loads((data_dir / "rules.json").read_text())
+            assert rj["dishes"][DISH]["ownership"]["102"].get("listConfirmed") is True, rj
+            assert rj["dishes"][DISH]["pauses"]["102"].get("confirmedMs") is not None, rj
+
+            # 3) User unpauses 102 in Starlink app (protobuf omits field 42!).
             urllib.request.urlopen(f"http://127.0.0.1:{port}/__block/102/0", timeout=5).read()
             res = subprocess.run([str(UPLOOK), "--record"], env=env, capture_output=True, text=True, timeout=30)
             assert res.returncode == 0, res.stderr
@@ -336,6 +607,7 @@ def run_real_recorder_rule_unpause_in_app():
             pause = rj["dishes"][DISH]["pauses"].get("102", {})
             stats = get_stats(port)
             assert own["rulePaused"] is False, f"rulePaused did not clear: {own}"
+            assert own.get("listConfirmed", False) is False, own
             assert pause.get("overridden") is True, f"expected overridden=True: {pause}"
             assert stats["getPing1009"] == 0
             assert stats["routerSetConfig"] == 1, f"expected 1 write (initial pause only), got {stats['routerSetConfig']}"
@@ -369,6 +641,9 @@ def main():
 
     # Real `uplook --record` end-to-end against fake-starlink.py
     run_real_recorder_starlink_app_unpause()
+    run_real_recorder_rule_list_lag_one_read()
+    run_real_recorder_rule_list_never_shows_block()
+    run_real_recorder_legacy_confirmed_ms()
     run_real_recorder_rule_unpause_in_app()
     run_real_recorder_case(
         "detected-not-picked-protects-self",
