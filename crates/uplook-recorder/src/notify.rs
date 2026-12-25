@@ -1,14 +1,21 @@
-//! Shared non-secret notification preferences, wording lookup, OS delivery,
-//! and cross-process deduplication backed by `history.db`.
+//! Telling the user, once, whichever of the app and the recorder notices first.
+//! `history.db` holds what was told. Also the preference, the wording and the delivery.
 
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
-use uplook_core::alert_engine::NOTIFICATION_THROTTLE_MS;
+use uplook_core::alert_definitions::AlertSource;
+use uplook_core::alert_engine::{AlertTransition, TransitionKind, describe_transition};
+use uplook_core::telemetry::{OutageEvent, canonical_cause};
 
 const PREFS_FILE: &str = "alerts-prefs.json";
+/// Shorter outages are only listed.
+const WORTH_TELLING_MS: f64 = 10_000.0;
+/// Older news is only listed, such as after the computer was off.
+const STILL_NEWS_MS: f64 = 30.0 * 60_000.0;
+const KEEP_OUTAGES_MS: f64 = 24.0 * 3_600_000.0;
 
 fn replace_brand(value: &mut Value) {
     match value {
@@ -44,7 +51,7 @@ pub fn text(key: &str) -> Option<&'static str> {
         .as_str()
 }
 
-pub fn translate_alert<'a>(key: &str, vars: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+fn translate_alert<'a>(key: &str, vars: impl Iterator<Item = (&'a str, &'a str)>) -> String {
     let mut out = text(key).unwrap_or(key).to_owned();
     for (name, value) in vars {
         out = out.replace(&format!("{{{{{name}}}}}"), value);
@@ -124,7 +131,7 @@ fn escape_applescript(input: &str) -> String {
 }
 
 /// Send an OS notification on a background thread so callers never block.
-pub fn send_os_notification(title: String, body: String) {
+fn send_os_notification(title: String, body: String) {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
@@ -148,22 +155,68 @@ pub fn send_os_notification(title: String, body: String) {
     });
 }
 
-/// Atomically claim a cross-process throttle slot in `history.db` (if given), then
-/// send an OS notification. Returns whether the notification was sent.
-pub fn send_deduped(
-    store: Option<&Store>,
-    key: &str,
-    title: String,
-    body: String,
-    now_ms: f64,
-) -> bool {
-    if let Some(store) = store
-        && !store
-            .claim_notification(key, now_ms, NOTIFICATION_THROTTLE_MS)
-            .unwrap_or(false)
-    {
-        return false;
+fn wanted() -> bool {
+    load_pref() == Some(true) && detect_support().0
+}
+
+pub fn outage_is_news(event: &OutageEvent, now_ms: f64) -> bool {
+    event.duration_ms >= WORTH_TELLING_MS
+        && now_ms - (event.start_ms + event.duration_ms) <= STILL_NEWS_MS
+}
+
+pub fn describe_outage(event: &OutageEvent) -> String {
+    let cause = canonical_cause(&event.cause);
+    let label = text(&format!("events.{cause}.label"))
+        .map_or_else(|| cause.replace('_', " ").to_lowercase(), str::to_owned);
+    match (event.duration_ms / 1000.0).max(0.0).round() as u64 {
+        0 => label,
+        seconds => format!("{label} ({seconds}s)"),
     }
-    send_os_notification(title, body);
-    true
+}
+
+/// Tells of an outage that is still news. When not `live` it is only noted as told.
+pub fn outage(store: &Store, dish: &str, event: &OutageEvent, live: bool, now_ms: f64) {
+    if !outage_is_news(event, now_ms) {
+        return;
+    }
+    let prefix = format!("outage-{dish}:");
+    let cause = canonical_cause(&event.cause);
+    let key = format!("{prefix}{}:{cause}", event.start_ms as i64);
+    // Noted whatever the preference, so that turning it on brings no old news.
+    if store.claim_notice(&key, now_ms).unwrap_or(false) && live && wanted() {
+        send_os_notification("Starlink outage".into(), describe_outage(event));
+    }
+    let _ = store.forget_notices(&prefix, now_ms - KEEP_OUTAGES_MS);
+}
+
+fn alert_prefix(dish: &str, source: AlertSource) -> String {
+    format!("alert-{dish}:{}:", source.name())
+}
+
+/// Tells of an alert that began or ended. When not `live` it is only noted as told.
+pub fn alert(store: &Store, dish: &str, transition: &AlertTransition, live: bool, now_ms: f64) {
+    let Some(notice) = describe_transition(transition, &|key, vars| {
+        translate_alert(key, vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }) else {
+        return;
+    };
+    let spec = &transition.spec.spec;
+    let key = alert_prefix(dish, transition.source) + &spec.key;
+    let first = match transition.kind {
+        TransitionKind::Fired => store.claim_notice(&key, now_ms),
+        TransitionKind::Cleared => store.release_notice(&key),
+    };
+    if first.unwrap_or(false) && live && wanted() {
+        send_os_notification(notice.title, notice.body);
+    }
+}
+
+/// Forgets alerts that ended unseen, so that they are told when they come back.
+pub fn settle(store: &Store, dish: &str, source: AlertSource, active: &[&str]) {
+    let prefix = alert_prefix(dish, source);
+    for key in store.notices(&prefix).unwrap_or_default() {
+        if !active.contains(&key.as_str()) {
+            let _ = store.release_notice(&(prefix.clone() + &key));
+        }
+    }
 }

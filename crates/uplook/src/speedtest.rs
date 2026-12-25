@@ -68,7 +68,13 @@ impl SpeedTestReading {
                 .iter()
                 .map(|v| (v * 100.0).round() as u64),
         );
+        fp.extend([self.down.err.is_some(), self.up.err.is_some()].map(u64::from));
         fp
+    }
+
+    fn is_empty(&self) -> bool {
+        let nothing = |way: &DirectionResult| way.samples_mbps.is_empty() && way.err.is_none();
+        nothing(&self.down) && nothing(&self.up)
     }
 
     fn is_stale(&self, baseline_id: Option<u64>, baseline_fp: &[u64]) -> bool {
@@ -382,12 +388,12 @@ impl SpeedTest {
                 .and_then(|r| self.router_memory.get(r))
                 .cloned();
             let baseline_id = parsed.id.or_else(|| prior.as_ref().and_then(|m| m.last_id));
-            let baseline_fp =
-                if !parsed.down.samples_mbps.is_empty() || !parsed.up.samples_mbps.is_empty() {
-                    parsed.fingerprint()
-                } else {
-                    prior.map(|m| m.last_fp).unwrap_or_default()
-                };
+            // An error left by the last test is an earlier result too.
+            let baseline_fp = if parsed.is_empty() {
+                prior.map(|m| m.last_fp).unwrap_or_default()
+            } else {
+                parsed.fingerprint()
+            };
             if let Some(router) = &self.active_router {
                 self.router_memory.insert(
                     router.clone(),
@@ -485,10 +491,8 @@ impl SpeedTest {
             return;
         }
 
-        let is_stale = !saw_running
-            && !saw_new_result
-            && !has_err
-            && parsed.is_stale(baseline_id, &baseline_fp);
+        let is_stale =
+            !saw_running && !saw_new_result && parsed.is_stale(baseline_id, &baseline_fp);
 
         // Ignore stale pre-start results (or completely empty replies) during START_GRACE.
         if !saw_running && (is_stale || (!has_data && !has_err)) {

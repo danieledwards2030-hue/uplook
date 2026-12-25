@@ -1,17 +1,17 @@
 use crate::store::Store;
 use crate::{autostart, notify, now_ms, usage};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use uplook_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, main_router, vault};
-use uplook_core::alert_definitions::AlertFlags;
-use uplook_core::alert_engine::{AlertEngine, AlertObservation, DishReading, describe_transition};
+use uplook_core::alert_definitions::{AlertFlags, AlertSource, DISH_UNREACHABLE};
+use uplook_core::alert_engine::{AlertEngine, AlertObservation, DishReading, SystemReading};
 use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
-    EventKind, OutageEvent, RouterReadings, TelemetryAccumulator, canonical_cause,
-    decode_history_window, decode_outage_events, outage_event_kind,
+    EventKind, OutageEvent, RouterReadings, TelemetryAccumulator, decode_history_window,
+    decode_outage_events, outage_event_kind,
 };
 use uplook_core::{energy_buckets, latency_buckets};
 
@@ -34,6 +34,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(15);
 const RESTART: u8 = 3;
 const LAST_READ: &str = "last read";
 const PROBLEM: &str = "problem";
+/// One read can fail by chance.
+const SILENT_AFTER: u32 = 3;
 
 /// Points the app at a stand-in for Starlink on this machine.
 const STAND_IN_PORT: &str = "UPLOOK_ACCOUNT_PORT";
@@ -102,7 +104,8 @@ struct Kit {
     alerts: AlertEngine,
     dish_baseline_taken: bool,
     outages_baseline_taken: bool,
-    seen_outages: HashSet<(i64, String)>,
+    /// Reads in a row that the dish did not answer.
+    unanswered: u32,
 }
 
 fn claim(folder: &Path) -> Option<File> {
@@ -223,26 +226,25 @@ fn read_dish(
     held: &mut HashMap<String, Kit>,
     dish: &str,
 ) -> Result<(), Problem> {
-    let history = account.read(dish, Read::DishHistory)?;
+    let history = account.read(dish, Read::DishHistory);
+    // One that has not answered since the recorder started may be switched off for good.
+    if let (Err(CloudError::Device(_)), Some(kit)) = (&history, held.get_mut(dish)) {
+        notify_answered(store, dish, kit, false);
+    }
+    let history = history?;
     let now = now_ms();
     if !held.contains_key(dish) {
         // What was kept before a restart, so that a minute cut in two is still whole.
         let mut before = TelemetryAccumulator::new(HELD_MS);
         before.seed(&store.samples(dish, now - HELD_MS)?);
-        let stored_events = store.events(dish).unwrap_or_default();
-        let outages_baseline_taken = !stored_events.is_empty();
-        let seen_outages = stored_events
-            .iter()
-            .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
-            .map(outage_key)
-            .collect();
+        let outages_baseline_taken = store.events(dish).is_ok_and(|kept| !kept.is_empty());
         let kit = Kit {
             samples: before,
             router: None,
             alerts: AlertEngine::default(),
             dish_baseline_taken: false,
             outages_baseline_taken,
-            seen_outages,
+            unanswered: 0,
         };
         held.insert(dish.to_owned(), kit);
     }
@@ -252,7 +254,8 @@ fn read_dish(
         RouterReadings::default(),
     );
     let events = decode_outage_events(&history).unwrap_or_default();
-    notify_new_outages(store, dish, kit, &events, now);
+    notify_answered(store, dish, kit, true);
+    notify_outages(store, dish, kit, &events, now);
     // Every minute that gained a sample, counted whole.
     let from = fresh.first().map_or(f64::MAX, |first| {
         (first.timestamp_ms / 60_000.0).floor() * 60_000.0
@@ -304,58 +307,13 @@ fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str
     }
 }
 
-fn outage_key(event: &OutageEvent) -> (i64, String) {
-    (
-        event.start_ms as i64,
-        canonical_cause(&event.cause).to_owned(),
-    )
-}
-
-fn notify_new_outages(
-    store: &Store,
-    dish: &str,
-    kit: &mut Kit,
-    events: &[OutageEvent],
-    now_ms: f64,
-) {
-    let outages: Vec<_> = events
-        .iter()
-        .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
-        .collect();
-    if !kit.outages_baseline_taken {
-        for event in outages {
-            kit.seen_outages.insert(outage_key(event));
+fn notify_outages(store: &Store, dish: &str, kit: &mut Kit, events: &[OutageEvent], now_ms: f64) {
+    for event in events {
+        if outage_event_kind(&event.cause) == EventKind::Outage {
+            notify::outage(store, dish, event, kit.outages_baseline_taken, now_ms);
         }
-        kit.outages_baseline_taken = true;
-        return;
     }
-    let wants_notify = notify::load_pref() == Some(true) && notify::detect_support().0;
-    for event in outages {
-        let key = outage_key(event);
-        if !kit.seen_outages.insert(key.clone()) {
-            continue;
-        }
-        if !wants_notify {
-            continue;
-        }
-        let cause_label = notify::text(&format!("events.{}.label", key.1))
-            .map(str::to_owned)
-            .unwrap_or_else(|| key.1.replace('_', " ").to_lowercase());
-        let dur_s = (event.duration_ms / 1000.0).max(0.0).round() as u64;
-        let body = if dur_s > 0 {
-            format!("{cause_label} ({dur_s}s)")
-        } else {
-            cause_label
-        };
-        let dedup_key = format!("outage-{dish}:{}:{}", key.0, key.1);
-        notify::send_deduped(
-            Some(store),
-            &dedup_key,
-            "Starlink outage".into(),
-            body,
-            now_ms,
-        );
-    }
+    kit.outages_baseline_taken = true;
 }
 
 fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, now_ms: f64) {
@@ -374,20 +332,36 @@ fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, 
         }),
         ..AlertObservation::default()
     };
-    let transitions = kit.alerts.update(&obs);
-    if !kit.dish_baseline_taken {
-        kit.dish_baseline_taken = true;
-        return;
+    for transition in &kit.alerts.update(&obs) {
+        notify::alert(store, dish, transition, kit.dish_baseline_taken, now_ms);
     }
-    if notify::load_pref() != Some(true) || !notify::detect_support().0 {
-        return;
+    kit.dish_baseline_taken = true;
+    let active = kit.alerts.active_alerts();
+    let active: Vec<_> = active
+        .iter()
+        .filter(|alert| alert.source == AlertSource::Dish)
+        .map(|alert| alert.spec.key.as_ref())
+        .collect();
+    notify::settle(store, dish, AlertSource::Dish, &active);
+}
+
+/// Counts reads the dish left unanswered in a row, and tells when it has gone or is back.
+fn notify_answered(store: &Store, dish: &str, kit: &mut Kit, answered: bool) {
+    kit.unanswered = if answered { 0 } else { kit.unanswered + 1 };
+    let now = now_ms();
+    let silent = kit.unanswered >= SILENT_AFTER;
+    let system = SystemReading {
+        alerts: AlertFlags::from_iter([(DISH_UNREACHABLE.to_owned(), silent)]),
+        at_ms: now,
+    };
+    let obs = AlertObservation {
+        system: Some(system),
+        ..AlertObservation::default()
+    };
+    for transition in &kit.alerts.update(&obs) {
+        notify::alert(store, dish, transition, true, now);
     }
-    for transition in &transitions {
-        if let Some(notif) = describe_transition(transition, &|key, vars| {
-            notify::translate_alert(key, vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        }) {
-            let dedup_key = format!("dish-{dish}:{}", notif.key);
-            notify::send_deduped(Some(store), &dedup_key, notif.title, notif.body, now_ms);
-        }
+    if answered {
+        notify::settle(store, dish, AlertSource::System, &[]);
     }
 }

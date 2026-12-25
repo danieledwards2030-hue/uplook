@@ -1,6 +1,5 @@
-//! In-app alert bell, popover, and throttled system notifications.
-//! Uses `uplook_recorder::notify` + SQLite dedup in `history.db` so the GUI and
-//! background recorder never notify twice for the same alert or outage.
+//! In-app alert bell and popover. System notifications go through
+//! `uplook_recorder::notify`, which the background recorder shares.
 
 use crate::events::local;
 use crate::look::{
@@ -15,8 +14,8 @@ use serde_json::Value;
 use std::collections::HashSet;
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, AlertState};
 use uplook_core::alert_engine::{
-    AlertEngine, AlertObservation, DishReading, NotificationState, NotificationThrottle,
-    RouterReading, SystemReading, TransitionKind, describe_transition,
+    AlertEngine, AlertObservation, DishReading, NotificationState, RouterReading, SystemReading,
+    TransitionKind,
 };
 use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
@@ -39,7 +38,6 @@ struct TransitionEntry {
 
 pub struct Alerts {
     engine: AlertEngine,
-    throttle: NotificationThrottle,
     notifications: NotificationState,
     store: Option<Store>,
     history: Vec<TransitionEntry>,
@@ -51,6 +49,7 @@ pub struct Alerts {
     system_baseline_taken: bool,
     outages_baseline_taken: bool,
     seen_outages: HashSet<(i64, String)>,
+    told_outages: HashSet<(i64, String)>,
     last_dish_status: Option<Value>,
     last_router_id: Option<String>,
     last_router_status: Option<Value>,
@@ -77,7 +76,6 @@ impl Alerts {
         let (deliverable, reason) = notify::detect_support();
         Self {
             engine: AlertEngine::default(),
-            throttle: NotificationThrottle::default(),
             notifications: NotificationState {
                 wanted,
                 deliverable,
@@ -93,6 +91,7 @@ impl Alerts {
             system_baseline_taken: false,
             outages_baseline_taken: false,
             seen_outages: HashSet::new(),
+            told_outages: HashSet::new(),
             last_dish_status: None,
             last_router_id: None,
             last_router_status: None,
@@ -127,6 +126,7 @@ impl Alerts {
             self.system_baseline_taken = false;
             self.outages_baseline_taken = false;
             self.seen_outages.clear();
+            self.told_outages.clear();
             self.last_dish_status = None;
             self.last_router_id = None;
             self.last_router_status = None;
@@ -185,6 +185,14 @@ impl Alerts {
             changed = true;
         }
 
+        // The recorder knows a dish by its id, so the app must too.
+        let dish = feed_key
+            .strip_prefix("account:")
+            .or(dish_status["deviceInfo"]["id"].as_str())
+            .unwrap_or(feed_key);
+        // Samples are not news.
+        let store = self.store.take_if(|_| feed_key != "demo");
+
         if changed {
             let transitions = self.engine.update(&observation);
             let had_dish = observation.dish.is_some();
@@ -210,28 +218,27 @@ impl Alerts {
                     message,
                 });
 
-                if notify_live
-                    && self.notifications.requested()
-                    && self.notifications.deliverable
-                    && let Some(notif) = describe_transition(&transition, &|key, vars| {
-                        notify::translate_alert(
-                            key,
-                            vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                        )
-                    })
-                    && self.throttle.allow(&notif.key, now_ms)
-                {
-                    let dedup_key = format!("{feed_key}:{}", notif.key);
-                    notify::send_deduped(
-                        self.store.as_ref(),
-                        &dedup_key,
-                        notif.title,
-                        notif.body,
-                        now_ms,
-                    );
+                if let Some(store) = &store {
+                    notify::alert(store, dish, &transition, notify_live, now_ms);
                 }
             }
 
+            if let Some(store) = &store {
+                let active = self.engine.active_alerts();
+                // Until the dish has answered, whether it is reachable is not known.
+                let answers = dish_status.is_object() && !dish_unreachable;
+                for (source, read) in [
+                    (AlertSource::Dish, had_dish),
+                    (AlertSource::Router, had_router),
+                    (AlertSource::System, had_system && answers),
+                ] {
+                    if read {
+                        let of_it = active.iter().filter(|alert| alert.source == source);
+                        let keys: Vec<_> = of_it.map(|alert| alert.spec.key.as_ref()).collect();
+                        notify::settle(store, dish, source, &keys);
+                    }
+                }
+            }
             if had_dish {
                 self.dish_baseline_taken = true;
             }
@@ -243,10 +250,17 @@ impl Alerts {
             }
         }
 
-        self.observe_outages(feed_key, events, now_ms);
+        self.observe_outages(store.as_ref(), dish, events, now_ms);
+        self.store = self.store.take().or(store);
     }
 
-    fn observe_outages(&mut self, feed_key: &str, events: &[OutageEvent], now_ms: f64) {
+    fn observe_outages(
+        &mut self,
+        store: Option<&Store>,
+        dish: &str,
+        events: &[OutageEvent],
+        now_ms: f64,
+    ) {
         let outages: Vec<_> = events
             .iter()
             .filter(|e| outage_event_kind(&e.cause) == EventKind::Outage)
@@ -258,43 +272,31 @@ impl Alerts {
             }
             for event in outages {
                 self.seen_outages.insert(outage_key(event));
+                self.told_outages.insert(outage_key(event));
             }
             self.outages_baseline_taken = true;
             return;
         }
         for event in outages {
             let key = outage_key(event);
+            // It may be seen while short, and grow into news.
+            if let Some(store) = store
+                && notify::outage_is_news(event, now_ms)
+                && self.told_outages.insert(key.clone())
+            {
+                notify::outage(store, dish, event, true, now_ms);
+            }
             if !self.seen_outages.insert(key.clone()) {
                 continue;
             }
-            let cause_label = text(&format!("events.{}.label", key.1))
-                .map(str::to_owned)
-                .unwrap_or_else(|| key.1.replace('_', " ").to_lowercase());
-            let dur_s = (event.duration_ms / 1000.0).max(0.0).round() as u64;
-            let message = if dur_s > 0 {
-                format!("Outage: {cause_label} ({dur_s}s)")
-            } else {
-                format!("Outage: {cause_label}")
-            };
+            let message = format!("Outage: {}", notify::describe_outage(event));
             self.push_history(TransitionEntry {
                 at_ms: event.start_ms.max(0.0),
                 kind: TransitionKind::Fired,
                 source: AlertSource::System,
                 severity: Severity::Critical,
-                message: message.clone(),
+                message,
             });
-            if self.notifications.requested() && self.notifications.deliverable {
-                let dedup_key = format!("outage-{feed_key}:{}:{}", key.0, key.1);
-                if self.throttle.allow(&dedup_key, now_ms) {
-                    notify::send_deduped(
-                        self.store.as_ref(),
-                        &dedup_key,
-                        "Starlink outage".into(),
-                        message,
-                        now_ms,
-                    );
-                }
-            }
         }
     }
 
@@ -492,7 +494,7 @@ impl Alerts {
                                         .as_deref()
                                         .unwrap_or("Unavailable on this system.")
                                 } else {
-                                    "Notify when important alerts fire or clear (throttled per alert)."
+                                    "Notify when important alerts fire or clear (each once)."
                                 };
                                 ui.label(RichText::new(sub).color(MUTED).size(11.5));
                             });

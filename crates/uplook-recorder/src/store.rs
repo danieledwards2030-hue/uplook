@@ -284,18 +284,38 @@ impl Store {
             .optional()
     }
 
-    /// Atomically claim a notification slot across processes (GUI + background recorder).
-    /// Returns `true` only if `key` was never notified or last notified at least
-    /// `window_ms` ago.
-    pub fn claim_notification(&self, key: &str, now_ms: f64, window_ms: f64) -> Result<bool> {
-        let now = now_ms.round() as i64;
-        let window = window_ms.round() as i64;
-        let changed = self.0.execute(
-            "INSERT INTO notified (key, at_ms) VALUES (?, ?)
-             ON CONFLICT(key) DO UPDATE SET at_ms = excluded.at_ms
-             WHERE excluded.at_ms - at_ms >= ?",
-            params![key, now, window],
+    /// Notes that the user was told `key`. False when either process already did.
+    pub fn claim_notice(&self, key: &str, now_ms: f64) -> Result<bool> {
+        let added = self.0.execute(
+            "INSERT OR IGNORE INTO notified (key, at_ms) VALUES (?, ?)",
+            params![key, now_ms.round() as i64],
         )?;
-        Ok(changed > 0)
+        Ok(added > 0)
+    }
+
+    /// Lets `key` be told again. False when it was not noted.
+    pub fn release_notice(&self, key: &str) -> Result<bool> {
+        let gone = self
+            .0
+            .execute("DELETE FROM notified WHERE key = ?", [key])?;
+        Ok(gone > 0)
+    }
+
+    /// What the user was told under `prefix`, without the prefix.
+    pub fn notices(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut rows = self.0.prepare_cached(
+            "SELECT substr(key, length(?1) + 1) FROM notified
+             WHERE substr(key, 1, length(?1)) = ?1",
+        )?;
+        rows.query_map([prefix], |row| row.get(0))?.collect()
+    }
+
+    /// Drops old notes under `prefix`.
+    pub fn forget_notices(&self, prefix: &str, before_ms: f64) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM notified WHERE substr(key, 1, length(?1)) = ?1 AND at_ms < ?2",
+            params![prefix, before_ms.round() as i64],
+        )?;
+        Ok(())
     }
 }

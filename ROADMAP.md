@@ -22,7 +22,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | Done (macOS & Linux, incl. recorder dedup; Windows pending; router alerts checked while Network is open; dish status in recorder is hourly) |
+| Alert bell and system notifications | Done on macOS and Linux, each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering, dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. Windows to do |
 | Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
 | Light, dark and system themes | To do; Material 3 dark only |
 
