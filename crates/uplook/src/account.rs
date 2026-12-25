@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use uplook_cloud::{
-    Account, CloudError, Device, DeviceKind, Read, ServiceLine, main_router, number,
+    Account, CloudError, Device, DeviceKind, Read, ServiceLine, Session, main_router, number,
 };
 use uplook_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
@@ -52,7 +52,6 @@ pub struct Router {
     pub problem: Option<String>,
 }
 
-#[derive(Default)]
 pub struct Overview {
     /// Someone is waiting on a load they asked for.
     pub loading: bool,
@@ -62,6 +61,8 @@ pub struct Overview {
     failures: u32,
     /// When each dish last reported to Starlink, latest first.
     pub reported_ms: Vec<f64>,
+    /// User-given Starlink nickname for each dish (matching `reported_ms`), if any.
+    pub dish_names: Vec<Option<String>>,
     pub chosen: usize,
     pub dish: Option<String>,
     /// What the recorder kept of its log.
@@ -70,6 +71,8 @@ pub struct Overview {
     pub skies: Arc<Vec<SkySnapshot>>,
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
+    /// The chosen dish's main router id, or a plain-language reason there is none.
+    pub main_router: Result<String, String>,
     pub router: Arc<Router>,
     /// The plan the chosen dish is on.
     pub plan: Option<Arc<ServiceLine>>,
@@ -78,6 +81,59 @@ pub struct Overview {
     pub signed_out: bool,
     /// When the last load ended, however it went.
     finished: Option<Instant>,
+}
+
+impl Default for Overview {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            busy: false,
+            failures: 0,
+            reported_ms: Vec::new(),
+            dish_names: Vec::new(),
+            chosen: 0,
+            dish: None,
+            past_events: Arc::default(),
+            skies: Arc::default(),
+            uptime_s: None,
+            signal_quality: None,
+            main_router: Err("Your dish has not named its router yet.".into()),
+            router: Arc::default(),
+            plan: None,
+            loaded_ms: None,
+            error: None,
+            signed_out: false,
+            finished: None,
+        }
+    }
+}
+
+pub enum SpeedTestOutcome {
+    Started,
+    Status(Value),
+    Failed(String),
+}
+
+pub struct SpeedTestReply {
+    pub dish_id: String,
+    pub run_id: u64,
+    pub outcome: SpeedTestOutcome,
+}
+
+enum WorkerMsg {
+    Load(Load),
+    StartSpeedTest {
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: Sender<SpeedTestReply>,
+    },
+    PollSpeedTest {
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: Sender<SpeedTestReply>,
+    },
 }
 
 struct Load {
@@ -91,19 +147,39 @@ pub struct AccountFeed {
     /// The chosen dish's readings, in the form the dashboard draws.
     pub live: Shared,
     overview: Arc<Mutex<Overview>>,
-    load: Sender<Load>,
+    load: Sender<WorkerMsg>,
 }
 
 impl AccountFeed {
     pub fn start(login: Login, wake: impl Fn() + Send + 'static) -> Self {
+        let account = uplook_recorder::account(login.session, login.vault);
+        let store = uplook_recorder::folder()
+            .ok()
+            .and_then(|folder| Store::open(&folder).ok());
+        Self::spawn(account, store, wake)
+    }
+
+    /// Connect strictly to a local fake Starlink on `127.0.0.1:<port>` for testing.
+    pub fn start_local(port: u16, wake: impl Fn() + Send + 'static) -> Self {
+        let session = Session::new(vec![("Starlink.Com.Sso".into(), "fake-local".into())]);
+        let account = Account::against_local(session, port);
+        Self::spawn(account, None, wake)
+    }
+
+    fn spawn(account: Account, store: Option<Store>, wake: impl Fn() + Send + 'static) -> Self {
         let (load, asked) = channel();
+        let initial_router_err = "Your dish has not named its router yet.";
+        let initial_overview = Overview {
+            main_router: Err(initial_router_err.into()),
+            ..Overview::default()
+        };
         let feed = Self {
             live: Shared::default(),
-            overview: Arc::default(),
+            overview: Arc::new(Mutex::new(initial_overview)),
             load,
         };
         let worker = Worker {
-            account: uplook_recorder::account(login.session, login.vault),
+            account,
             live: feed.live.clone(),
             overview: feed.overview.clone(),
             held: TelemetryAccumulator::new(RETENTION_MS),
@@ -113,13 +189,11 @@ impl AccountFeed {
             plan_read: None,
             lines: Vec::new(),
             router: Router::default(),
-            main_router: Err("Your dish has not named its router yet."),
+            main_router: Err(initial_router_err),
             devices_read: None,
             router_read: None,
             router_log_read: None,
-            store: uplook_recorder::folder()
-                .ok()
-                .and_then(|folder| Store::open(&folder).ok()),
+            store,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
         feed.load(0);
@@ -141,14 +215,46 @@ impl AccountFeed {
         if !overview.loading {
             overview.loading = self
                 .load
-                .send(Load {
+                .send(WorkerMsg::Load(Load {
                     dish,
                     timed: false,
                     network: false,
-                })
+                }))
                 .is_ok();
             overview.busy |= overview.loading;
         }
+    }
+
+    /// Ask the worker to trigger `startSpeedtest` once on the selected dish's main router.
+    pub fn start_speed_test(
+        &self,
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: Sender<SpeedTestReply>,
+    ) {
+        let _ = self.load.send(WorkerMsg::StartSpeedTest {
+            dish_id,
+            router_id,
+            run_id,
+            reply,
+        });
+    }
+
+    /// Ask the worker for one `getSpeedtestStatus` poll while a user-started test is running.
+    pub fn poll_speed_test(
+        &self,
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: Sender<SpeedTestReply>,
+    ) {
+        let _ = self.load.send(WorkerMsg::PollSpeedTest {
+            dish_id,
+            router_id,
+            run_id,
+            reply,
+        });
     }
 
     /// Call while the window can be seen. Loads when it is time, and returns how long
@@ -168,11 +274,11 @@ impl AccountFeed {
         let dish = overview.chosen;
         overview.busy = self
             .load
-            .send(Load {
+            .send(WorkerMsg::Load(Load {
                 dish,
                 timed: true,
                 network,
-            })
+            }))
             .is_ok();
         LIVE_EVERY
     }
@@ -210,30 +316,124 @@ fn due(last: Option<Instant>, every: Duration) -> bool {
 
 impl Worker {
     /// Ends when the app lets go of the feed.
-    fn run(mut self, asked: &Receiver<Load>, wake: &dyn Fn()) {
-        while let Ok(asked) = asked.recv() {
-            let mut outcome = self.load(&asked, wake);
-            if asked.network
-                && outcome != Err(CloudError::SignedOut)
-                && due(self.devices_read, DEVICES_EVERY)
-                && self.read_router() == Err(CloudError::SignedOut)
-            {
-                outcome = Err(CloudError::SignedOut);
+    fn run(mut self, asked: &Receiver<WorkerMsg>, wake: &dyn Fn()) {
+        while let Ok(msg) = asked.recv() {
+            match msg {
+                WorkerMsg::Load(asked) => {
+                    let mut outcome = self.load(&asked, wake);
+                    if asked.network
+                        && outcome != Err(CloudError::SignedOut)
+                        && due(self.devices_read, DEVICES_EVERY)
+                        && self.read_router() == Err(CloudError::SignedOut)
+                    {
+                        outcome = Err(CloudError::SignedOut);
+                    }
+                    let mut overview = lock(&self.overview);
+                    overview.busy = false;
+                    overview.loading &= asked.timed;
+                    overview.failures = if outcome.is_ok() {
+                        0
+                    } else {
+                        overview.failures + 1
+                    };
+                    overview.finished = Some(Instant::now());
+                    overview.signed_out = outcome == Err(CloudError::SignedOut);
+                    overview.error = outcome.err().map(|error| self.describe(&error));
+                    drop(overview);
+                    wake();
+                }
+                WorkerMsg::StartSpeedTest {
+                    dish_id,
+                    router_id,
+                    run_id,
+                    reply,
+                } => {
+                    self.run_start_speed_test(dish_id, router_id, run_id, &reply, wake);
+                }
+                WorkerMsg::PollSpeedTest {
+                    dish_id,
+                    router_id,
+                    run_id,
+                    reply,
+                } => {
+                    self.run_poll_speed_test(dish_id, router_id, run_id, &reply, wake);
+                }
             }
-            let mut overview = lock(&self.overview);
-            overview.busy = false;
-            overview.loading &= asked.timed;
-            overview.failures = if outcome.is_ok() {
-                0
-            } else {
-                overview.failures + 1
-            };
-            overview.finished = Some(Instant::now());
-            overview.signed_out = outcome == Err(CloudError::SignedOut);
-            overview.error = outcome.err().map(|error| self.describe(&error));
-            drop(overview);
-            wake();
         }
+    }
+
+    fn run_start_speed_test(
+        &mut self,
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: &Sender<SpeedTestReply>,
+        wake: &dyn Fn(),
+    ) {
+        let outcome = if self.showing.as_deref() != Some(dish_id.as_str()) {
+            SpeedTestOutcome::Failed("Cancelled because you switched dishes.".into())
+        } else if self.main_router.as_deref() != Ok(router_id.as_str()) {
+            SpeedTestOutcome::Failed(
+                self.main_router
+                    .clone()
+                    .err()
+                    .unwrap_or("This dish's main router changed.")
+                    .into(),
+            )
+        } else {
+            match self.account.start_speed_test(&router_id) {
+                Ok(()) => SpeedTestOutcome::Started,
+                Err(CloudError::SignedOut) => {
+                    lock(&self.overview).signed_out = true;
+                    SpeedTestOutcome::Failed("Starlink did not accept the login.".into())
+                }
+                Err(CloudError::Device(err)) => {
+                    let msg = err.to_string().replace(&router_id, "the router");
+                    SpeedTestOutcome::Failed(format!("Your router refused the speed test: {msg}"))
+                }
+                Err(err) => SpeedTestOutcome::Failed(err.to_string()),
+            }
+        };
+        let _ = reply.send(SpeedTestReply {
+            dish_id,
+            run_id,
+            outcome,
+        });
+        wake();
+    }
+
+    fn run_poll_speed_test(
+        &mut self,
+        dish_id: String,
+        router_id: String,
+        run_id: u64,
+        reply: &Sender<SpeedTestReply>,
+        wake: &dyn Fn(),
+    ) {
+        let outcome = if self.showing.as_deref() != Some(dish_id.as_str())
+            || self.main_router.as_deref() != Ok(router_id.as_str())
+        {
+            SpeedTestOutcome::Failed("Cancelled because you switched dishes.".into())
+        } else {
+            match self.account.read(&router_id, Read::SpeedTestStatus) {
+                Ok(value) => SpeedTestOutcome::Status(value),
+                Err(CloudError::SignedOut) => {
+                    lock(&self.overview).signed_out = true;
+                    SpeedTestOutcome::Failed("Starlink did not accept the login.".into())
+                }
+                Err(CloudError::Device(err)) => {
+                    let msg = err.to_string().replace(&router_id, "the router");
+                    SpeedTestOutcome::Failed(format!("Could not read speed test status: {msg}"))
+                }
+                Err(err) => SpeedTestOutcome::Failed(err.to_string()),
+            }
+        };
+        let _ = reply.send(SpeedTestReply {
+            dish_id,
+            run_id,
+            outcome,
+        });
+        wake();
     }
 
     /// A device's refusal can quote its id, which has no place on screen.
@@ -283,6 +483,7 @@ impl Worker {
             overview.dish = Some(dish.id.clone());
             overview.past_events = Arc::default();
             overview.skies = Arc::default();
+            overview.main_router = Err("Your dish has not named its router yet.".into());
             overview.router = Arc::default();
             overview.plan = self.plan_of(&dish.id);
         }
@@ -290,6 +491,11 @@ impl Worker {
             let of = |column: &str| dish.get(column).and_then(number);
             let mut overview = lock(&self.overview);
             overview.reported_ms = self.dishes.iter().map(|dish| dish.reported_ms).collect();
+            overview.dish_names = self
+                .dishes
+                .iter()
+                .map(|d| self.dish_name_of(&d.id))
+                .collect();
             overview.chosen = chosen;
             overview.uptime_s = of("Uptime");
             overview.signal_quality = of("SignalQuality");
@@ -306,7 +512,13 @@ impl Worker {
                 .map(Arc::new)
                 .collect();
             self.plan_read = Some(Instant::now());
-            lock(&self.overview).plan = self.plan_of(&dish.id);
+            let mut overview = lock(&self.overview);
+            overview.plan = self.plan_of(&dish.id);
+            overview.dish_names = self
+                .dishes
+                .iter()
+                .map(|d| self.dish_name_of(&d.id))
+                .collect();
         }
         asked_dish
     }
@@ -315,6 +527,10 @@ impl Worker {
         let theirs = self.lines.iter().find(|line| line.serves(dish));
         let only = self.lines.first().filter(|_| self.lines.len() == 1);
         theirs.or(only).cloned()
+    }
+
+    fn dish_name_of(&self, dish: &str) -> Option<String> {
+        self.plan_of(dish).and_then(|line| line.dish_name(dish))
     }
 
     fn read_history(&mut self, id: &str, status: Option<Value>) -> Result<(), CloudError> {
@@ -340,6 +556,7 @@ impl Worker {
         let status = self.account.read(id, Read::DishStatus)?;
         // Now, while the times it gives its routers are fresh.
         self.main_router = main_router(&status);
+        lock(&self.overview).main_router = self.main_router.clone().map_err(str::to_owned);
         self.read_history(id, Some(status))?;
         self.status_read = Some(Instant::now());
         if let Some(store) = &self.store {

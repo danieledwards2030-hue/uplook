@@ -82,3 +82,104 @@ impl SelfTest {
         self.due = Instant::now() + Duration::from_secs(3);
     }
 }
+
+/// Drives Stage 1 screens against a local fake Starlink (`127.0.0.1`) and saves PNGs.
+pub struct PreviewTour {
+    folder: PathBuf,
+    step: usize,
+    due: Instant,
+}
+
+impl PreviewTour {
+    pub fn new(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            step: 0,
+            due: Instant::now() + Duration::from_millis(1200),
+        }
+    }
+
+    fn save(&self, ctx: &egui::Context, name: &str) {
+        let path = self.folder.join(name);
+        let save = move |image: Arc<egui::ColorImage>| {
+            let [width, height] = image.resolution().map(|side| side as u32);
+            if let Err(err) = image::save_buffer(
+                &path,
+                image.as_raw(),
+                width,
+                height,
+                image::ColorType::Rgba8,
+            ) {
+                eprintln!("failed to save {}: {err}", path.display());
+            } else {
+                println!("saved {}", path.display());
+            }
+        };
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
+            save,
+        )));
+    }
+
+    pub fn advance(&mut self, app: &mut App, ctx: &egui::Context) {
+        ctx.request_repaint_after(Duration::from_millis(200));
+        if Instant::now() < self.due {
+            return;
+        }
+        match self.step {
+            0 => {
+                // Wait until fake Starlink status & alerts have loaded.
+                if !app.fake_ready() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.save(ctx, "overview_alerts.png");
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            1 => {
+                app.open_alerts_popover(true);
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            2 => {
+                self.save(ctx, "alerts_popover.png");
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            3 => {
+                app.open_alerts_popover(false);
+                app.show_speedtest_page();
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            4 => {
+                self.save(ctx, "speedtest_idle.png");
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            5 => {
+                if !app.start_fake_speedtest() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.due = Instant::now() + Duration::from_millis(500);
+            }
+            6 => {
+                if !app.speedtest_running_with_samples() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.save(ctx, "speedtest_running.png");
+                self.due = Instant::now() + Duration::from_millis(600);
+            }
+            7 => {
+                if !app.speedtest_done() {
+                    self.due = Instant::now() + Duration::from_millis(300);
+                    return;
+                }
+                self.save(ctx, "speedtest_done.png");
+                self.due = Instant::now() + Duration::from_millis(700);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+}

@@ -1,8 +1,13 @@
 //! The dish itself: where it points, and what it says about its own state.
 
 use crate::app::Shown;
-use crate::look::{AMBER, CRITICAL, DOWN, GOOD, MUTED, RAISED, TEXT, card, duration, fact};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke};
+use crate::look::{
+    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, TEXT, card, card_header, duration,
+    fact, status_text,
+};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, epaint::PathShape,
+};
 use serde_json::Value;
 use uplook_core::alignment::{Alignment, alignment};
 
@@ -12,26 +17,44 @@ pub fn show(ui: &mut egui::Ui, shown: &Shown) {
         ui.label(RichText::new("Your dish has not reported yet.").color(MUTED));
         return;
     }
+    let aim_data = alignment(status);
+    let (badge_color, badge_text, verdict) = if !aim_data.is_valid {
+        (
+            AMBER,
+            "Calibrating",
+            "Your dish is still working out which way it faces.",
+        )
+    } else if aim_data.is_aligned {
+        (
+            GOOD,
+            "Aligned",
+            "Your dish is pointed well. The last few degrees are optional.",
+        )
+    } else {
+        (
+            CRITICAL,
+            "Needs adjustment",
+            "Your dish needs turning toward the dashed line.",
+        )
+    };
+
     egui::ScrollArea::vertical().show(ui, |ui| {
-        card(ui, "Alignment", |ui| aim(ui, &alignment(status), status));
-        ui.add_space(8.0);
+        card_header(
+            ui,
+            "Alignment",
+            |ui| {
+                status_text(ui, badge_color, badge_text);
+            },
+            |ui| aim(ui, &aim_data, status, badge_color, verdict),
+        );
+        ui.add_space(12.0);
         card(ui, "Terminal", |ui| terminal(ui, status));
     });
 }
 
-fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value) {
-    let (color, verdict) = if !aim.is_valid {
-        (AMBER, "Your dish is still working out which way it faces.")
-    } else if aim.is_aligned {
-        (
-            GOOD,
-            "Your dish is pointed well. The last few degrees are optional.",
-        )
-    } else {
-        (CRITICAL, "Your dish needs turning toward the dashed line.")
-    };
-    ui.label(RichText::new(verdict).color(color));
-    ui.add_space(8.0);
+fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdict: &str) {
+    ui.label(RichText::new(verdict).color(MUTED).size(13.0));
+    ui.add_space(10.0);
     ui.columns(3, |columns| {
         rotation_dial(&mut columns[0], aim, color);
         tilt_dial(&mut columns[1], aim, color);
@@ -77,7 +100,7 @@ fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value) {
 }
 
 fn dashed(ui: &egui::Ui, from: Pos2, to: Pos2) {
-    let stroke = Stroke::new(1.5, DOWN);
+    let stroke = Stroke::new(1.5, PRIMARY);
     ui.painter()
         .extend(Shape::dashed_line(&[from, to], stroke, 5.0, 4.0));
 }
@@ -87,33 +110,72 @@ fn caption(ui: &egui::Ui, at: Pos2, text: String) {
         at,
         Align2::CENTER_CENTER,
         text,
-        FontId::proportional(14.0),
+        FontId::proportional(13.0),
         TEXT,
     );
 }
 
 /// Seen from above, north at the top.
 fn rotation_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 210.0), Sense::hover());
-    let (center, radius) = (rect.center() - egui::vec2(0.0, 12.0), 76.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 224.0), Sense::hover());
+    let (center, radius) = (rect.center() - egui::vec2(0.0, 14.0), 78.0);
     let toward = |deg: f64, distance: f32| {
         let (sin, cos) = (deg.to_radians() as f32).sin_cos();
         center + egui::vec2(sin, -cos) * distance
     };
-    ui.painter()
-        .circle_stroke(center, radius, Stroke::new(1.5, RAISED));
-    for (deg, name) in [(0.0, "N"), (90.0, "E"), (180.0, "S"), (270.0, "W")] {
-        ui.painter().text(
-            toward(deg, radius + 11.0),
-            Align2::CENTER_CENTER,
-            name,
-            FontId::proportional(12.0),
-            MUTED,
+    let p = ui.painter();
+
+    // Instrument face + concentric range rings
+    p.circle_filled(center, radius, CANVAS);
+    p.circle_stroke(center, radius, Stroke::new(1.2, OUTLINE));
+    p.circle_stroke(
+        center,
+        radius * 0.65,
+        Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)),
+    );
+    p.circle_stroke(
+        center,
+        radius * 0.32,
+        Stroke::new(1.0, OUTLINE.gamma_multiply(0.3)),
+    );
+
+    // Subtle degree ticks around the bezel
+    for i in 0..24 {
+        let deg = f64::from(i) * 15.0;
+        let major = i % 6 == 0;
+        let inner = if major { radius - 7.0 } else { radius - 4.0 };
+        let tick_color = if major {
+            MUTED.gamma_multiply(0.75)
+        } else {
+            OUTLINE
+        };
+        p.line_segment(
+            [toward(deg, inner), toward(deg, radius)],
+            Stroke::new(if major { 1.4 } else { 1.0 }, tick_color),
         );
     }
-    dashed(ui, center, toward(aim.desired_azimuth_deg, radius));
-    let needle = [center, toward(aim.azimuth_deg, radius - 6.0)];
-    ui.painter().line_segment(needle, Stroke::new(3.0, color));
+
+    for (deg, name) in [(0.0, "N"), (90.0, "E"), (180.0, "S"), (270.0, "W")] {
+        let label_color = if deg == 0.0 { PRIMARY } else { MUTED };
+        p.text(
+            toward(deg, radius + 13.0),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(11.5),
+            label_color,
+        );
+    }
+
+    // Target bearing vector + rim reticle
+    let target_tip = toward(aim.desired_azimuth_deg, radius);
+    dashed(ui, center, target_tip);
+    p.circle_stroke(target_tip, 4.0, Stroke::new(1.5, PRIMARY));
+
+    // Current azimuth needle + hub
+    let tip = toward(aim.azimuth_deg, radius - 8.0);
+    p.line_segment([center, tip], Stroke::new(2.8, color));
+    p.circle_filled(center, 4.0, color);
+
     let heading = aim.azimuth_deg.rem_euclid(360.0);
     caption(
         ui,
@@ -124,8 +186,8 @@ fn rotation_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
 
 /// Seen from the side: the horizon is level, and straight up is 90°.
 fn tilt_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 210.0), Sense::hover());
-    let radius = 140.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 224.0), Sense::hover());
+    let radius = 142.0;
     let corner = egui::pos2(rect.center().x - radius / 2.0, rect.bottom() - 34.0);
     let toward = |deg: f64, distance: f32| {
         let (sin, cos) = (deg.to_radians() as f32).sin_cos();
@@ -136,24 +198,63 @@ fn tilt_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
             .map(|step| toward(from + (to - from) * f64::from(step) / 32.0, distance))
             .collect()
     };
-    let edge = Stroke::new(1.5, RAISED);
-    ui.painter().line(arc(0.0, 90.0, radius), edge);
-    ui.painter()
-        .line_segment([corner, toward(0.0, radius)], edge);
-    ui.painter()
-        .line_segment([corner, toward(90.0, radius)], edge);
+    let p = ui.painter();
+
+    // Subtle filled quadrant backdrop
+    let mut quad = vec![corner];
+    quad.extend(arc(0.0, 90.0, radius));
+    p.add(Shape::Path(PathShape::convex_polygon(
+        quad,
+        CANVAS,
+        Stroke::NONE,
+    )));
+
+    // Translucent good-elevation sector fill
+    let mut sector = vec![corner];
+    sector.extend(arc(
+        aim.lowest_good_elevation_deg,
+        aim.highest_good_elevation_deg,
+        radius,
+    ));
+    p.add(Shape::Path(PathShape::convex_polygon(
+        sector,
+        GOOD.gamma_multiply(0.11),
+        Stroke::NONE,
+    )));
+
+    let edge = Stroke::new(1.2, OUTLINE);
+    p.line(arc(0.0, 90.0, radius), edge);
+    p.line(
+        arc(0.0, 90.0, radius * 0.6),
+        Stroke::new(1.0, OUTLINE.gamma_multiply(0.4)),
+    );
+    p.line_segment([corner, toward(0.0, radius)], edge);
+    p.line_segment([corner, toward(90.0, radius)], edge);
+
+    for deg in [0.0, 30.0, 60.0, 90.0] {
+        p.line_segment(
+            [toward(deg, radius - 6.0), toward(deg, radius)],
+            Stroke::new(1.2, MUTED.gamma_multiply(0.65)),
+        );
+    }
+
     let band = arc(
         aim.lowest_good_elevation_deg,
         aim.highest_good_elevation_deg,
         radius,
     );
-    ui.painter()
-        .line(band, Stroke::new(7.0, GOOD.gamma_multiply(0.5)));
+    p.line(band, Stroke::new(5.0, GOOD.gamma_multiply(0.75)));
+
     if let Some(ideal) = aim.desired_elevation_deg {
-        dashed(ui, corner, toward(ideal, radius));
+        let target_tip = toward(ideal, radius);
+        dashed(ui, corner, target_tip);
+        p.circle_stroke(target_tip, 4.0, Stroke::new(1.5, PRIMARY));
     }
-    let needle = [corner, toward(aim.elevation_deg, radius - 6.0)];
-    ui.painter().line_segment(needle, Stroke::new(3.0, color));
+
+    let tip = toward(aim.elevation_deg, radius - 8.0);
+    p.line_segment([corner, tip], Stroke::new(2.8, color));
+    p.circle_filled(corner, 4.0, color);
+
     caption(
         ui,
         egui::pos2(rect.center().x, rect.bottom() - 8.0),

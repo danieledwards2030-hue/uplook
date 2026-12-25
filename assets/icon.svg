@@ -1,1 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#163a5f"/><stop offset="1" stop-color="#0a1626"/></linearGradient></defs><rect x="100" y="100" width="824" height="824" rx="186" fill="url(#g)"/><g fill="none" stroke-linecap="round" stroke-width="46"><path d="M250 690a262 262 0 0 1 524 0" stroke="#5fa8ff"/><path d="M366 690a146 146 0 0 1 292 0" stroke="#bfe0ff"/></g><circle cx="512" cy="300" r="46" fill="#ffc24b"/><rect x="226" y="744" width="572" height="40" rx="20" fill="#fff"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Matte dark charcoal macOS/Material squircle surface -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#272A30"/>
+      <stop offset="100%" stop-color="#15171B"/>
+    </linearGradient>
+
+    <!-- Subtle top-edge lighting bevel -->
+    <linearGradient id="bevel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="18%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+
+    <!-- Crisp ceramic-white dish top face -->
+    <linearGradient id="dishTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E6EC"/>
+    </linearGradient>
+
+    <!-- Clean matte graphite stand -->
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6B7280"/>
+      <stop offset="100%" stop-color="#4B5563"/>
+    </linearGradient>
+
+    <clipPath id="squircle">
+      <rect x="96" y="96" width="832" height="832" rx="188"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- Background -->
+    <rect x="96" y="96" width="832" height="832" fill="url(#bg)"/>
+
+    <!-- Concentric geometric sky-dome grid rings centered on the dish -->
+    <circle cx="500" cy="680" r="416" fill="none" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="2.5"/>
+    <circle cx="500" cy="680" r="296" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="2"/>
+
+    <!-- Clean orbital arc along r=416 -->
+    <path d="M 244 352 A 416 416 0 0 1 756 352" fill="none" stroke="#8AB4F8" stroke-opacity="0.32" stroke-width="6" stroke-linecap="round"/>
+
+    <!-- Minimal geometric satellite node dead-on the +14° boresight on r=416 -->
+    <circle cx="601" cy="276" r="24" fill="#8AB4F8"/>
+    <circle cx="601" cy="276" r="10" fill="#1E2025"/>
+
+    <!-- Two crisp, solid Material-blue signal arcs aligned on the +14° boresight -->
+    <g transform="rotate(14 500 680)" fill="none" stroke-linecap="round">
+      <path d="M 328 504 A 244 244 0 0 1 672 504" stroke="#4285F4" stroke-width="34"/>
+      <path d="M 386 562 A 162 162 0 0 1 614 562" stroke="#8AB4F8" stroke-width="34"/>
+    </g>
+
+    <!-- Starlink dish stand: clean stem + flat base -->
+    <rect x="485" y="690" width="30" height="106" rx="15" fill="url(#stand)"/>
+    <rect x="392" y="784" width="216" height="28" rx="14" fill="#5F6368"/>
+
+    <!-- Crisp angled Starlink flat-panel dish -->
+    <g transform="translate(500 676) rotate(14)">
+      <rect x="-156" y="-8" width="312" height="44" rx="22" fill="#9AA0A6"/>
+      <rect x="-164" y="-24" width="328" height="44" rx="22" fill="url(#dishTop)"/>
+    </g>
+  </g>
+
+  <!-- Crisp macOS icon bevel -->
+  <rect x="98" y="98" width="828" height="828" rx="186" fill="none" stroke="url(#bevel)" stroke-width="4"/>
+</svg>

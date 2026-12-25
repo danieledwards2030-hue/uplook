@@ -1,7 +1,7 @@
 //! Time charts of the dish's readings.
 
-use crate::look::{CRITICAL, MUTED, Metric, dot};
-use eframe::egui::{self, RichText};
+use crate::look::{CRITICAL, MUTED, Metric, TEXT, dot, segmented_control};
+use eframe::egui::{self, Color32, RichText};
 use egui_plot::{GridInput, GridMark, Line, Plot, PlotPoints, Span, uniform_grid_spacer};
 use uplook_core::telemetry::{EventKind, OutageEvent, TelemetrySample, outage_event_kind};
 
@@ -47,9 +47,7 @@ impl Range {
     }
 
     pub fn pick(&mut self, ui: &mut egui::Ui) {
-        for (range, name) in Self::ALL {
-            ui.selectable_value(self, range, name);
-        }
+        segmented_control(ui, self, &Self::ALL);
     }
 }
 
@@ -117,53 +115,69 @@ impl Chart<'_> {
         let across = self.range.minutes() * 60_000.0 / unit_ms;
         let bucket_ms = (self.range.minutes() * 60_000.0 / MOST_POINTS).max(1000.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.title).color(MUTED));
-            for line in self.lines {
-                dot(ui, line.color);
-                ui.label(RichText::new(line.name).color(line.color).size(12.0));
-            }
-        });
-        Plot::new(self.title.to_owned())
-            .height(self.height)
-            .allow_drag(false)
-            .allow_zoom(false)
-            .allow_scroll(false)
-            .allow_boxed_zoom(false)
-            .include_x(-across)
-            .include_x(0.0)
-            .include_y(0.0)
-            .include_y(self.at_least)
-            .show_background(false)
-            .x_axis_formatter(move |mark, _| match mark.value {
-                v if v > -0.01 => "now".into(),
-                v => format!("{v:.0} {unit}"),
-            })
-            .show(ui, |plot| {
-                let x = |at_ms: f64| (at_ms - now) / unit_ms;
-                let outages = self.events.iter().filter(|event| {
-                    outage_event_kind(&event.cause) == EventKind::Outage
-                        && x(event.start_ms + event.duration_ms) > -across
-                        && x(event.start_ms) < 0.0
-                });
-                for outage in outages {
-                    let from = x(outage.start_ms).max(-across);
-                    // A brief one is still worth a visible mark.
-                    let to = x(outage.start_ms + outage.duration_ms).max(from + across / 300.0);
-                    plot.span(
-                        Span::new("", from..=to.min(0.0).max(from))
-                            .fill(CRITICAL.gamma_multiply(0.35))
-                            .border_width(0.0),
-                    );
-                }
-                for line in self.lines {
-                    let points: PlotPoints =
-                        reduced(shown, line, bucket_ms, self.reduce, self.gap_ms)
-                            .into_iter()
-                            .map(|(at, value)| [x(at), value])
-                            .collect();
-                    plot.line(Line::new(line.name, points).color(line.color).width(1.4));
+            ui.label(RichText::new(self.title).color(TEXT).size(12.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                for line in self.lines.iter().rev() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        dot(ui, line.color);
+                        ui.label(RichText::new(line.name).color(MUTED).size(11.5));
+                    });
                 }
             });
+        });
+        ui.scope(|ui| {
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+            Plot::new(self.title.to_owned())
+                .height(self.height)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .allow_boxed_zoom(false)
+                .include_x(-across)
+                .include_x(0.0)
+                .include_y(0.0)
+                .include_y(self.at_least)
+                .show_background(false)
+                .x_axis_formatter(move |mark, _| match mark.value {
+                    v if v > -0.01 => "now".into(),
+                    v => format!("{v:.0} {unit}"),
+                })
+                .show(ui, |plot| {
+                    let x = |at_ms: f64| (at_ms - now) / unit_ms;
+                    let outages = self.events.iter().filter(|event| {
+                        outage_event_kind(&event.cause) == EventKind::Outage
+                            && x(event.start_ms + event.duration_ms) > -across
+                            && x(event.start_ms) < 0.0
+                    });
+                    for outage in outages {
+                        let from = x(outage.start_ms).max(-across);
+                        // A brief one is still worth a visible mark.
+                        let to = x(outage.start_ms + outage.duration_ms).max(from + across / 300.0);
+                        plot.span(
+                            Span::new("", from..=to.min(0.0).max(from))
+                                .fill(CRITICAL.gamma_multiply(0.28))
+                                .border_width(0.0),
+                        );
+                    }
+                    for line in self.lines {
+                        let points: PlotPoints =
+                            reduced(shown, line, bucket_ms, self.reduce, self.gap_ms)
+                                .into_iter()
+                                .map(|(at, value)| [x(at), value])
+                                .collect();
+                        plot.line(
+                            Line::new(line.name, points)
+                                .color(line.color)
+                                .width(1.7)
+                                .fill(0.0)
+                                .fill_alpha(0.06),
+                        );
+                    }
+                });
+        });
     }
 }
 

@@ -119,6 +119,28 @@ impl ServiceLine {
             .flatten()
             .any(|terminal| terminal["userTerminalId"] == id)
     }
+
+    /// The nickname the user gave this dish or its service line in Starlink, if any.
+    pub fn dish_name(&self, dish: &str) -> Option<String> {
+        let non_empty = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let id = dish.strip_prefix("ut").unwrap_or(dish);
+        let terminal_name = self.plan["userTerminals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|terminal| terminal["userTerminalId"] == id)
+            .and_then(|terminal| {
+                non_empty(&terminal["nickname"]).or_else(|| non_empty(&terminal["name"]))
+            });
+        terminal_name
+            .or_else(|| non_empty(&self.plan["nickname"]))
+            .or_else(|| non_empty(&self.plan["displayName"]))
+    }
 }
 
 type Reply = Response<ureq::Body>;

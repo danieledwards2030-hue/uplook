@@ -1,8 +1,12 @@
 //! What the background recorder has kept: energy, data use and latency over time.
 
+use crate::app::empty_signin_state;
 use crate::charts::{plain, round_steps};
 use crate::feed::now_ms;
-use crate::look::{AMBER, CRITICAL, DOWN, GOOD, MUTED, TEXT, UP, card, dot, time_since};
+use crate::look::{
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, TEXT, UP, card, dot, kpi_box, segmented_control,
+    status_text, time_since,
+};
 use crate::plan::gb;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, RichText};
@@ -79,20 +83,21 @@ impl History {
             return;
         };
         let Some(dish) = dish else {
-            let text = "Sign in to Starlink to record your dish's history.";
-            ui.label(RichText::new(text).color(MUTED));
+            empty_signin_state(
+                ui,
+                "Recorded Dish History",
+                "Sign in to Starlink to record energy, data usage, and latency over hours, days, weeks, and months in the background.",
+            );
             return;
         };
         ui.horizontal(|ui| {
-            for (range, name) in RANGES {
-                ui.selectable_value(&mut self.range, range, name);
-            }
+            segmented_control(ui, &mut self.range, &RANGES);
         });
         self.keep_loaded(ui.ctx(), &folder, dish);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.recording(ui, &folder);
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             match &self.shown {
                 None => {
                     ui.spinner();
@@ -158,25 +163,15 @@ impl History {
                 format!("Last saved {}", time_since(at))
             });
             let (color, text) = match (&loaded.report.problem, loaded.running) {
-                _ if !on => (MUTED, format!("Off. {read}")),
-                (Some(problem), _) => (AMBER, format!("{problem}. {read}")),
-                (None, true) => (GOOD, format!("Recording. {read}")),
-                (None, false) => (AMBER, format!("Not running. {read}")),
+                _ if !on => (MUTED, format!("Off  ·  {read}")),
+                (Some(problem), _) => (AMBER, format!("{problem}  ·  {read}")),
+                (None, true) => (GOOD, format!("Recording  ·  {read}")),
+                (None, false) => (AMBER, format!("Not running  ·  {read}")),
             };
-            ui.horizontal(|ui| {
-                dot(ui, color);
-                ui.label(RichText::new(text).color(color));
-            });
+            ui.add_space(4.0);
+            status_text(ui, color, &text);
         });
     }
-}
-
-fn figure(ui: &mut egui::Ui, name: &str, value: String, color: Color32) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(name).color(MUTED));
-        ui.label(RichText::new(value).size(22.0).strong().color(color));
-    });
-    ui.add_space(24.0);
 }
 
 fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
@@ -191,13 +186,37 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
         GradeColor::Warm => AMBER,
         GradeColor::Critical => CRITICAL,
     };
-    ui.horizontal(|ui| {
-        figure(ui, "Energy", format!("{:.2} kWh", energy.total_kwh), TEXT);
-        figure(ui, "Downloaded", gb(energy.total_down_gb), DOWN);
-        figure(ui, "Uploaded", gb(energy.total_up_gb), UP);
-        figure(ui, "Typical latency", ms(latency.dish.p50), TEXT);
-        figure(ui, "Latency quality", format!("{:?}", latency.grade), grade);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.columns(5, |columns| {
+            kpi_box(
+                &mut columns[0],
+                "Energy",
+                &format!("{:.2} kWh", energy.total_kwh),
+                AMBER,
+            );
+            kpi_box(
+                &mut columns[1],
+                "Downloaded",
+                &gb(energy.total_down_gb),
+                DOWN,
+            );
+            kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), UP);
+            kpi_box(
+                &mut columns[3],
+                "Typical latency",
+                &ms(latency.dish.p50),
+                TEXT,
+            );
+            kpi_box(
+                &mut columns[4],
+                "Latency quality",
+                &format!("{:?}", latency.grade),
+                grade,
+            );
+        });
     });
+    ui.add_space(6.0);
     let percent = energy.coverage.fraction * 100.0;
     let covered = match percent {
         99.5.. => "Recorded throughout.".into(),
@@ -205,47 +224,58 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             "Recorded {percent:.0}% of this time. The rest is missing, so real totals are higher."
         ),
     };
-    ui.label(RichText::new(covered).color(MUTED));
-    ui.add_space(8.0);
+    ui.label(RichText::new(covered).color(MUTED).size(12.5));
+    ui.add_space(10.0);
     let range = loaded.energy.range;
     let energy_bars = energy.buckets.iter().map(|bar| (bar.t, bar.kwh));
-    bars(
-        ui,
-        range,
-        "Energy, kWh",
-        &[("Energy", AMBER, energy_bars.collect())],
-    );
+    card(ui, "Energy, kWh", |ui| {
+        bars(
+            ui,
+            range,
+            "Energy, kWh",
+            &[("Energy", AMBER, energy_bars.collect())],
+        );
+    });
+    ui.add_space(10.0);
     let down = energy.buckets.iter().map(|bar| (bar.t, bar.down_gb));
     let up = energy.buckets.iter().map(|bar| (bar.t, bar.up_gb));
-    bars(
-        ui,
-        range,
-        "Data, GB",
-        &[
-            ("Download", DOWN, down.collect()),
-            ("Upload", UP, up.collect()),
-        ],
-    );
+    card(ui, "Data, GB", |ui| {
+        bars(
+            ui,
+            range,
+            "Data, GB",
+            &[
+                ("Download", DOWN, down.collect()),
+                ("Upload", UP, up.collect()),
+            ],
+        );
+    });
+    ui.add_space(10.0);
     let slow = latency.buckets.iter().map(|bar| (bar.t, bar.p95));
-    bars(
-        ui,
-        range,
-        "Latency, ms: 95 in 100 pings were faster",
-        &[("Latency", DOWN, slow.collect())],
-    );
+    card(ui, "Latency, ms (95th percentile)", |ui| {
+        bars(
+            ui,
+            range,
+            "Latency, ms: 95 in 100 pings were faster",
+            &[("Latency", DOWN, slow.collect())],
+        );
+    });
 }
 
 type Series<'a> = (&'a str, Color32, Vec<(i64, Option<f64>)>);
 
 /// Side by side for each stretch of time. One with nothing recorded stays empty.
 fn bars(ui: &mut egui::Ui, range: Range, title: &str, series: &[Series<'_>]) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).color(MUTED));
-        for (name, color, _) in series.iter().filter(|_| series.len() > 1) {
-            dot(ui, *color);
-            ui.label(RichText::new(*name).color(*color).size(12.0));
-        }
-    });
+    if series.len() > 1 {
+        ui.horizontal(|ui| {
+            for (name, color, _) in series {
+                dot(ui, *color);
+                ui.label(RichText::new(*name).color(MUTED).size(12.0));
+                ui.add_space(6.0);
+            }
+        });
+        ui.add_space(4.0);
+    }
     let format = match range {
         Range::Days | Range::Weeks | Range::Year => "%b %-d",
         Range::Months => "%b",
@@ -270,7 +300,7 @@ fn bars(ui: &mut egui::Ui, range: Range, title: &str, series: &[Series<'_>]) {
         .map(|(which, (label, color, values))| {
             let shift = (which as f64 - (series.len() - 1) as f64 / 2.0) * width;
             let bars = values.iter().enumerate().filter_map(|(at, (_, value))| {
-                Some(Bar::new(at as f64 + shift, (*value)?).width(width * 0.92))
+                Some(Bar::new(at as f64 + shift, (*value)?).width(width * 0.88))
             });
             let (label, name) = ((*label).to_owned(), name.clone());
             BarChart::new(label.clone(), bars.collect())
@@ -281,24 +311,27 @@ fn bars(ui: &mut egui::Ui, range: Range, title: &str, series: &[Series<'_>]) {
         })
         .collect();
     let count = series[0].2.len() as f64;
-    Plot::new(title.to_owned())
-        .height(130.0)
-        .allow_drag(false)
-        .allow_zoom(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
-        .show_background(false)
-        .show_grid([false, true])
-        .include_x(-0.5)
-        .include_x(count - 0.5)
-        .include_y(0.0)
-        .y_grid_spacer(round_steps())
-        .y_axis_formatter(|mark, _| plain(mark.value))
-        .x_axis_formatter(move |mark, _| name(mark.value))
-        .show(ui, |plot| {
-            for chart in charts {
-                plot.bar_chart(chart);
-            }
-        });
-    ui.add_space(6.0);
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
+        ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+        Plot::new(title.to_owned())
+            .height(140.0)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .allow_scroll(false)
+            .allow_boxed_zoom(false)
+            .show_background(false)
+            .show_grid([false, true])
+            .include_x(-0.5)
+            .include_x(count - 0.5)
+            .include_y(0.0)
+            .y_grid_spacer(round_steps())
+            .y_axis_formatter(|mark, _| plain(mark.value))
+            .x_axis_formatter(move |mark, _| name(mark.value))
+            .show(ui, |plot| {
+                for chart in charts {
+                    plot.bar_chart(chart);
+                }
+            });
+    });
 }

@@ -1,15 +1,20 @@
 use crate::account::AccountFeed;
+use crate::alerts::Alerts;
 use crate::feed::{self, Shared, Source};
 use crate::history::History;
 use crate::login::{self, Outcome};
-use crate::look::{AMBER, CRITICAL, GOOD, MUTED, RAISED, SURFACE, dot, duration, time_since};
+use crate::look::{
+    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, apply_theme,
+    brand_mark, duration, nav_tab, outlined_button, primary_button, status_text, time_since,
+};
 use crate::network::Network;
 use crate::overview::Overview;
 use crate::plan::Plan;
-use crate::selftest::{Failures, SelfTest};
+use crate::selftest::{Failures, PreviewTour, SelfTest};
 use crate::sky::Sky;
+use crate::speedtest::SpeedTest;
 use crate::{dish, events};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Margin, RichText, Stroke};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +42,7 @@ enum Page {
     Events,
     Dish,
     Network,
+    SpeedTest,
     Plan,
 }
 
@@ -47,12 +53,16 @@ pub struct App {
     overview: Overview,
     history: History,
     network: Network,
+    speedtest: SpeedTest,
     plan: Plan,
+    alerts: Alerts,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
     account_error: Option<String>,
     source: Source,
+    fake_mode: bool,
     test: Option<SelfTest>,
+    tour: Option<PreviewTour>,
 }
 
 impl App {
@@ -60,17 +70,22 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         source: Source,
         test_folder: Option<PathBuf>,
+        fake_port: Option<u16>,
+        preview_folder: Option<PathBuf>,
         failures: Failures,
     ) -> Result<Self, String> {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        cc.egui_ctx.global_style_mut(|style| {
-            style.visuals.panel_fill = Color32::BLACK;
-            style.visuals.extreme_bg_color = SURFACE;
-            style.visuals.widgets.noninteractive.bg_stroke.color = RAISED;
-        });
+        apply_theme(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let wake = move || ctx.request_repaint();
         let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
+        let fake_mode = fake_port.is_some();
+        let persist_prefs = test_folder.is_none() && !fake_mode;
+        let account = fake_port.map(|port| AccountFeed::start_local(port, wake.clone()));
+        let signing_in = if test_folder.is_none() && !fake_mode {
+            login::resume(wake.clone())
+        } else {
+            None
+        };
         Ok(Self {
             shared: feed::start(source, wake.clone()),
             sky: Sky::new(gl),
@@ -78,18 +93,48 @@ impl App {
             overview: Overview::default(),
             history: History::default(),
             network: Network::default(),
+            speedtest: SpeedTest::default(),
             plan: Plan::default(),
-            // Neither the samples nor the self-test should wait on a login.
-            signing_in: if test_folder.is_none() {
-                login::resume(wake.clone())
-            } else {
-                None
-            },
-            account: None,
+            alerts: Alerts::new(persist_prefs),
+            signing_in,
+            account,
             account_error: None,
             source,
+            fake_mode,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
+            tour: preview_folder.filter(|_| fake_mode).map(PreviewTour::new),
         })
+    }
+
+    pub fn fake_ready(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.overview().loaded_ms.is_some() && a.overview().main_router.is_ok())
+    }
+
+    pub fn open_alerts_popover(&mut self, open: bool) {
+        self.alerts.set_open(open);
+    }
+
+    pub fn show_speedtest_page(&mut self) {
+        self.page = Page::SpeedTest;
+    }
+
+    pub fn start_fake_speedtest(&mut self) -> bool {
+        if !self.fake_mode {
+            return false;
+        }
+        self.account
+            .as_ref()
+            .is_some_and(|a| self.speedtest.trigger_start(a))
+    }
+
+    pub fn speedtest_running_with_samples(&self) -> bool {
+        self.speedtest.is_running_with_samples()
+    }
+
+    pub fn speedtest_done(&self) -> bool {
+        self.speedtest.is_done()
     }
 
     pub fn sky_ready(&self) -> bool {
@@ -104,64 +149,125 @@ impl App {
             .filter(|_| self.source == Source::Demo || self.shared.is_silent())
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
         let error = self.shared.read().error.clone();
         let through_starlink = self.account_shown().is_some();
-        ui.horizontal(|ui| {
-            ui.heading("Uplook");
-            let (color, text) = match self.source {
-                _ if through_starlink => (GOOD, "Your dish, through Starlink"),
-                Source::Demo => (AMBER, "Sample data. Sign in to see your own dish"),
-                Source::Dish if error.is_none() => (GOOD, "Recording"),
-                Source::Dish if self.account.is_some() => {
-                    (AMBER, "Your dish stopped answering on this network")
+
+        let bar = egui::Frame::new()
+            .fill(SURFACE_ALT)
+            .inner_margin(Margin::symmetric(18, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    brand_mark(ui, 24.0);
+                    ui.label(RichText::new("Uplook").size(16.5).strong().color(TEXT));
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (page, name) in [
+                            (Page::Overview, "Overview"),
+                            (Page::History, "History"),
+                            (Page::Events, "Events"),
+                            (Page::Dish, "Dish"),
+                            (Page::Network, "Network"),
+                            (Page::SpeedTest, "Speed test"),
+                            (Page::Plan, "Plan"),
+                        ] {
+                            if nav_tab(ui, self.page == page, name).clicked() {
+                                self.page = page;
+                            }
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if self.signing_in.is_some() {
+                            ui.spinner();
+                        } else if self.account.is_some() {
+                            if outlined_button(ui, "Sign out").clicked() {
+                                self.account = None;
+                                if !self.fake_mode {
+                                    login::sign_out();
+                                }
+                            }
+                        } else if primary_button(ui, "Sign in to Starlink").clicked() {
+                            self.account_error = None;
+                            let ctx = ui.ctx().clone();
+                            self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
+                        }
+
+                        self.alerts.bell_button(ui);
+
+                        let (color, text) = match self.source {
+                            _ if through_starlink => (GOOD, "Connected via Starlink"),
+                            Source::Demo => (AMBER, "Sample data"),
+                            Source::Dish if error.is_none() => (GOOD, "Local dish"),
+                            Source::Dish if self.account.is_some() => {
+                                (AMBER, "Dish unreachable locally")
+                            }
+                            Source::Dish => (CRITICAL, "Dish unreachable"),
+                        };
+                        let status = status_text(ui, color, text);
+                        if let Some(error) = error {
+                            status.on_hover_text(error);
+                        } else if self.source == Source::Demo && !through_starlink {
+                            status.on_hover_text(
+                                "Showing bundled sample data. Sign in to see your own dish.",
+                            );
+                        }
+                    });
+                });
+
+                if let Some(error) = &self.account_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(error).color(CRITICAL).size(12.5));
                 }
-                Source::Dish => (
-                    CRITICAL,
-                    "Your dish can't be reached on this network. Sign in to see it anyway",
-                ),
-            };
-            dot(ui, color);
-            let label = ui.label(RichText::new(text).color(color));
-            if let Some(error) = error {
-                label.on_hover_text(error);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.signing_in.is_some() {
-                    ui.spinner();
-                } else if self.account.is_some() {
-                    if ui.button("Sign out").clicked() {
-                        self.account = None;
-                        login::sign_out();
-                    }
-                } else if ui.button("Sign in to Starlink").clicked() {
-                    self.account_error = None;
-                    let ctx = ui.ctx().clone();
-                    self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
-                }
-            });
-        });
-        if let Some(error) = &self.account_error {
-            ui.label(RichText::new(error).color(CRITICAL));
-        }
+            })
+            .response;
+
+        ui.painter().hline(
+            bar.rect.x_range(),
+            bar.rect.bottom(),
+            Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)),
+        );
     }
 }
 
 impl App {
     fn network_page(&mut self, ui: &mut egui::Ui) {
         let Some(account) = &self.account else {
-            let text = "Sign in to Starlink to see your router and the devices on it.";
-            ui.label(RichText::new(text).color(MUTED));
+            empty_signin_state(
+                ui,
+                "Network & Connected Devices",
+                "Sign in to Starlink to inspect your router, connected devices, signal strength, and monthly device traffic.",
+            );
             return;
         };
         let router = account.overview().router.clone();
         self.network.show(ui, &router);
     }
 
+    fn speedtest_page(&mut self, ui: &mut egui::Ui) {
+        let Some(account) = &self.account else {
+            empty_signin_state(
+                ui,
+                "Speed test",
+                "Sign in to Starlink to run an on-demand speed test from your router. \
+                 Note: a speed test can use a few hundred MB of data.",
+            );
+            return;
+        };
+        self.speedtest.show(ui, account);
+    }
+
     fn plan_page(&mut self, ui: &mut egui::Ui) {
         let Some(account) = &self.account else {
-            ui.label(
-                RichText::new("Sign in to Starlink to see your plan and data use.").color(MUTED),
+            empty_signin_state(
+                ui,
+                "Service Plan & Data Usage",
+                "Sign in to Starlink to view your active plan, billing cycles, and daily data usage.",
             );
             return;
         };
@@ -181,72 +287,109 @@ impl App {
     }
 }
 
+pub fn empty_signin_state(ui: &mut egui::Ui, title: &str, body: &str) {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(Margin::same(24))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new(body).color(MUTED).size(13.5));
+        });
+}
+
 /// What the account adds to the dashboard, and when it was read.
 fn account_bar(ui: &mut egui::Ui, account: &AccountFeed) {
     let overview = account.overview();
     let mut load = None;
-    ui.horizontal_wrapped(|ui| {
-        let chosen = overview.chosen;
-        let name = |at: usize| {
-            let reported = overview.reported_ms[at];
-            let when = if reported > 0.0 {
-                format!("reported {}", time_since(reported))
-            } else {
-                "has not reported".into()
-            };
-            format!("Dish {}, {when}", at + 1)
-        };
-        match overview.reported_ms.len() {
-            0 => {}
-            1 => {
-                ui.label(name(0));
-            }
-            count => {
-                ui.add_enabled_ui(!overview.loading, |ui| {
-                    egui::ComboBox::from_id_salt("dish")
-                        .width(210.0)
-                        .selected_text(name(chosen))
-                        .show_ui(ui, |ui| {
-                            for at in 0..count {
-                                if ui.selectable_label(at == chosen, name(at)).clicked() {
-                                    load = Some(at);
-                                }
-                            }
+    egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let chosen = overview.chosen;
+                let name = |at: usize| {
+                    let reported = overview.reported_ms[at];
+                    let when = if reported > 0.0 {
+                        format!("reported {}", time_since(reported))
+                    } else {
+                        "has not reported".into()
+                    };
+                    let label = overview
+                        .dish_names
+                        .get(at)
+                        .and_then(|n| n.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Dish {}", at + 1));
+                    format!("{label}, {when}")
+                };
+                match overview.reported_ms.len() {
+                    0 => {}
+                    1 => {
+                        ui.label(RichText::new(name(0)).strong().color(TEXT));
+                    }
+                    count => {
+                        ui.add_enabled_ui(!overview.loading, |ui| {
+                            egui::ComboBox::from_id_salt("dish")
+                                .width(250.0)
+                                .selected_text(name(chosen))
+                                .show_ui(ui, |ui| {
+                                    for at in 0..count {
+                                        if ui.selectable_label(at == chosen, name(at)).clicked() {
+                                            load = Some(at);
+                                        }
+                                    }
+                                });
                         });
+                    }
+                }
+                let mut fact = |label: &str, value: Option<String>| {
+                    if let Some(value) = value {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new(label).color(MUTED).size(12.5));
+                            ui.label(RichText::new(value).color(TEXT).size(12.5));
+                        });
+                    }
+                };
+                fact("Uptime", overview.uptime_s.map(duration));
+                fact(
+                    "Signal quality",
+                    overview.signal_quality.map(|q| format!("{q:.2}")),
+                );
+                let live = overview
+                    .loaded_ms
+                    .is_some_and(|at| feed::now_ms() - at < LIVE_WITHIN_MS);
+                if live {
+                    status_text(ui, GOOD, "Live").on_hover_text(
+                        "Read from your dish every five seconds while this window shows",
+                    );
+                } else if let Some(at) = overview.loaded_ms {
+                    status_text(ui, AMBER, &format!("Read {}", time_since(at)));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if overview.loading {
+                        ui.label(
+                            RichText::new("Loading from Starlink")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                        ui.spinner();
+                    } else if outlined_button(ui, "Refresh").clicked() {
+                        load = Some(chosen);
+                    }
                 });
+            });
+            if let Some(error) = &overview.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).color(CRITICAL).size(12.5));
             }
-        }
-        let mut fact = |label: &str, value: Option<String>| {
-            if let Some(value) = value {
-                ui.label(RichText::new(label).color(MUTED));
-                ui.label(value);
-            }
-        };
-        fact("Up", overview.uptime_s.map(duration));
-        fact(
-            "Signal quality",
-            overview.signal_quality.map(|q| format!("{q:.2}")),
-        );
-        let live = overview
-            .loaded_ms
-            .is_some_and(|at| feed::now_ms() - at < LIVE_WITHIN_MS);
-        if live {
-            dot(ui, GOOD);
-            ui.label(RichText::new("Live").color(GOOD))
-                .on_hover_text("Read from your dish every five seconds while this window shows");
-        } else if let Some(at) = overview.loaded_ms {
-            ui.label(RichText::new(format!("Read {}", time_since(at))).color(AMBER));
-        }
-        if overview.loading {
-            ui.spinner();
-            ui.label(RichText::new("Loading from Starlink").color(MUTED));
-        } else if ui.button("Refresh").clicked() {
-            load = Some(chosen);
-        }
-    });
-    if let Some(error) = &overview.error {
-        ui.label(RichText::new(error).color(CRITICAL));
-    }
+        });
     drop(overview);
     if let Some(dish) = load {
         account.load(dish);
@@ -291,9 +434,12 @@ impl eframe::App for App {
             .is_some_and(|account| account.overview().signed_out)
         {
             self.account = None;
-            login::sign_out();
+            if !self.fake_mode {
+                login::sign_out();
+            }
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
+        self.speedtest.tick(ctx, self.account.as_ref());
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         // The router is only ever read through the account, and only to be looked at.
         let network = self.page == Page::Network;
@@ -306,6 +452,10 @@ impl eframe::App for App {
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
             self.test = Some(test);
+        }
+        if let Some(mut tour) = self.tour.take() {
+            tour.advance(self, ctx);
+            self.tour = Some(tour);
         }
     }
 
@@ -324,41 +474,57 @@ impl eframe::App for App {
                 skies: Arc::default(),
             }
         };
-        if let Some(account) = self.account_shown() {
+        let (router_status, feed_key) = if let Some(account) = self.account_shown() {
             let overview = account.overview();
             shown.skies = overview.skies.clone();
             shown.events = with_past(&overview.past_events, &shown.events);
-        }
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.header(ui);
-            if let Some(account) = &self.account {
-                account_bar(ui, account);
-            }
-            ui.horizontal(|ui| {
-                for (page, name) in [
-                    (Page::Overview, "Overview"),
-                    (Page::History, "History"),
-                    (Page::Events, "Events"),
-                    (Page::Dish, "Dish"),
-                    (Page::Network, "Network"),
-                    (Page::Plan, "Plan"),
-                ] {
-                    ui.selectable_value(&mut self.page, page, name);
-                }
+            let rs = overview.router.status.clone();
+            let key = format!("account:{}", overview.dish.as_deref().unwrap_or("none"));
+            (rs.is_object().then_some(rs), key)
+        } else {
+            let key = match self.source {
+                Source::Demo => "demo".to_owned(),
+                Source::Dish => "local-dish".to_owned(),
+            };
+            (None, key)
+        };
+        let dish_unreachable = self.source == Source::Dish
+            && self.account_shown().is_none()
+            && self.shared.read().error.is_some();
+        self.alerts.observe(
+            &feed_key,
+            &shown.status,
+            router_status.as_ref(),
+            dish_unreachable,
+            feed::now_ms(),
+        );
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(CANVAS).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                self.top_bar(ui);
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        if let Some(account) = &self.account {
+                            account_bar(ui, account);
+                            ui.add_space(10.0);
+                        }
+                        match self.page {
+                            Page::Overview => self.overview.show(ui, &shown, &mut self.sky),
+                            Page::History => {
+                                let dish = self.account.as_ref().and_then(AccountFeed::dish);
+                                self.history.show(ui, dish.as_deref());
+                            }
+                            Page::Events => events::show(ui, &shown),
+                            Page::Dish => dish::show(ui, &shown),
+                            Page::Network => self.network_page(ui),
+                            Page::SpeedTest => self.speedtest_page(ui),
+                            Page::Plan => self.plan_page(ui),
+                        }
+                    });
             });
-            ui.add_space(8.0);
-            match self.page {
-                Page::Overview => self.overview.show(ui, &shown, &mut self.sky),
-                Page::History => {
-                    let dish = self.account.as_ref().and_then(AccountFeed::dish);
-                    self.history.show(ui, dish.as_deref());
-                }
-                Page::Events => events::show(ui, &shown),
-                Page::Dish => dish::show(ui, &shown),
-                Page::Network => self.network_page(ui),
-                Page::Plan => self.plan_page(ui),
-            }
-        });
+        self.alerts.show_popover(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

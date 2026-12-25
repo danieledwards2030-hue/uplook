@@ -5,7 +5,8 @@ use crate::charts::{Chart, Range, Reduce};
 use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, RAISED, TEXT, card, dot, duration, fact, time_since,
+    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE_ALT, TEXT, card, duration, fact,
+    outlined_button, status_text, time_since,
 };
 use crate::overview::{DOWNLOAD, UPLOAD};
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
@@ -97,38 +98,43 @@ impl Network {
             .and_then(|opened| router.clients.iter().find(|client| key(client) == *opened));
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(client) = opened {
-                if ui.button("Back to all devices").clicked() {
+                if outlined_button(ui, "← Back to all devices").clicked() {
                     self.opened = None;
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 device(ui, router, client);
                 return;
             }
             // It has left the network.
             self.opened = None;
             card(ui, "Router", |ui| about_router(ui, router));
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             let devices: Vec<_> = router.clients.iter().filter(|c| is_device(c)).collect();
-            card(ui, &format!("Connected devices, {}", devices.len()), |ui| {
-                let read = format!(
-                    "Read {}. Speeds are 15-second averages.",
-                    time_since(read_ms)
-                );
-                ui.label(RichText::new(read).color(MUTED));
-                if devices.is_empty() {
-                    let others = router.clients.len();
-                    let text = format!(
-                        "Your router lists no devices, only {others} of its own mesh entries. \
-                         That is right if nothing is using this Starlink's WiFi or cable now."
+            card(
+                ui,
+                &format!("Connected devices ({})", devices.len()),
+                |ui| {
+                    let read = format!(
+                        "Read {}. Speeds are 15-second averages.",
+                        time_since(read_ms)
                     );
-                    ui.label(RichText::new(text).color(AMBER));
-                    return;
-                }
-                self.list(ui, router, devices);
-            });
+                    ui.label(RichText::new(read).color(MUTED).size(12.5));
+                    ui.add_space(6.0);
+                    if devices.is_empty() {
+                        let others = router.clients.len();
+                        let text = format!(
+                            "Your router lists no devices, only {others} of its own mesh entries. \
+                         That is right if nothing is using this Starlink's WiFi or cable now."
+                        );
+                        ui.label(RichText::new(text).color(AMBER));
+                        return;
+                    }
+                    self.list(ui, router, devices);
+                },
+            );
             away(ui, router);
             nodes(ui, router);
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             card(ui, "Router log", |ui| log(ui, router));
         });
     }
@@ -142,7 +148,7 @@ impl Network {
             let busier = busy(b).total_cmp(&busy(a));
             busier.then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
         });
-        cells(ui, 20.0, |at, ui| {
+        cells(ui, 24.0, false, |at, ui| {
             let title = [
                 "Device",
                 "Connection",
@@ -150,13 +156,19 @@ impl Network {
                 "Up, Mbps",
                 "This month",
             ][at];
-            ui.label(RichText::new(title).color(MUTED).size(12.0));
+            ui.label(RichText::new(title).color(MUTED).size(11.5).strong());
         });
         for client in devices {
             let (down, up) = rates(client);
             let month = router.use_of(&key(client));
             let paused = client["blocked"] == true;
-            let shown = cells(ui, 40.0, |at, ui| {
+            let id = ui.scope_id().with(("device", key(client)));
+            let hovered = ui.ctx().pointer_hover_pos().is_some_and(|pos| {
+                ui.ctx()
+                    .data(|d| d.get_temp::<egui::Rect>(id))
+                    .is_some_and(|rect| rect.contains(pos))
+            });
+            let shown = cells(ui, 44.0, hovered, |at, ui| {
                 let words = |ui: &mut egui::Ui, text: String, color: Color32| {
                     ui.add(
                         egui::Label::new(RichText::new(text).color(color))
@@ -192,22 +204,22 @@ impl Network {
                     ),
                 }
             });
-            let id = ui.scope_id().with(("device", key(client)));
+            ui.ctx().data_mut(|d| d.insert_temp(id, shown));
             let response = ui
                 .interact(shown, id, Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name(client)));
-            if response.hovered() || response.has_focus() {
-                let edge = Stroke::new(1.0, DOWN.gamma_multiply(0.6));
+            if response.has_focus() {
+                let edge = Stroke::new(1.5, DOWN);
                 ui.painter()
-                    .rect_stroke(shown.expand(2.0), 6, edge, egui::StrokeKind::Inside);
+                    .rect_stroke(shown, 10, edge, egui::StrokeKind::Inside);
             }
             if response.clicked() {
                 self.opened = Some(key(client));
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.label(
             RichText::new(router.counted_since())
                 .color(MUTED)
@@ -217,20 +229,33 @@ impl Network {
 }
 
 /// One row of the list, cell by cell. Returns where it is.
-fn cells(ui: &mut egui::Ui, height: f32, mut cell: impl FnMut(usize, &mut egui::Ui)) -> egui::Rect {
+fn cells(
+    ui: &mut egui::Ui,
+    height: f32,
+    highlighted: bool,
+    mut cell: impl FnMut(usize, &mut egui::Ui),
+) -> egui::Rect {
     let size = egui::vec2(ui.available_width(), height);
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    if highlighted {
+        ui.painter().rect_filled(row, 10.0, SURFACE_ALT);
+    }
     let edge = |share: f32| row.left() + row.width() * share;
     for (at, pair) in COLUMNS.windows(2).enumerate() {
-        let place =
-            egui::Rect::from_x_y_ranges(edge(pair[0]) + 4.0..=edge(pair[1]) - 8.0, row.y_range());
+        let place = egui::Rect::from_x_y_ranges(
+            edge(pair[0]) + 8.0..=edge(pair[1]) - 8.0,
+            row.top() + 4.0..=row.bottom() - 4.0,
+        );
         // Not a scope, which would move the next row up under this one.
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
-        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         cell(at, &mut ui);
     }
-    ui.painter()
-        .hline(row.x_range(), row.bottom() + 1.0, Stroke::new(1.0, RAISED));
+    ui.painter().hline(
+        row.x_range(),
+        row.bottom() + 1.0,
+        Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+    );
     row
 }
 
@@ -241,7 +266,7 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
         return;
     }
     alerts(ui, status, AlertSource::Router);
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let info = &status["deviceInfo"];
     let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
     let mut facts = vec![
@@ -309,8 +334,8 @@ fn away(ui: &mut egui::Ui, router: &Router) {
     if away.is_empty() {
         return;
     }
-    ui.add_space(8.0);
-    card(ui, &format!("Not connected now, {}", away.len()), |ui| {
+    ui.add_space(12.0);
+    card(ui, &format!("Not connected now ({})", away.len()), |ui| {
         for device in away {
             let used = bytes(device.rx_bytes + device.tx_bytes);
             let seen = time_since(device.last_seen_ms);
@@ -344,7 +369,7 @@ fn nodes(ui: &mut egui::Ui, router: &Router) {
     if live.is_empty() && gone.is_empty() {
         return;
     }
-    ui.add_space(8.0);
+    ui.add_space(12.0);
     card(ui, "Mesh nodes", |ui| {
         for node in live {
             let label = router.node_name(node);
@@ -379,9 +404,18 @@ fn log(ui: &mut egui::Ui, router: &Router) {
     }
     let mut newest_first: Vec<_> = events.iter().collect();
     newest_first.sort_by(|a, b| b.start_ms.total_cmp(&a.start_ms));
-    for event in newest_first {
+    for (idx, event) in newest_first.into_iter().enumerate() {
+        if idx > 0 {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().hline(
+                rect.x_range(),
+                rect.top(),
+                Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+            );
+            ui.add_space(6.0);
+        }
         event_row(ui, event);
-        ui.separator();
+        ui.add_space(6.0);
     }
 }
 
@@ -397,11 +431,10 @@ fn device(ui: &mut egui::Ui, router: &Router, client: &Value) {
             (MUTED, format!("Idle for {}", duration(idle)))
         };
         ui.horizontal(|ui| {
-            dot(ui, color);
-            ui.label(RichText::new(state).color(color));
+            status_text(ui, color, &state);
             ui.label(RichText::new(about(client)).color(MUTED));
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let text = |field: &str| first(client, &[field]).map(str::to_owned);
         let rate = |stats: &str| {
             let mbps = number(&client[stats]["rateMbps"]).filter(|mbps| *mbps > 0.0)?;
@@ -467,7 +500,7 @@ fn device(ui: &mut egui::Ui, router: &Router, client: &Value) {
                 .color(MUTED)
                 .size(12.0),
         );
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         let speeds = router.speeds.get(&key).map_or(&[][..], Vec::as_slice);
         Chart {
             title: "Throughput while this page is open, Mbps",

@@ -1,6 +1,7 @@
 //! The obstruction dome, drawn with OpenGL inside egui. The shaders and geometry
-//! come from the original's WebGL view.
+//! come from the original's WebGL view, styled for a Material 3 dark surface.
 
+use crate::look::{CANVAS, MUTED, OUTLINE, PRIMARY};
 use eframe::glow::{self, HasContext};
 use eframe::{egui, egui_glow};
 use serde_json::Value;
@@ -8,6 +9,9 @@ use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
 const DOME_LIFT: f32 = 0.18;
+const DEFAULT_YAW: f32 = 0.6;
+const DEFAULT_PITCH: f32 = 0.45;
+const DEFAULT_DISTANCE: f32 = 3.05;
 const PITCH: std::ops::RangeInclusive<f32> = 0.05..=1.35;
 const DISTANCE: std::ops::RangeInclusive<f32> = 0.8..=5.5;
 /// Lost fractions that separate clear from partial, and partial from obstructed.
@@ -18,18 +22,23 @@ const DOT_VERTEX: &str = "
 in vec4 aData; uniform mat4 uMvp; uniform float uPointScale; out float vKind;
 void main() {
   gl_Position = uMvp * vec4(aData.xyz, 1.0);
-  float base = aData.w > 2.5 ? 1.7 : aData.w > 1.5 ? 1.45 : 1.0;
-  gl_PointSize = clamp(uPointScale * base / gl_Position.w, 1.5, 14.0);
+  float base = aData.w > 2.5 ? 1.85 : aData.w > 1.5 ? 1.55 : aData.w > 0.5 ? 1.15 : 0.95;
+  gl_PointSize = clamp(uPointScale * base / gl_Position.w, 1.8, 15.0);
   vKind = aData.w;
 }";
 const DOT_FRAGMENT: &str = "
 in float vKind; out vec4 color;
 void main() {
   vec2 d = gl_PointCoord - 0.5;
-  if (dot(d, d) > 0.25) discard;
-  vec3 c = vKind < 0.5 ? vec3(0.146) : vKind < 1.5 ? vec3(1.0)
-         : vKind < 2.5 ? vec3(0.431, 0.059, 0.059) : vec3(0.961, 0.118, 0.118);
-  color = vec4(c, 1.0);
+  float r2 = dot(d, d);
+  if (r2 > 0.25) discard;
+  float edge = 1.0 - smoothstep(0.14, 0.25, r2);
+  vec3 c = vKind < 0.5 ? vec3(0.24, 0.25, 0.28)
+         : vKind < 1.5 ? vec3(0.91, 0.92, 0.93)
+         : vKind < 2.5 ? vec3(0.99, 0.84, 0.39)
+         : vec3(0.95, 0.55, 0.51);
+  float alpha = vKind < 0.5 ? 0.55 : 0.96;
+  color = vec4(c, alpha * edge);
 }";
 
 /// Cells become points on the dome, `w` holding 0 unmapped, 1 clear, 2 partial,
@@ -137,6 +146,15 @@ fn multiply(a: &Mat4, b: &Mat4) -> Mat4 {
     std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
 }
 
+fn project(rect: egui::Rect, mvp: &Mat4, world: [f32; 3]) -> Option<egui::Pos2> {
+    let at = [world[0], world[1], world[2], 1.0];
+    let row = |r: usize| (0..4).map(|c| mvp[c * 4 + r] * at[c]).sum::<f32>();
+    let (x, y, w) = (row(0), row(1), row(3));
+    (w > 0.0).then(|| {
+        rect.center() + egui::vec2(x / w * rect.width() / 2.0, -y / w * rect.height() / 2.0)
+    })
+}
+
 /// The GPU side, touched only from paint callbacks and on exit.
 struct Dome {
     program: glow::Program,
@@ -198,9 +216,9 @@ impl Sky {
             Ok(Self {
                 dome,
                 drawn: None,
-                yaw: 0.6,
-                pitch: 0.45,
-                distance: 3.0,
+                yaw: DEFAULT_YAW,
+                pitch: DEFAULT_PITCH,
+                distance: DEFAULT_DISTANCE,
             })
         }
     }
@@ -208,6 +226,19 @@ impl Sky {
     /// Whether the last frame had a dome to draw.
     pub fn has_points(&self) -> bool {
         self.dome.lock().is_ok_and(|dome| dome.points > 0)
+    }
+
+    /// Whether the user has orbited or zoomed away from the default camera.
+    pub fn is_moved(&self) -> bool {
+        (self.yaw - DEFAULT_YAW).abs() > 0.02
+            || (self.pitch - DEFAULT_PITCH).abs() > 0.02
+            || (self.distance - DEFAULT_DISTANCE).abs() > 0.05
+    }
+
+    pub fn reset_view(&mut self) {
+        self.yaw = DEFAULT_YAW;
+        self.pitch = DEFAULT_PITCH;
+        self.distance = DEFAULT_DISTANCE;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, map: Option<&Arc<Value>>, status: &Value) {
@@ -232,7 +263,7 @@ impl Sky {
             map.map_or_else(Vec::new, |map| dome_points(map, azimuth))
         });
 
-        let target = [0.0, 0.42, 0.0];
+        let target = [0.0, 0.48, 0.0];
         let (flat, height) = (
             self.distance * self.pitch.cos(),
             self.distance * self.pitch.sin(),
@@ -244,6 +275,13 @@ impl Sky {
         ];
         let aspect = rect.width() / rect.height().max(1.0);
         let mvp = multiply(&perspective(0.9, aspect, 0.12, 90.0), &look_at(eye, target));
+
+        // Recessed Material dark surface (no harsh border)
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 12.0, CANVAS);
+
+        // Subtle neutral horizon ring beneath the dome
+        self.horizon_ring(&painter, rect, &mvp);
 
         let dome = self.dome.clone();
         // The callback may run more than once, so the upload is taken by the first.
@@ -257,28 +295,53 @@ impl Sky {
             // SAFETY: objects created in `new` on this same context.
             unsafe { dome.paint(gl, upload.take(), &mvp, height) }
         });
-        ui.painter().rect_filled(rect, 8.0, egui::Color32::BLACK);
-        ui.painter().add(egui::PaintCallback {
+        painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(paint),
         });
-        self.compass(ui, rect, &mvp);
+        self.compass(&painter, rect, &mvp);
     }
 
-    fn compass(&self, ui: &egui::Ui, rect: egui::Rect, mvp: &Mat4) {
-        let font = egui::FontId::proportional(13.0);
+    fn horizon_ring(&self, painter: &egui::Painter, rect: egui::Rect, mvp: &Mat4) {
+        let steps = 72;
+        let ring_r = 1.06;
+        let y = DOME_LIFT + 0.02;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let a = (i as f32 / steps as f32) * 2.0 * PI;
+            if let Some(p) = project(rect, mvp, [a.sin() * ring_r, y, -a.cos() * ring_r]) {
+                pts.push(p);
+            }
+        }
+        if pts.len() >= 2 {
+            painter.line(pts, egui::Stroke::new(1.0, OUTLINE.gamma_multiply(0.55)));
+        }
+        let axis_stroke = egui::Stroke::new(1.0, OUTLINE.gamma_multiply(0.3));
+        for (a, b) in [
+            ([0.0, y, -ring_r], [0.0, y, ring_r]),
+            ([-ring_r, y, 0.0], [ring_r, y, 0.0]),
+        ] {
+            if let (Some(p0), Some(p1)) = (project(rect, mvp, a), project(rect, mvp, b)) {
+                painter.line_segment([p0, p1], axis_stroke);
+            }
+        }
+    }
+
+    fn compass(&self, painter: &egui::Painter, rect: egui::Rect, mvp: &Mat4) {
+        let font = egui::FontId::proportional(12.0);
+        let y = DOME_LIFT + 0.02;
         for (index, label) in ["N", "E", "S", "W"].into_iter().enumerate() {
             let bearing = index as f32 * PI / 2.0;
-            let at = [bearing.sin() * 1.12, 0.05, -bearing.cos() * 1.12, 1.0];
-            let row = |r: usize| (0..4).map(|c| mvp[c * 4 + r] * at[c]).sum::<f32>();
-            let (x, y, w) = (row(0), row(1), row(3));
-            if w > 0.0 {
-                let on_screen = rect.center()
-                    + egui::vec2(x / w * rect.width() / 2.0, -y / w * rect.height() / 2.0);
-                let color = egui::Color32::from_gray(150);
-                let align = egui::Align2::CENTER_CENTER;
-                ui.painter_at(rect)
-                    .text(on_screen, align, label, font.clone(), color);
+            let world = [bearing.sin() * 1.24, y, -bearing.cos() * 1.24];
+            if let Some(on_screen) = project(rect, mvp, world) {
+                let color = if index == 0 { PRIMARY } else { MUTED };
+                painter.text(
+                    on_screen,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    font.clone(),
+                    color,
+                );
             }
         }
     }
@@ -308,11 +371,13 @@ impl Dome {
             }
             gl.enable(glow::DEPTH_TEST);
             gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.enable(glow::PROGRAM_POINT_SIZE);
             gl.use_program(Some(self.program));
             let at = |name| gl.get_uniform_location(self.program, name);
             gl.uniform_matrix_4_f32_slice(at("uMvp").as_ref(), false, mvp);
-            gl.uniform_1_f32(at("uPointScale").as_ref(), h * 0.0075);
+            gl.uniform_1_f32(at("uPointScale").as_ref(), h * 0.0085);
             gl.bind_vertex_array(Some(self.array));
             gl.draw_arrays(glow::POINTS, 0, self.points);
             gl.disable(glow::DEPTH_TEST);

@@ -22,9 +22,9 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | To do |
-| Speed test on demand | Request ready; needs a screen |
-| Light, dark and system themes | To do; dark only |
+| Alert bell and system notifications | Done (macOS & Linux; Windows pending) |
+| Speed test on demand | Done |
+| Light, dark and system themes | To do; Material 3 dark only |
 
 ## Account
 

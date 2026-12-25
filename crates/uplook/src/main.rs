@@ -2,6 +2,7 @@
 //! The desktop app: the dish's readings, its events and its owner's Starlink plan.
 
 mod account;
+mod alerts;
 mod app;
 mod charts;
 mod devices;
@@ -16,33 +17,47 @@ mod overview;
 mod plan;
 mod selftest;
 mod sky;
+mod speedtest;
 mod text;
 
 use eframe::egui;
 use std::process::ExitCode;
 use uplook_recorder::autostart;
 
-const USAGE: &str = "uplook [--dish] [--record] [--self-test <folder>]
+const USAGE: &str =
+    "uplook [--dish] [--record] [--self-test <folder>] [--fake-starlink <port>] [--preview <folder>]
 
-  --dish                poll your dish; without it, samples show until you sign in
-  --record              no window: keep history through your account, as the system
-                        does in the background once you have signed in
-  --self-test <folder>  check the riskiest parts, save a screenshot, exit";
+  --dish                   poll your dish; without it, samples show until you sign in
+  --record                 no window: keep history through your account, as the system
+                           does in the background once you have signed in
+  --self-test <folder>     check the riskiest parts, save a screenshot, exit
+  --fake-starlink <port>   connect only to a local fake Starlink on 127.0.0.1:<port>
+  --preview <folder>       with --fake-starlink, capture Stage 1 screenshots and exit";
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut source = feed::Source::Demo;
     let mut test_folder = None;
+    let mut fake_port: Option<u16> = None;
+    let mut preview_folder = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dish" => source = feed::Source::Dish,
             autostart::ARGUMENT => return Ok(uplook_recorder::run()?.into()),
             "--self-test" => test_folder = Some(args.next().ok_or(USAGE)?.into()),
+            "--fake-starlink" => {
+                let raw = args.next().ok_or(USAGE)?;
+                let port: u16 = raw
+                    .parse()
+                    .map_err(|_| "--fake-starlink expects a numeric localhost port")?;
+                fake_port = Some(port);
+            }
+            "--preview" => preview_folder = Some(args.next().ok_or(USAGE)?.into()),
             _ => return Err(USAGE.into()),
         }
     }
 
-    if test_folder.is_none() {
+    if test_folder.is_none() && fake_port.is_none() {
         uplook_recorder::carry_over()?;
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
@@ -62,7 +77,16 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     eframe::run_native(
         "uplook",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, source, test_folder, seen)?))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::App::new(
+                cc,
+                source,
+                test_folder,
+                fake_port,
+                preview_folder,
+                seen,
+            )?))
+        }),
     )?;
     match failures.count() {
         0 => Ok(ExitCode::SUCCESS),
