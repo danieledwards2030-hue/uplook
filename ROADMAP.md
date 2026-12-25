@@ -53,13 +53,13 @@ confirmation where it interrupts service.
 
 | Feature | State |
 | :-- | :-- |
-| Snow melt, sleep schedule, update window and three-day deferral | To do |
-| Reboot the dish, reset its obstruction map, stow and unstow | To do |
-| Mesh trust, router firmware and country, router reboot | To do |
-| WiFi networks: rename, password, subnet, add, remove | Logic ported |
-| Custom DNS and bypass mode | Logic ported |
-| Router address | To do |
-| Copy debug data | To do |
+| Snow melt, sleep schedule, update window and three-day deferral | Done (Part 5A: narrow `dishGetConfig` + `dishSetConfig` single-field writes with apply flags, read-back proof, omitted-default handling including midnight UTC, UTC↔local sleep conversion with clock-change note, `"Asleep until ..."` status + offline-alert suppression and 15m post-wake overdue alert using saved config without polling; verified against fake Starlink including real app flows, try on real hardware) |
+| Reboot the dish, reset its obstruction map, stow and unstow | To do (Part 5B) |
+| Mesh trust, router firmware and country, router reboot | To do (Part 5B/5C) |
+| WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D) |
+| Custom DNS and bypass mode | Logic ported (Part 5C/5E) |
+| Router address | Left out (Uplook reaches the router through the account) |
+| Copy debug data | To do (Part 5B) |
 
 ## Order
 

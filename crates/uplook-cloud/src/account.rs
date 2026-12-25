@@ -17,6 +17,34 @@ const ATTEMPTS: usize = 3;
 const MOST_LINES: usize = 5;
 /// Maximum allowed device display name length (Unicode characters).
 pub const MAX_DEVICE_NAME_CHARS: usize = 64;
+/// Allowed Starlink software update window start hours (`swupdateRebootHour`).
+pub const UPDATE_WINDOW_HOURS: [u32; 4] = [3, 9, 15, 21];
+
+/// Dish snow melt mode (`SpaceX.API.Device.DishConfig.SnowMeltMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnowMeltMode {
+    Auto,
+    AlwaysOn,
+    AlwaysOff,
+}
+
+impl SnowMeltMode {
+    pub fn as_proto_str(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::AlwaysOn => "ALWAYS_ON",
+            Self::AlwaysOff => "ALWAYS_OFF",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::AlwaysOn => "Always on",
+            Self::AlwaysOff => "Off",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CloudError {
@@ -426,6 +454,121 @@ impl Account {
         self.mint(false)?;
         let mut reply = self.relay_json(&body)?;
         Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
+    }
+
+    /// Read the dish's current configuration (`dishGetConfig`). Approved only when the
+    /// user opens Dish settings and once after a dish settings change.
+    pub fn dish_config(&mut self, dish: &str) -> Result<Value, CloudError> {
+        let mut reply =
+            self.signed_in(|account| retry_unreachable(|| account.relay(dish, "dishGetConfig")))?;
+        Ok(reply["dishGetConfig"]["dishConfig"].take())
+    }
+
+    /// Set the dish's snow melt mode via `dishSetConfig`. Sends only `snowMeltMode` and
+    /// `applySnowMeltMode: true`. Sent at most once (never retried automatically).
+    pub fn set_snow_melt_mode(
+        &mut self,
+        dish: &str,
+        mode: SnowMeltMode,
+    ) -> Result<Value, CloudError> {
+        let body = json!({
+            "targetId": dish,
+            "dishSetConfig": {
+                "dishConfig": {
+                    "snowMeltMode": mode.as_proto_str(),
+                    "applySnowMeltMode": true,
+                }
+            }
+        });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishSetConfig"]["updatedDishConfig"].take())
+    }
+
+    /// Change one or more sleep schedule fields via `dishSetConfig`. Sends only the
+    /// fields being changed with their `apply*` flags. Validates start (0..=1439 UTC
+    /// minutes) and duration (1..=1440 minutes). Sent at most once (never retried).
+    pub fn set_sleep_schedule_changes(
+        &mut self,
+        dish: &str,
+        enabled: Option<bool>,
+        start_utc_minutes: Option<u32>,
+        duration_minutes: Option<u32>,
+    ) -> Result<Value, CloudError> {
+        if enabled.is_none() && start_utc_minutes.is_none() && duration_minutes.is_none() {
+            return Err(CloudError::Unreadable("no sleep schedule field to change"));
+        }
+        let mut cfg = serde_json::Map::new();
+        if let Some(on) = enabled {
+            cfg.insert("powerSaveMode".into(), json!(on));
+            cfg.insert("applyPowerSaveMode".into(), json!(true));
+        }
+        if let Some(start) = start_utc_minutes {
+            if start >= 1440 {
+                return Err(CloudError::Unreadable(
+                    "sleep start must be 0..=1439 UTC minutes",
+                ));
+            }
+            cfg.insert("powerSaveStartMinutes".into(), json!(start));
+            cfg.insert("applyPowerSaveStartMinutes".into(), json!(true));
+        }
+        if let Some(duration) = duration_minutes {
+            if !(1..=1440).contains(&duration) {
+                return Err(CloudError::Unreadable(
+                    "sleep duration must be 1..=1440 minutes",
+                ));
+            }
+            cfg.insert("powerSaveDurationMinutes".into(), json!(duration));
+            cfg.insert("applyPowerSaveDurationMinutes".into(), json!(true));
+        }
+        let body = json!({
+            "targetId": dish,
+            "dishSetConfig": {
+                "dishConfig": Value::Object(cfg),
+            }
+        });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishSetConfig"]["updatedDishConfig"].take())
+    }
+
+    /// Set the dish's software update window (`swupdateRebootHour`) via `dishSetConfig`.
+    /// Only values 3, 9, 15, and 21 are accepted. Sent at most once (never retried).
+    pub fn set_update_window(&mut self, dish: &str, hour: u32) -> Result<Value, CloudError> {
+        if !UPDATE_WINDOW_HOURS.contains(&hour) {
+            return Err(CloudError::Unreadable(
+                "update window hour must be 3, 9, 15, or 21",
+            ));
+        }
+        let body = json!({
+            "targetId": dish,
+            "dishSetConfig": {
+                "dishConfig": {
+                    "swupdateRebootHour": hour,
+                    "applySwupdateRebootHour": true,
+                }
+            }
+        });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishSetConfig"]["updatedDishConfig"].take())
+    }
+
+    /// Defer or resume automatic software updates for 3 days via `dishSetConfig`.
+    /// Sends only `swupdateThreeDayDeferralEnabled` and its apply flag. Sent at most once.
+    pub fn set_update_deferral(&mut self, dish: &str, enabled: bool) -> Result<Value, CloudError> {
+        let body = json!({
+            "targetId": dish,
+            "dishSetConfig": {
+                "dishConfig": {
+                    "swupdateThreeDayDeferralEnabled": enabled,
+                    "applySwupdateThreeDayDeferralEnabled": true,
+                }
+            }
+        });
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["dishSetConfig"]["updatedDishConfig"].take())
     }
 
     fn relay(&self, target: &str, request: &str) -> Result<Value, CloudError> {

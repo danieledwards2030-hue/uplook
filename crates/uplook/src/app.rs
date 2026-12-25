@@ -2,6 +2,7 @@ use crate::account::{AccountFeed, Router};
 use crate::activity::Activity;
 use crate::alerts::Alerts;
 use crate::dish;
+use crate::dish_settings_ui::DishSettingsPage;
 use crate::feed::{self, Shared, Source};
 use crate::login::{self, Outcome};
 use crate::look::{
@@ -77,6 +78,7 @@ impl Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subview {
     Dish,
+    DishSettings,
     Plan,
     SpeedTest,
 }
@@ -92,6 +94,7 @@ pub struct App {
     speedtest: SpeedTest,
     plan: Plan,
     settings: Settings,
+    dish_settings: DishSettingsPage,
     alerts: Alerts,
     signing_in: Option<Receiver<Outcome>>,
     account: Option<AccountFeed>,
@@ -140,6 +143,7 @@ impl App {
             speedtest: SpeedTest::default(),
             plan: Plan::default(),
             settings: Settings::new(),
+            dish_settings: DishSettingsPage::default(),
             alerts: Alerts::new(persist_prefs),
             signing_in,
             account,
@@ -391,7 +395,49 @@ impl App {
     }
 
     pub fn open_subview(&mut self, view: Subview, return_to: Page) {
+        if view == Subview::DishSettings {
+            let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
+            let dish_name = self.active_dish_name();
+            self.dish_settings.on_open(dish_id.as_deref(), &dish_name);
+        }
         self.subview = Some((view, return_to));
+    }
+
+    pub fn fake_open_dish_settings(&mut self) {
+        if self.fake_mode {
+            self.open_subview(Subview::DishSettings, Page::Settings);
+        }
+    }
+
+    pub fn fake_dish_settings_loaded(&self) -> bool {
+        self.dish_settings.has_loaded()
+    }
+
+    pub fn fake_dish_settings_busy(&self) -> bool {
+        self.dish_settings.is_busy()
+    }
+
+    pub fn fake_dish_settings_banner(&self) -> Option<String> {
+        self.dish_settings.last_banner_text().map(str::to_owned)
+    }
+
+    pub fn fake_dish_settings_write(&mut self, change: crate::account::DishConfigChange) {
+        if self.fake_mode
+            && let Some(a) = &self.account
+        {
+            self.dish_settings.trigger_fake_write(a, change);
+        }
+    }
+
+    pub fn fake_open_sleep_confirm(&mut self, enabled: bool, start_local: &str, duration_min: u32) {
+        if self.fake_mode {
+            self.dish_settings
+                .open_fake_sleep_confirm(enabled, start_local, duration_min);
+        }
+    }
+
+    pub fn fake_dish_settings_confirm_open(&self) -> bool {
+        self.dish_settings.has_confirm_open()
     }
 
     pub fn show_speedtest_page(&mut self) {
@@ -477,60 +523,113 @@ impl App {
             .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1))
     }
 
-    fn status_summary(&self) -> (egui::Color32, &'static str, String) {
+    fn active_dish_name(&self) -> String {
+        self.account
+            .as_ref()
+            .map(Self::current_dish_name)
+            .unwrap_or_else(|| "Dish".into())
+    }
+
+    fn dish_configs_folder(&self) -> Option<PathBuf> {
+        if self.fake_mode {
+            std::env::var_os("UPLOOK_PREVIEW_STORE_DIR").map(PathBuf::from)
+        } else {
+            uplook_recorder::folder().ok()
+        }
+    }
+
+    fn active_dish_sleep_status(
+        &self,
+    ) -> Option<(uplook_recorder::dish_settings::SleepStatus, bool)> {
+        let folder = self.dish_configs_folder()?;
+        let dish_id = self.account.as_ref().and_then(AccountFeed::dish)?;
+        uplook_recorder::dish_settings::saved_sleep_status(&folder, &dish_id, feed::now_ms())
+    }
+
+    fn status_summary(&self) -> (egui::Color32, String, String) {
         let error = self.shared.read().error.clone();
         let through_starlink = self.account_shown().is_some();
         if self.login_expired {
             return (
                 AMBER,
-                "Login expired",
+                "Login expired".into(),
                 "Your Starlink login expired and background recording has stopped.".into(),
             );
         }
         if let Some(account) = self.account_shown() {
-            let ov = account.overview();
-            if ov.internet_unreachable {
+            let (inet_off, quiet, dish_off, dish_id) = {
+                let ov = account.overview();
+                (
+                    ov.internet_unreachable,
+                    ov.dish_quiet,
+                    ov.dish_unreachable,
+                    ov.dish.clone(),
+                )
+            };
+            if inet_off {
                 return (
                     AMBER,
-                    "Can't reach Starlink",
+                    "Can't reach Starlink".into(),
                     "This computer cannot reach Starlink — check your internet connection.".into(),
                 );
             }
-            if ov.dish_quiet {
+            if (quiet || dish_off)
+                && let Some(folder) = self.dish_configs_folder()
+                && let Some(id) = dish_id.as_deref()
+                && let Some((
+                    uplook_recorder::dish_settings::SleepStatus::Asleep {
+                        wake_local_label, ..
+                    },
+                    is_stale,
+                )) =
+                    uplook_recorder::dish_settings::saved_sleep_status(&folder, id, feed::now_ms())
+            {
+                let mut detail =
+                    format!("Your dish is asleep on schedule until {wake_local_label}.");
+                if is_stale {
+                    detail.push_str(" (Saved sleep schedule may be out of date.)");
+                }
+                return (AMBER, format!("Asleep until {wake_local_label}"), detail);
+            }
+            if quiet {
                 return (
                     AMBER,
-                    "Off or not reporting",
+                    "Off or not reporting".into(),
                     "This dish has not reported in over an hour (switched off or quiet).".into(),
                 );
             }
-            if ov.dish_unreachable {
+            if dish_off {
                 return (
                     CRITICAL,
-                    "Dish offline",
+                    "Dish offline".into(),
                     "Your dish failed three consecutive checks through Starlink.".into(),
                 );
             }
         }
         match self.source {
-            _ if through_starlink => (GOOD, "Connected", "Connected via Starlink account.".into()),
+            _ if through_starlink => (
+                GOOD,
+                "Connected".into(),
+                "Connected via Starlink account.".into(),
+            ),
             Source::Demo => (
                 AMBER,
-                "Sample data",
+                "Sample data".into(),
                 "Showing bundled sample data. Sign in to see your own dish.".into(),
             ),
             Source::Dish if error.is_none() => (
                 GOOD,
-                "Local dish",
+                "Local dish".into(),
                 "Reading directly from your dish on your home network.".into(),
             ),
             Source::Dish if self.account.is_some() => (
                 AMBER,
-                "Dish unreachable locally",
+                "Dish unreachable locally".into(),
                 error.unwrap_or_else(|| "Could not reach dish locally.".into()),
             ),
             Source::Dish => (
                 CRITICAL,
-                "Dish unreachable",
+                "Dish unreachable".into(),
                 error.unwrap_or_else(|| "Could not reach dish locally.".into()),
             ),
         }
@@ -658,7 +757,7 @@ impl App {
                             }
 
                             self.alerts.bell_button(ui, feed::now_ms());
-                            status_text(ui, dot_color, status_label).on_hover_text(&status_hover);
+                            status_text(ui, dot_color, &status_label).on_hover_text(&status_hover);
                             self.dish_area(ui);
                         });
                     });
@@ -690,7 +789,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         self.dish_area(ui);
-                        status_text(ui, dot_color, status_label).on_hover_text(&status_hover);
+                        status_text(ui, dot_color, &status_label).on_hover_text(&status_hover);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.signing_in.is_some() {
                                 ui.spinner();
@@ -893,20 +992,56 @@ impl App {
         ui.add_space(10.0);
         match view {
             Subview::Dish => {
+                let mut open_settings = false;
                 if self.login_expired {
                     self.expired_banner_inline(ui);
                     ui.add_space(10.0);
                     ui.scope(|ui| {
                         ui.set_opacity(0.6);
-                        dish::show(ui, shown);
+                        open_settings = dish::show(ui, shown);
                     });
                 } else {
                     if self.account.is_none() && self.source == Source::Demo {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
-                    dish::show(ui, shown);
+                    open_settings = dish::show(ui, shown);
                 }
+                if open_settings {
+                    self.open_subview(Subview::DishSettings, Page::Home);
+                }
+            }
+            Subview::DishSettings => {
+                let (dish_id, dish_name, dish_off_reason) = if let Some(account) = &self.account {
+                    let ov = account.overview();
+                    let off = if ov.internet_unreachable {
+                        Some("this computer cannot reach Starlink right now.")
+                    } else if ov.dish_quiet {
+                        Some("this dish is off or has not reported in over an hour.")
+                    } else if ov.dish_unreachable {
+                        Some("this dish is offline right now.")
+                    } else {
+                        None
+                    };
+                    let dish_name = ov
+                        .dish_names
+                        .get(ov.chosen)
+                        .and_then(|n| n.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                    (ov.dish.clone(), dish_name, off)
+                } else {
+                    (None, "Dish".into(), Some("not signed in to Starlink."))
+                };
+                self.dish_settings.show(
+                    ui,
+                    self.account.is_some(),
+                    self.login_expired,
+                    dish_id.as_deref(),
+                    &dish_name,
+                    dish_off_reason,
+                    self.account.as_ref(),
+                );
             }
             Subview::Plan => self.plan_page(ui),
             Subview::SpeedTest => self.speedtest_page(ui),
@@ -1092,7 +1227,15 @@ impl eframe::App for App {
             (String::new(), None, None, key, false, false, false, false)
         };
         let router_id = (!router_id.is_empty()).then_some(router_id);
-        let dish_unreachable: Option<bool> = if self.login_expired {
+        let asleep_or_grace = matches!(
+            self.active_dish_sleep_status(),
+            Some((
+                uplook_recorder::dish_settings::SleepStatus::Asleep { .. }
+                    | uplook_recorder::dish_settings::SleepStatus::WakeGrace { .. },
+                _
+            ))
+        );
+        let dish_unreachable: Option<bool> = if self.login_expired || asleep_or_grace {
             None
         } else if self.source == Source::Dish && self.account_shown().is_none() {
             Some(self.shared.read().error.is_some())
@@ -1246,6 +1389,10 @@ impl eframe::App for App {
                                     SettingsAction::None => {}
                                     SettingsAction::OpenPlan => {
                                         pending_subview = Some((Subview::Plan, Page::Settings));
+                                    }
+                                    SettingsAction::OpenDishSettings => {
+                                        pending_subview =
+                                            Some((Subview::DishSettings, Page::Settings));
                                     }
                                     SettingsAction::SignOutConfirmed => pending_sign_out = true,
                                 }

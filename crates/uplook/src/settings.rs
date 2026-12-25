@@ -17,6 +17,7 @@ use uplook_recorder::{Report, Store, autostart};
 pub enum SettingsAction {
     None,
     OpenPlan,
+    OpenDishSettings,
     SignOutConfirmed,
 }
 
@@ -126,6 +127,24 @@ impl Settings {
                         .size(13.0),
                     );
                 }
+            });
+
+            ui.add_space(12.0);
+
+            // Dish settings (Part 5A)
+            card(ui, "Dish settings", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Snow melt, sleep schedule, and software update window for the active dish.",
+                        )
+                        .color(MUTED)
+                        .size(13.0),
+                    );
+                    if outlined_button(ui, "Dish settings").clicked() {
+                        action = SettingsAction::OpenDishSettings;
+                    }
+                });
             });
 
             ui.add_space(12.0);

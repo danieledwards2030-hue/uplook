@@ -2,8 +2,8 @@
 
 use crate::app::Shown;
 use crate::look::{
-    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, TEXT, card, card_header, duration,
-    fact, status_text,
+    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, TEXT, card_header, duration, fact,
+    status_text,
 };
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, RichText, Sense, Shape, Stroke, epaint::PathShape,
@@ -11,11 +11,12 @@ use eframe::egui::{
 use serde_json::Value;
 use uplook_core::alignment::{Alignment, alignment};
 
-pub fn show(ui: &mut egui::Ui, shown: &Shown) {
+pub fn show(ui: &mut egui::Ui, shown: &Shown) -> bool {
+    let mut open_settings = false;
     let status = &shown.status;
     if !status.is_object() {
         ui.label(RichText::new("Your dish has not reported yet.").color(MUTED));
-        return;
+        return false;
     }
     let aim_data = alignment(status);
     let (badge_color, badge_text, verdict) = if !aim_data.is_valid {
@@ -48,43 +49,53 @@ pub fn show(ui: &mut egui::Ui, shown: &Shown) {
             |ui| aim(ui, &aim_data, status, badge_color, verdict),
         );
         ui.add_space(12.0);
-        card(ui, "Terminal", |ui| {
-            let info = &status["deviceInfo"];
-            let gps = &status["gpsStats"];
-            let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
-            let (fix, fix_color) = if gps["gpsValid"] == true {
-                let seen = uplook_cloud::number(&gps["gpsSats"]).unwrap_or(0.0);
-                (format!("locked, {seen} satellites"), GOOD)
-            } else {
-                ("no fix".into(), AMBER)
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("Firmware").color(MUTED).size(12.5));
-                    ui.label(
-                        RichText::new(owned(&info["softwareVersion"]))
-                            .color(TEXT)
-                            .size(12.5),
-                    );
+        card_header(
+            ui,
+            "Terminal",
+            |ui| {
+                if crate::look::outlined_button(ui, "Dish settings").clicked() {
+                    open_settings = true;
+                }
+            },
+            |ui| {
+                let info = &status["deviceInfo"];
+                let gps = &status["gpsStats"];
+                let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
+                let (fix, fix_color) = if gps["gpsValid"] == true {
+                    let seen = uplook_cloud::number(&gps["gpsSats"]).unwrap_or(0.0);
+                    (format!("locked, {seen} satellites"), GOOD)
+                } else {
+                    ("no fix".into(), AMBER)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new("Firmware").color(MUTED).size(12.5));
+                        ui.label(
+                            RichText::new(owned(&info["softwareVersion"]))
+                                .color(TEXT)
+                                .size(12.5),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(RichText::new("GPS").color(MUTED).size(12.5));
+                        ui.label(RichText::new(fix).color(fix_color).size(12.5));
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("GPS").color(MUTED).size(12.5));
-                    ui.label(RichText::new(fix).color(fix_color).size(12.5));
-                });
-            });
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
-                .id_salt("dish_terminal_details")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    terminal(ui, status);
-                });
-        });
+                ui.add_space(8.0);
+                egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+                    .id_salt("dish_terminal_details")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        terminal(ui, status);
+                    });
+            },
+        );
     });
+    open_settings
 }
 
 fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdict: &str) {

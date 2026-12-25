@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 pub use uplook_cloud::DeviceWriteOutcome;
 use uplook_cloud::{
     Account, CloudError, Device, DeviceKind, DeviceWriteRequest, LOCK_TIMEOUT, Read,
-    SavedRouterConfigs, ServiceLine, Session, WriteHooks, execute_device_write, main_router,
-    number,
+    SavedRouterConfigs, ServiceLine, Session, SnowMeltMode, WriteHooks, execute_device_write,
+    main_router, number,
 };
 use uplook_core::client_rates::usage_key;
 use uplook_core::host_identity::client_is_host;
 use uplook_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
 };
+use uplook_recorder::dish_settings::{DishConfigState, parse_dish_config, save_dish_config};
 use uplook_recorder::{SkySnapshot, Store, Usage, is_device};
 
 /// The cadence the user asked for, and the dish's own over a local network. Each asks
@@ -170,6 +171,60 @@ pub struct PauseSafety {
     pub allow_missing: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DishConfigChange {
+    SnowMelt(SnowMeltMode),
+    SleepSchedule {
+        enabled: Option<bool>,
+        start_utc_minutes: Option<u32>,
+        duration_minutes: Option<u32>,
+    },
+    UpdateWindow(u32),
+    UpdateDeferral(bool),
+}
+
+#[derive(Debug, Clone)]
+pub enum DishConfigReadOutcome {
+    Loaded {
+        dish_id: String,
+        config: DishConfigState,
+        read_ms: f64,
+    },
+    DishSwitched,
+    SignedOut,
+    Failed {
+        dish_id: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum DishConfigWriteOutcome {
+    Saved {
+        dish_id: String,
+        config: DishConfigState,
+        read_ms: f64,
+    },
+    NoEffect {
+        dish_id: String,
+        config: DishConfigState,
+        read_ms: f64,
+        message: String,
+    },
+    Unconfirmed {
+        dish_id: String,
+        read_back: Option<DishConfigState>,
+        read_ms: Option<f64>,
+        message: String,
+    },
+    Refused {
+        dish_id: String,
+        message: String,
+    },
+    DishSwitched,
+    SignedOut,
+}
+
 enum WorkerMsg {
     Load(Load),
     StartSpeedTest {
@@ -206,6 +261,15 @@ enum WorkerMsg {
         folder: PathBuf,
         devices: Vec<uplook_recorder::rules::RulePausedDevice>,
         reply: Sender<uplook_recorder::rules::ReleaseBatchResult>,
+    },
+    ReadDishConfig {
+        dish_id: String,
+        reply: Sender<DishConfigReadOutcome>,
+    },
+    WriteDishConfig {
+        dish_id: String,
+        change: DishConfigChange,
+        reply: Sender<DishConfigWriteOutcome>,
     },
 }
 
@@ -392,6 +456,26 @@ impl AccountFeed {
         let _ = self.load.send(WorkerMsg::ReleaseRuleDevices {
             folder,
             devices,
+            reply,
+        });
+    }
+
+    /// Read `dishGetConfig` once when Dish settings opens (user-initiated only).
+    pub fn read_dish_config(&self, dish_id: String, reply: Sender<DishConfigReadOutcome>) {
+        let _ = self.load.send(WorkerMsg::ReadDishConfig { dish_id, reply });
+    }
+
+    /// Apply one narrow dish settings change (`dishSetConfig`, sent at most once) and
+    /// read `dishGetConfig` back once to verify.
+    pub fn write_dish_config(
+        &self,
+        dish_id: String,
+        change: DishConfigChange,
+        reply: Sender<DishConfigWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::WriteDishConfig {
+            dish_id,
+            change,
             reply,
         });
     }
@@ -671,7 +755,184 @@ impl Worker {
                     let _ = reply.send(out);
                     wake();
                 }
+                WorkerMsg::ReadDishConfig { dish_id, reply } => {
+                    let out = self.run_read_dish_config(dish_id);
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::WriteDishConfig {
+                    dish_id,
+                    change,
+                    reply,
+                } => {
+                    let out = self.run_write_dish_config(dish_id, change);
+                    let _ = reply.send(out);
+                    wake();
+                }
             }
+        }
+    }
+
+    fn save_dish_config_cache(&self, dish_id: &str, cfg: &DishConfigState, read_ms: f64) {
+        if let Some(folder) = self.saved_configs.folder() {
+            let _ = save_dish_config(folder, dish_id, cfg, read_ms);
+        }
+    }
+
+    fn run_read_dish_config(&mut self, dish_id: String) -> DishConfigReadOutcome {
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return DishConfigReadOutcome::DishSwitched;
+        }
+        match self.account.dish_config(&dish_id) {
+            Ok(raw) => match parse_dish_config(&raw) {
+                Some(config) => {
+                    let read_ms = now_ms();
+                    self.save_dish_config_cache(&dish_id, &config, read_ms);
+                    DishConfigReadOutcome::Loaded {
+                        dish_id,
+                        config,
+                        read_ms,
+                    }
+                }
+                None => DishConfigReadOutcome::Failed {
+                    dish_id,
+                    message: "The dish returned an unreadable configuration.".into(),
+                },
+            },
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                DishConfigReadOutcome::SignedOut
+            }
+            Err(err) => DishConfigReadOutcome::Failed {
+                dish_id,
+                message: self.describe(&err),
+            },
+        }
+    }
+
+    fn run_write_dish_config(
+        &mut self,
+        dish_id: String,
+        change: DishConfigChange,
+    ) -> DishConfigWriteOutcome {
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return DishConfigWriteOutcome::DishSwitched;
+        }
+        let write_result = match &change {
+            DishConfigChange::SnowMelt(mode) => self.account.set_snow_melt_mode(&dish_id, *mode),
+            DishConfigChange::SleepSchedule {
+                enabled,
+                start_utc_minutes,
+                duration_minutes,
+            } => self.account.set_sleep_schedule_changes(
+                &dish_id,
+                *enabled,
+                *start_utc_minutes,
+                *duration_minutes,
+            ),
+            DishConfigChange::UpdateWindow(hour) => self.account.set_update_window(&dish_id, *hour),
+            DishConfigChange::UpdateDeferral(enabled) => {
+                self.account.set_update_deferral(&dish_id, *enabled)
+            }
+        };
+        let write_err = match write_result {
+            Ok(_) => None,
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                return DishConfigWriteOutcome::SignedOut;
+            }
+            Err(CloudError::Device(err)) if !matches!(err.http_status, Some(502..=504)) => {
+                let msg = err.to_string().replace(&dish_id, "this dish");
+                return DishConfigWriteOutcome::Refused {
+                    dish_id,
+                    message: format!("Your dish refused this change: {msg}"),
+                };
+            }
+            Err(err) => Some(err),
+        };
+
+        // Never resend the write. Always do the single approved read-back once to verify.
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return DishConfigWriteOutcome::DishSwitched;
+        }
+        let read_back = self.account.dish_config(&dish_id);
+        match (write_err, read_back) {
+            (None, Ok(raw)) => {
+                let Some(config) = parse_dish_config(&raw) else {
+                    return DishConfigWriteOutcome::Unconfirmed {
+                        dish_id,
+                        read_back: None,
+                        read_ms: None,
+                        message:
+                            "Uplook couldn't confirm this — the read-back reply was unreadable."
+                                .into(),
+                    };
+                };
+                let read_ms = now_ms();
+                self.save_dish_config_cache(&dish_id, &config, read_ms);
+                if verify_dish_change(&change, &config) {
+                    DishConfigWriteOutcome::Saved {
+                        dish_id,
+                        config,
+                        read_ms,
+                    }
+                } else {
+                    DishConfigWriteOutcome::NoEffect {
+                        dish_id,
+                        config,
+                        read_ms,
+                        message:
+                            "The dish accepted the request, but the read-back did not show the new value."
+                                .into(),
+                    }
+                }
+            }
+            (None, Err(CloudError::SignedOut)) | (Some(_), Err(CloudError::SignedOut)) => {
+                lock(&self.overview).signed_out = true;
+                DishConfigWriteOutcome::SignedOut
+            }
+            (None, Err(err)) => DishConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                read_back: None,
+                read_ms: None,
+                message: format!(
+                    "Uplook couldn't confirm this — the dish accepted the change, but reading it back failed: {}.",
+                    self.describe(&err)
+                ),
+            },
+            (Some(err), Ok(raw)) => {
+                let parsed = parse_dish_config(&raw);
+                let read_ms = parsed.as_ref().map(|_| now_ms());
+                if let (Some(cfg), Some(ms)) = (&parsed, read_ms) {
+                    self.save_dish_config_cache(&dish_id, cfg, ms);
+                }
+                let finding = match &parsed {
+                    Some(cfg) if verify_dish_change(&change, cfg) => {
+                        "Read-back shows the new value."
+                    }
+                    Some(_) => "Read-back still shows the previous value.",
+                    None => "The read-back reply was unreadable.",
+                };
+                DishConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    read_back: parsed,
+                    read_ms,
+                    message: format!(
+                        "Uplook couldn't confirm this ({}). {finding}",
+                        self.describe(&err)
+                    ),
+                }
+            }
+            (Some(write_e), Err(read_e)) => DishConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                read_back: None,
+                read_ms: None,
+                message: format!(
+                    "Uplook couldn't confirm this ({}). Reading it back also failed: {}.",
+                    self.describe(&write_e),
+                    self.describe(&read_e)
+                ),
+            },
         }
     }
 
@@ -1154,5 +1415,24 @@ impl Worker {
             self.router.events = decode_wifi_history_events(&history).ok();
         }
         Ok(())
+    }
+}
+
+pub fn verify_dish_change(change: &DishConfigChange, actual: &DishConfigState) -> bool {
+    match change {
+        DishConfigChange::SnowMelt(mode) => actual.snow_melt() == *mode,
+        DishConfigChange::SleepSchedule {
+            enabled,
+            start_utc_minutes,
+            duration_minutes,
+        } => {
+            enabled.is_none_or(|e| actual.power_save_mode == e)
+                && start_utc_minutes.is_none_or(|s| actual.power_save_start_minutes == s)
+                && duration_minutes.is_none_or(|d| actual.power_save_duration_minutes == d)
+        }
+        DishConfigChange::UpdateWindow(hour) => actual.swupdate_reboot_hour == *hour,
+        DishConfigChange::UpdateDeferral(enabled) => {
+            actual.swupdate_three_day_deferral_enabled == *enabled
+        }
     }
 }

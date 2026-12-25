@@ -8,8 +8,8 @@ pub mod signin;
 pub mod vault;
 
 pub use account::{
-    Account, CloudError, Device, DeviceKind, MAX_DEVICE_NAME_CHARS, Read, ServiceLine, main_router,
-    number, router_config_is_complete,
+    Account, CloudError, Device, DeviceKind, MAX_DEVICE_NAME_CHARS, Read, ServiceLine,
+    SnowMeltMode, UPDATE_WINDOW_HOURS, main_router, number, router_config_is_complete,
 };
 pub use router_write::{
     DeviceWriteOutcome, DeviceWriteRequest, LOCK_FILE, LOCK_TIMEOUT, LockError, RouterWriteGuard,

@@ -9,6 +9,7 @@ mod charts;
 mod device_prefs;
 mod devices;
 mod dish;
+mod dish_settings_ui;
 mod events;
 mod feed;
 mod login;

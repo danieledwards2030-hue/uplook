@@ -283,6 +283,81 @@ def encode_wifi_set_config_response(client_configs: list) -> bytes:
     return f_bytes(3001, f_bytes(1, wc))
 
 
+def default_dish_config() -> dict:
+    return {
+        "snowMeltMode": 0,  # 0=AUTO, 1=ALWAYS_ON, 2=ALWAYS_OFF
+        "powerSaveStartMinutes": 0,  # 0 = midnight UTC (omitted on wire)
+        "powerSaveDurationMinutes": 420,  # 7 hours
+        "powerSaveMode": False,
+        "swupdateThreeDayDeferralEnabled": False,
+        "swupdateRebootHour": 3,
+    }
+
+
+def encode_dish_config(cfg: dict) -> bytes:
+    """Encode DishConfig matching proto3 wire rules: omit 0 and False defaults."""
+    out = b""
+    if cfg.get("snowMeltMode", 0):
+        out += f_varint(1, int(cfg["snowMeltMode"]))
+    if cfg.get("powerSaveStartMinutes", 0):
+        out += f_varint(4, int(cfg["powerSaveStartMinutes"]))
+    if cfg.get("powerSaveDurationMinutes", 0):
+        out += f_varint(5, int(cfg["powerSaveDurationMinutes"]))
+    if cfg.get("powerSaveMode", False):
+        out += f_bool(6, True)
+    if cfg.get("swupdateThreeDayDeferralEnabled", False):
+        out += f_bool(7, True)
+    if cfg.get("swupdateRebootHour", 0):
+        out += f_varint(9, int(cfg["swupdateRebootHour"]))
+    return out
+
+
+def encode_dish_get_config_response(cfg: dict) -> bytes:
+    return f_bytes(2011, f_bytes(1, encode_dish_config(cfg)))
+
+
+def encode_dish_set_config_response(cfg: dict) -> bytes:
+    return f_bytes(2010, f_bytes(1, encode_dish_config(cfg)))
+
+
+def decode_dish_set_config(payload: bytes) -> dict:
+    """Decode DishSetConfigRequest preserving exact field presence on the wire."""
+    sent = {}
+    for f, wt, v in iter_proto_fields(payload):
+        if f == 1 and wt == 2:  # dish_config
+            for cf, cwt, cv in iter_proto_fields(v):
+                if cwt != 0:
+                    continue
+                name = {
+                    1: "snowMeltMode",
+                    2: "locationRequestMode",
+                    3: "levelDishMode",
+                    4: "powerSaveStartMinutes",
+                    5: "powerSaveDurationMinutes",
+                    6: "powerSaveMode",
+                    7: "swupdateThreeDayDeferralEnabled",
+                    8: "assetClass",
+                    9: "swupdateRebootHour",
+                    1001: "applySnowMeltMode",
+                    2001: "applyLocationRequestMode",
+                    3001: "applyLevelDishMode",
+                    4001: "applyPowerSaveStartMinutes",
+                    5001: "applyPowerSaveDurationMinutes",
+                    6001: "applyPowerSaveMode",
+                    7001: "applySwupdateThreeDayDeferralEnabled",
+                    8001: "applyAssetClass",
+                    9001: "applySwupdateRebootHour",
+                }.get(cf, f"field_{cf}")
+                if name.startswith("apply") or name in (
+                    "powerSaveMode",
+                    "swupdateThreeDayDeferralEnabled",
+                ):
+                    sent[name] = bool(cv)
+                else:
+                    sent[name] = int(cv)
+    return sent
+
+
 def grpc_frame(payload: bytes, status: int = 0, message: str = "") -> bytes:
     frames = b""
     if status == 0:
@@ -531,6 +606,14 @@ class State:
         self.fail_readback_after_write = False
         self.short_list_step = 0
         self.hide_block_cids = set()
+        self.dish_get_config_calls = 0
+        self.dish_set_config_calls = 0
+        self.dish_write_history = []
+        self.dish_config_mode = "normal"
+        self.dish_configs = {
+            DISH_ID: default_dish_config(),
+            DISH_ID_2: default_dish_config(),
+        }
         # Initial router clientConfigs with multiple devices, schedules, and groups.
         self.client_configs = [
             {
@@ -614,6 +697,11 @@ class State:
                 "routerSetConfig": self.router_set_config_calls,
                 "writeHistory": self.write_history,
                 "clientConfigs": self.client_configs,
+                "dishGetConfig": self.dish_get_config_calls,
+                "dishSetConfig": self.dish_set_config_calls,
+                "dishWriteHistory": self.dish_write_history,
+                "dishConfigs": self.dish_configs,
+                "dishConfigMode": self.dish_config_mode,
             }
 
 
@@ -702,6 +790,27 @@ def make_handler(state: State):
                         else:
                             state.hide_block_cids.discard(cid)
                     self.send_json({"ok": True, "clientId": cid, "hideBlock": hide})
+                    return
+                self.send_response(400)
+                self.end_headers()
+                return
+            if self.path.startswith("/__dish_cfg_mode/"):
+                mode = self.path.removeprefix("/__dish_cfg_mode/").strip()
+                with state.lock:
+                    state.dish_config_mode = mode
+                self.send_json({"ok": True, "dishConfigMode": mode})
+                return
+            if self.path.startswith("/__set_dish_cfg/"):
+                parts = self.path.removeprefix("/__set_dish_cfg/").strip().split("/")
+                if len(parts) == 3:
+                    dish, field, raw_val = parts
+                    with state.lock:
+                        cfg = state.dish_configs.setdefault(dish, default_dish_config())
+                        if field in ("powerSaveMode", "swupdateThreeDayDeferralEnabled"):
+                            cfg[field] = raw_val in ("1", "true", "True")
+                        else:
+                            cfg[field] = int(raw_val)
+                    self.send_json({"ok": True, "dish": dish, "field": field, "value": raw_val})
                     return
                 self.send_response(400)
                 self.end_headers()
@@ -947,6 +1056,49 @@ def make_handler(state: State):
                 return grpc_frame(encode_dish_history(sc, polls, st.base_gps_ns))
             if op == 2008:  # dishGetObstructionMap
                 return grpc_frame(encode_obstruction_map())
+            if op == 2011:  # dishGetConfig
+                with st.lock:
+                    st.dish_get_config_calls += 1
+                    mode = st.dish_config_mode
+                    if mode == "offline" or st.is_dish_refusing():
+                        return grpc_frame(b"", status=14, message="dish unreachable")
+                    if mode == "read-fail":
+                        return grpc_frame(b"", status=13, message="config read failed")
+                    cfg = dict(st.dish_configs.setdefault(target, default_dish_config()))
+                return grpc_frame(encode_dish_get_config_response(cfg))
+            if op == 2010:  # dishSetConfig
+                sent = decode_dish_set_config(op_payload)
+                with st.lock:
+                    st.dish_set_config_calls += 1
+                    st.dish_write_history.append({"target": target, "sent": dict(sent)})
+                    mode = st.dish_config_mode
+                    if mode == "offline" or st.is_dish_refusing():
+                        return grpc_frame(b"", status=14, message="dish unreachable")
+                    if mode == "refused":
+                        return grpc_frame(b"", status=7, message="permission denied")
+                    cfg = st.dish_configs.setdefault(target, default_dish_config())
+                    apply_change = mode not in ("no-effect", "lost-not-applied", "http-504-not-applied")
+                    if apply_change:
+                        if sent.get("applySnowMeltMode"):
+                            cfg["snowMeltMode"] = sent.get("snowMeltMode", 0)
+                        if sent.get("applyPowerSaveMode"):
+                            cfg["powerSaveMode"] = sent.get("powerSaveMode", False)
+                        if sent.get("applyPowerSaveStartMinutes"):
+                            cfg["powerSaveStartMinutes"] = sent.get("powerSaveStartMinutes", 0)
+                        if sent.get("applyPowerSaveDurationMinutes"):
+                            cfg["powerSaveDurationMinutes"] = sent.get("powerSaveDurationMinutes", 0)
+                        if sent.get("applySwupdateRebootHour"):
+                            cfg["swupdateRebootHour"] = sent.get("swupdateRebootHour", 0)
+                        if sent.get("applySwupdateThreeDayDeferralEnabled"):
+                            cfg["swupdateThreeDayDeferralEnabled"] = sent.get(
+                                "swupdateThreeDayDeferralEnabled", False
+                            )
+                    updated = dict(cfg)
+                    if mode in ("lost-applied", "lost-not-applied"):
+                        return None
+                    if mode in ("http-504-applied", "http-504-not-applied"):
+                        return ("HTTP", 504, b"gateway timeout")
+                return grpc_frame(encode_dish_set_config_response(updated))
             if op == 3002:  # wifiGetClients
                 with st.lock:
                     st.router_clients_calls += 1

@@ -1,5 +1,5 @@
 use crate::store::Store;
-use crate::{autostart, notify, now_ms, rules, usage};
+use crate::{autostart, dish_settings, notify, now_ms, rules, usage};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -233,6 +233,26 @@ fn read(
     let mut dishes = account.devices()?;
     for device in dishes.iter().filter(|d| d.kind == DeviceKind::Dish) {
         rules::note_dish_reported(folder, &device.id, device.reported_ms);
+        if let Some(entry) = dish_settings::load_dish_config(folder, &device.id)
+            && dish_settings::sleep_wake_overdue(&entry.config, device.reported_ms, now)
+        {
+            let day_key = (now / 86_400_000.0).floor() as i64;
+            let notice_key = format!("sleep-wake-overdue-{}-{day_key}", device.id);
+            if store.noted(&notice_key).ok().flatten().is_none() {
+                let _ = store.note(&notice_key, "1");
+                let stale_note = if entry.is_stale(now) {
+                    " (Saved sleep schedule may be out of date.)"
+                } else {
+                    ""
+                };
+                notify::rule_notice(
+                    "Dish did not return after sleep",
+                    &format!(
+                        "Your dish has not reported 15 minutes after its scheduled wake time.{stale_note}"
+                    ),
+                );
+            }
+        }
     }
     dishes.retain(|device| {
         device.kind == DeviceKind::Dish && now - device.reported_ms < REPORTED_WITHIN_MS
@@ -260,7 +280,7 @@ fn read_dish(
     let history = account.read(dish, Read::DishHistory);
     // One that has not answered since the recorder started may be switched off for good.
     if let (Err(CloudError::Device(_)), Some(kit)) = (&history, held.get_mut(dish)) {
-        notify_answered(store, dish, kit, false);
+        notify_answered(store, folder, dish, kit, false);
     }
     let history = history?;
     let now = now_ms();
@@ -285,7 +305,7 @@ fn read_dish(
         RouterReadings::default(),
     );
     let events = decode_outage_events(&history).unwrap_or_default();
-    notify_answered(store, dish, kit, true);
+    notify_answered(store, folder, dish, kit, true);
     notify_outages(store, dish, kit, &events, now);
     // Every minute that gained a sample, counted whole.
     let from = fresh.first().map_or(f64::MAX, |first| {
@@ -391,9 +411,22 @@ fn notify_dish_status(store: &Store, dish: &str, kit: &mut Kit, status: &Value, 
 }
 
 /// Counts reads the dish left unanswered in a row, and tells when it has gone or is back.
-fn notify_answered(store: &Store, dish: &str, kit: &mut Kit, answered: bool) {
+/// Suppresses offline alerts while the dish is scheduled asleep or within 15 minutes of waking.
+fn notify_answered(store: &Store, folder: &Path, dish: &str, kit: &mut Kit, answered: bool) {
     kit.unanswered = if answered { 0 } else { kit.unanswered + 1 };
     let now = now_ms();
+    if !answered
+        && matches!(
+            dish_settings::saved_sleep_status(folder, dish, now),
+            Some((
+                dish_settings::SleepStatus::Asleep { .. }
+                    | dish_settings::SleepStatus::WakeGrace { .. },
+                _
+            ))
+        )
+    {
+        return;
+    }
     let silent = kit.unanswered >= SILENT_AFTER;
     let system = SystemReading {
         alerts: AlertFlags::from_iter([(DISH_UNREACHABLE.to_owned(), silent)]),

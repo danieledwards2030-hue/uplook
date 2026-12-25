@@ -20,6 +20,13 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   Only around a pause/unpause or rename made by the user or by a rule the user created:
   one `wifiGetConfig` immediately before the write (to keep every other device's settings
   unchanged), and one `wifiGetConfig` read-back immediately after to confirm.
+  Only when the user opens or changes Dish settings (never by the background recorder,
+  no polling): one `dishGetConfig` when the Dish settings page opens, one `dishGetConfig`
+  after a dish settings change, and the single narrow `dishSetConfig` write for that click.
+  Only when the user opens or changes Router settings (never by the background recorder,
+  no polling): one `wifiGetConfig` when the Router settings page opens, one immediately
+  before a router settings change, one after it, and the single narrow write for that click
+  (never retried automatically).
 - Never let two recorders run against the same kit.
 
 ## The Starlink account
@@ -28,8 +35,10 @@ Called dishylink-rs before; that name stays only where old data is carried over.
 - On disk it lives only in `uplook-cloud`'s `Vault`, encrypted. Every process refreshes it
   through there, one at a time, because Starlink may replace it on any refresh.
 - `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
-  user has asked for, and the narrow `router_config`, `set_device_paused`, and
-  `rename_device` requests. Do not add a general "send any request".
+  user has asked for, `dish_config` (`dishGetConfig`), `router_config` (`wifiGetConfig`),
+  and the narrow `set_device_paused`, `rename_device`, `set_snow_melt_mode`,
+  `set_sleep_schedule_changes`, `set_update_window`, and `set_update_deferral` requests.
+  Do not add a general "send any request".
 
 ## Checking work
 - No unit-test suite, by decision. `validator/` compares the Rust code with the

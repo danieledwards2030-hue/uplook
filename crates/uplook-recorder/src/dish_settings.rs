@@ -1,0 +1,315 @@
+//! Dish configuration parsing, UTC↔local sleep schedule conversion, saved config cache
+//! (used by the background recorder without adding any periodic request), and sleep-window
+//! suppression for offline alerts.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use uplook_cloud::{SnowMeltMode, write_private_json};
+
+pub const DISH_CONFIGS_FILE: &str = "dish-configs.json";
+/// After a scheduled wake time, wait this long before alerting that the dish is offline.
+pub const WAKE_GRACE_MS: f64 = 15.0 * 60_000.0;
+pub const WAKE_GRACE_MINUTES: u32 = 15;
+/// Saved dish config older than this is flagged as potentially out of date.
+pub const STALE_CONFIG_MS: f64 = 7.0 * 86_400_000.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DishConfigState {
+    #[serde(default = "default_snow_melt")]
+    pub snow_melt_mode: String,
+    #[serde(default)]
+    pub power_save_mode: bool,
+    /// UTC minutes after midnight (0..=1439). Omitted in proto3 JSON means 0 (midnight UTC).
+    #[serde(default)]
+    pub power_save_start_minutes: u32,
+    /// Duration in minutes (1..=1440 when active; 0 means unset/default).
+    #[serde(default)]
+    pub power_save_duration_minutes: u32,
+    /// Software update window start hour (3, 9, 15, 21; 0 means default/unset).
+    #[serde(default)]
+    pub swupdate_reboot_hour: u32,
+    #[serde(default)]
+    pub swupdate_three_day_deferral_enabled: bool,
+}
+
+fn default_snow_melt() -> String {
+    SnowMeltMode::Auto.as_proto_str().to_owned()
+}
+
+impl DishConfigState {
+    pub fn snow_melt(&self) -> SnowMeltMode {
+        match self.snow_melt_mode.as_str() {
+            "ALWAYS_ON" => SnowMeltMode::AlwaysOn,
+            "ALWAYS_OFF" => SnowMeltMode::AlwaysOff,
+            _ => SnowMeltMode::Auto,
+        }
+    }
+
+    pub fn set_snow_melt(&mut self, mode: SnowMeltMode) {
+        self.snow_melt_mode = mode.as_proto_str().to_owned();
+    }
+}
+
+/// Parse a `dishConfig` proto3 JSON object into [`DishConfigState`].
+/// Returns `None` if `raw` is not an object (i.e. read failed / missing).
+/// When `raw` is an object, missing fields take their proto3 default (`AUTO`, `false`, `0`).
+/// Notably, a missing `powerSaveStartMinutes` means `0` (midnight UTC), NOT "unset".
+pub fn parse_dish_config(raw: &Value) -> Option<DishConfigState> {
+    if !raw.is_object() {
+        return None;
+    }
+    let snow_melt_mode = match raw.get("snowMeltMode") {
+        Some(Value::String(s)) => match s.as_str() {
+            "ALWAYS_ON" => "ALWAYS_ON",
+            "ALWAYS_OFF" => "ALWAYS_OFF",
+            _ => "AUTO",
+        },
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(1) => "ALWAYS_ON",
+            Some(2) => "ALWAYS_OFF",
+            _ => "AUTO",
+        },
+        _ => "AUTO",
+    }
+    .to_owned();
+
+    let power_save_mode = raw["powerSaveMode"] == true;
+    let power_save_start_minutes = raw_u32(raw, "powerSaveStartMinutes").unwrap_or(0) % 1440;
+    let power_save_duration_minutes = raw_u32(raw, "powerSaveDurationMinutes").unwrap_or(0);
+    let swupdate_reboot_hour = raw_u32(raw, "swupdateRebootHour").unwrap_or(0);
+    let swupdate_three_day_deferral_enabled = raw["swupdateThreeDayDeferralEnabled"] == true;
+
+    Some(DishConfigState {
+        snow_melt_mode,
+        power_save_mode,
+        power_save_start_minutes,
+        power_save_duration_minutes,
+        swupdate_reboot_hour,
+        swupdate_three_day_deferral_enabled,
+    })
+}
+
+fn raw_u32(raw: &Value, key: &str) -> Option<u32> {
+    raw.get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// Local timezone offset from UTC in minutes at the given epoch timestamp (ms).
+pub fn utc_offset_minutes_at(ms: i64) -> i32 {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| {
+            let local = dt.with_timezone(&chrono::Local);
+            chrono::Offset::fix(local.offset()).local_minus_utc() / 60
+        })
+        .unwrap_or(0)
+}
+
+/// Convert UTC minutes after midnight (0..=1439) to local minutes after midnight (0..=1439).
+pub fn utc_to_local_minutes(utc_min: u32, offset_min: i32) -> u32 {
+    (utc_min as i32 + offset_min).rem_euclid(1440) as u32
+}
+
+/// Convert local minutes after midnight (0..=1439) to UTC minutes after midnight (0..=1439).
+pub fn local_to_utc_minutes(local_min: u32, offset_min: i32) -> u32 {
+    (local_min as i32 - offset_min).rem_euclid(1440) as u32
+}
+
+/// Format minutes after midnight (0..=1439) as 12-hour clock text (e.g. `"6:00 AM"`).
+pub fn format_minutes_12h(minutes: u32) -> String {
+    let m = minutes % 1440;
+    let h24 = m / 60;
+    let min = m % 60;
+    let (h12, suffix) = match h24 {
+        0 => (12, "AM"),
+        1..=11 => (h24, "AM"),
+        12 => (12, "PM"),
+        _ => (h24 - 12, "PM"),
+    };
+    format!("{h12}:{min:02} {suffix}")
+}
+
+/// Format minutes after midnight (0..=1439) as `HH:MM`.
+pub fn format_minutes_24h(minutes: u32) -> String {
+    let m = minutes % 1440;
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Parse `HH:MM` (24-hour) into minutes after midnight (0..=1439).
+pub fn parse_hhmm(text: &str) -> Option<u32> {
+    let (h, m) = text.trim().split_once(':')?;
+    let hh: u32 = h.trim().parse().ok()?;
+    let mm: u32 = m.trim().parse().ok()?;
+    if hh < 24 && mm < 60 {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+/// Format a software update window value (3, 9, 15, or 21) as a six-hour window.
+pub fn format_update_window(hour: u32) -> String {
+    match hour {
+        3 => "03:00–09:00 (6-hour window, value 3)".into(),
+        9 => "09:00–15:00 (6-hour window, value 9)".into(),
+        15 => "15:00–21:00 (6-hour window, value 15)".into(),
+        21 => "21:00–03:00 (6-hour window, value 21)".into(),
+        0 => "Default (not set)".into(),
+        other => format!("Custom value ({other})"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SleepStatus {
+    Disabled,
+    Awake {
+        next_sleep_ms: f64,
+    },
+    Asleep {
+        wake_ms: f64,
+        wake_local_label: String,
+    },
+    /// Within 15 minutes after the scheduled wake time — suppress offline alerts.
+    WakeGrace {
+        wake_ms: f64,
+        since_wake_min: u32,
+    },
+}
+
+/// Compute the dish's scheduled sleep status at `now_ms` using the system local offset.
+pub fn sleep_status(cfg: &DishConfigState, now_ms: f64) -> SleepStatus {
+    let offset = utc_offset_minutes_at(now_ms.floor() as i64);
+    sleep_status_with_offset(cfg, now_ms, offset)
+}
+
+/// Compute the dish's scheduled sleep status at `now_ms` with an explicit UTC offset (minutes).
+pub fn sleep_status_with_offset(
+    cfg: &DishConfigState,
+    now_ms: f64,
+    offset_min: i32,
+) -> SleepStatus {
+    if !cfg.power_save_mode || !(1..=1440).contains(&cfg.power_save_duration_minutes) {
+        return SleepStatus::Disabled;
+    }
+    let start = cfg.power_save_start_minutes % 1440;
+    let dur = cfg.power_save_duration_minutes;
+    let now_i64 = now_ms.floor() as i64;
+    let minute_floor_ms = now_i64.div_euclid(60_000) * 60_000;
+    let now_utc_min = now_i64.div_euclid(60_000).rem_euclid(1440) as u32;
+    let elapsed = (now_utc_min as i32 - start as i32).rem_euclid(1440) as u32;
+
+    if dur == 1440 || elapsed < dur {
+        let remaining_min = dur.saturating_sub(elapsed);
+        let wake_ms = (minute_floor_ms + i64::from(remaining_min) * 60_000) as f64;
+        let wake_utc_min = (start + dur).rem_euclid(1440);
+        let wake_local_min = utc_to_local_minutes(wake_utc_min, offset_min);
+        return SleepStatus::Asleep {
+            wake_ms,
+            wake_local_label: format_minutes_12h(wake_local_min),
+        };
+    }
+
+    let since_wake_min = elapsed - dur;
+    if since_wake_min < WAKE_GRACE_MINUTES {
+        let wake_ms = (minute_floor_ms - i64::from(since_wake_min) * 60_000) as f64;
+        SleepStatus::WakeGrace {
+            wake_ms,
+            since_wake_min,
+        }
+    } else {
+        let until_sleep_min = 1440 - elapsed;
+        let next_sleep_ms = (minute_floor_ms + i64::from(until_sleep_min) * 60_000) as f64;
+        SleepStatus::Awake { next_sleep_ms }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDishConfigEntry {
+    pub read_ms: f64,
+    pub config: DishConfigState,
+}
+
+impl SavedDishConfigEntry {
+    pub fn is_stale(&self, now_ms: f64) -> bool {
+        now_ms - self.read_ms > STALE_CONFIG_MS
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedDishConfigsFile {
+    #[serde(default)]
+    dishes: BTreeMap<String, SavedDishConfigEntry>,
+}
+
+pub fn load_dish_config(folder: &Path, dish_id: &str) -> Option<SavedDishConfigEntry> {
+    let text = fs::read_to_string(folder.join(DISH_CONFIGS_FILE)).ok()?;
+    let file: SavedDishConfigsFile = serde_json::from_str(&text).ok()?;
+    file.dishes.get(dish_id).cloned()
+}
+
+pub fn save_dish_config(
+    folder: &Path,
+    dish_id: &str,
+    config: &DishConfigState,
+    read_ms: f64,
+) -> Result<(), String> {
+    let path = folder.join(DISH_CONFIGS_FILE);
+    let mut file: SavedDishConfigsFile = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    file.dishes.insert(
+        dish_id.to_owned(),
+        SavedDishConfigEntry {
+            read_ms,
+            config: config.clone(),
+        },
+    );
+    write_private_json(folder, DISH_CONFIGS_FILE, &file)
+        .map_err(|e| format!("Could not save dish config: {e}"))
+}
+
+/// Check whether a saved sleep schedule suppresses offline alerts for `dish_id` right now.
+/// Returns `Some((status, is_stale))` if a schedule is saved, or `None` if no config is cached.
+pub fn saved_sleep_status(
+    folder: &Path,
+    dish_id: &str,
+    now_ms: f64,
+) -> Option<(SleepStatus, bool)> {
+    let entry = load_dish_config(folder, dish_id)?;
+    Some((sleep_status(&entry.config, now_ms), entry.is_stale(now_ms)))
+}
+
+/// True when a dish with an active sleep schedule reported shortly before its last
+/// sleep window, is now 15+ minutes past its scheduled wake time, and has not reported
+/// since waking. Used by the recorder to alert without polling the dish.
+pub fn sleep_wake_overdue(cfg: &DishConfigState, reported_ms: f64, now_ms: f64) -> bool {
+    if !cfg.power_save_mode
+        || !(1..=1440).contains(&cfg.power_save_duration_minutes)
+        || cfg.power_save_duration_minutes == 1440
+    {
+        return false;
+    }
+    let start = cfg.power_save_start_minutes % 1440;
+    let dur = cfg.power_save_duration_minutes;
+    let now_i64 = now_ms.floor() as i64;
+    let minute_floor_ms = now_i64.div_euclid(60_000) * 60_000;
+    let now_utc_min = now_i64.div_euclid(60_000).rem_euclid(1440) as u32;
+    let elapsed = (now_utc_min as i32 - start as i32).rem_euclid(1440) as u32;
+    if elapsed < dur {
+        return false;
+    }
+    let since_wake_min = elapsed - dur;
+    if since_wake_min < WAKE_GRACE_MINUTES {
+        return false;
+    }
+    let last_wake_ms = (minute_floor_ms - i64::from(since_wake_min) * 60_000) as f64;
+    let last_sleep_start_ms = last_wake_ms - f64::from(dur) * 60_000.0;
+    reported_ms >= last_sleep_start_ms - 3_600_000.0 && reported_ms < last_wake_ms
+}
