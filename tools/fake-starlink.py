@@ -73,6 +73,7 @@ SCENARIOS = (
     "write-http-504-not-applied",
     "write-unreadable-applied",
     "write-corrupt-other-no-effect",
+    "write-mesh-drops-other",
 )
 
 
@@ -1635,6 +1636,8 @@ def make_handler(state: State):
                         st.client_configs = new_clients
                     if apply_mesh:
                         st.mesh_configs = new_mesh
+                        if sc == "write-mesh-drops-other":
+                            st.mesh_configs.pop("Router-mesh-002", None)
                     if apply_ns:
                         st.nameservers = new_ns
                     cfgs = json.loads(json.dumps(st.client_configs))

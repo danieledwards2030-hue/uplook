@@ -358,7 +358,7 @@ pub fn status_text(ui: &mut egui::Ui, color: Color32, text: &str) -> egui::Respo
             dot(ui, color);
         } else {
             dot(ui, color);
-            ui.label(RichText::new(text).color(color).size(12.5));
+            ui.add(egui::Label::new(RichText::new(text).color(color).size(12.5)).wrap());
         }
     })
     .response

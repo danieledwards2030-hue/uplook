@@ -53,6 +53,13 @@ enum Banner {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DishWriteTarget {
+    SnowMelt,
+    Sleep,
+    Updates,
+}
+
 #[derive(Default)]
 pub struct DishSettingsPage {
     dish_id: Option<String>,
@@ -63,7 +70,10 @@ pub struct DishSettingsPage {
     write_rx: Option<Receiver<DishConfigWriteOutcome>>,
     write_dish_id: Option<String>,
     write_dish_name: Option<String>,
+    write_target: Option<DishWriteTarget>,
     banner: Option<Banner>,
+    banner_target: Option<DishWriteTarget>,
+    banner_dish_id: Option<String>,
     banner_seen: bool,
     confirm: Option<PendingConfirm>,
     needs_initial_read: bool,
@@ -166,8 +176,10 @@ impl DishSettingsPage {
             && let Ok(outcome) = rx.try_recv()
         {
             self.write_rx = None;
-            let _sent_id = self.write_dish_id.take();
+            let sent_id = self.write_dish_id.take();
             let sent_name = self.write_dish_name.take();
+            self.banner_dish_id = sent_id;
+            self.banner_target = self.write_target.take();
             self.banner_seen = false;
             let label = |id: &str| {
                 sent_name
@@ -457,12 +469,17 @@ impl DishSettingsPage {
                 ui.add_space(10.0);
             }
 
-            if self.write_rx.is_some() {
+            let write_is_other_dish = self.write_rx.is_some()
+                && self.write_dish_id.as_deref() != self.dish_id.as_deref();
+            if write_is_other_dish {
+                let who = self.write_dish_name.as_deref().unwrap_or("Previous dish");
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new("Saving your change… Wait for it to finish before making another change.")
-                            .color(MUTED),
+                        RichText::new(format!(
+                            "Saving your change on {who}… Wait for it to finish before making another change."
+                        ))
+                        .color(MUTED),
                     );
                 });
                 ui.add_space(10.0);
@@ -477,7 +494,9 @@ impl DishSettingsPage {
                 ui.add_space(10.0);
             }
 
-            if let Some(banner) = &self.banner {
+            let banner_is_other_dish = self.banner.is_some()
+                && self.banner_dish_id.as_deref() != self.dish_id.as_deref();
+            if banner_is_other_dish && let Some(banner) = &self.banner {
                 self.banner_seen = true;
                 let (color, msg) = match banner {
                     Banner::Saved(m) => (GOOD, m.as_str()),
@@ -537,6 +556,19 @@ impl DishSettingsPage {
                         });
                     }
                 });
+                render_dish_card_status(
+                    ui,
+                    DishWriteTarget::SnowMelt,
+                    self.write_rx.is_some() && !write_is_other_dish,
+                    self.write_target,
+                    if banner_is_other_dish {
+                        None
+                    } else {
+                        self.banner.as_ref()
+                    },
+                    self.banner_target,
+                    &mut self.banner_seen,
+                );
             });
 
             ui.add_space(12.0);
@@ -738,6 +770,19 @@ impl DishSettingsPage {
                         });
                     }
                 });
+                render_dish_card_status(
+                    ui,
+                    DishWriteTarget::Updates,
+                    self.write_rx.is_some() && !write_is_other_dish,
+                    self.write_target,
+                    if banner_is_other_dish {
+                        None
+                    } else {
+                        self.banner.as_ref()
+                    },
+                    self.banner_target,
+                    &mut self.banner_seen,
+                );
             });
 
             ui.add_space(20.0);
@@ -881,9 +926,21 @@ impl DishSettingsPage {
                                 && let Some(feed) = account
                             {
                                 self.banner = None;
+                                self.banner_target = None;
+                                self.banner_dish_id = None;
                                 let (tx, rx) = channel();
                                 self.write_dish_id = Some(pending.dish_id.clone());
                                 self.write_dish_name = Some(pending.dish_name.clone());
+                                self.write_target = Some(match pending.change {
+                                    DishConfigChange::SnowMelt(_) => DishWriteTarget::SnowMelt,
+                                    DishConfigChange::SleepSchedule { .. } => {
+                                        DishWriteTarget::Sleep
+                                    }
+                                    DishConfigChange::UpdateWindow(_)
+                                    | DishConfigChange::UpdateDeferral(_) => {
+                                        DishWriteTarget::Updates
+                                    }
+                                });
                                 self.write_rx = Some(rx);
                                 feed.write_dish_config(
                                     pending.dish_id.clone(),
@@ -1025,5 +1082,40 @@ fn build_maint_confirm(
         confirm_label,
         action,
         baseline_uptime_s,
+    }
+}
+
+fn render_dish_card_status(
+    ui: &mut egui::Ui,
+    target: DishWriteTarget,
+    saving_same_dish: bool,
+    write_target: Option<DishWriteTarget>,
+    banner: Option<&Banner>,
+    banner_target: Option<DishWriteTarget>,
+    banner_seen: &mut bool,
+) {
+    if saving_same_dish && write_target == Some(target) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new(
+                    "Saving your change… Wait for it to finish before making another change.",
+                )
+                .color(MUTED),
+            );
+        });
+    }
+    if banner_target == Some(target)
+        && let Some(banner) = banner
+    {
+        *banner_seen = true;
+        let (color, msg) = match banner {
+            Banner::Saved(m) => (GOOD, m.as_str()),
+            Banner::Warning(m) => (AMBER, m.as_str()),
+            Banner::Error(m) => (CRITICAL, m.as_str()),
+        };
+        ui.add_space(8.0);
+        status_text(ui, color, msg);
     }
 }

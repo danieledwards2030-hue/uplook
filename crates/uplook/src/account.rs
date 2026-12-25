@@ -345,8 +345,8 @@ pub enum RouterConfigWriteOutcome {
         router_id: String,
         node_id: String,
         display_name: String,
-        missing: Vec<String>,
         message: String,
+        can_send_anyway: bool,
     },
     NoEffect {
         dish_name: String,
@@ -1593,47 +1593,12 @@ impl Worker {
                 .get(&router_id)
                 .map(|saved| uplook_cloud::find_missing_mesh_nodes(saved, &serde_json::Map::new()))
                 .unwrap_or_default();
-            if !allow_missing {
-                let msg = if missing.is_empty() {
-                    "Your router did not include its mesh node list. Nothing was sent.".into()
-                } else {
-                    format!(
-                        "Your router left out these mesh nodes: {}. Nothing was sent.",
-                        missing.join(", ")
-                    )
-                };
-                return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
-                    dish_id,
-                    dish_name,
-                    router_id,
-                    node_id,
-                    display_name: trimmed,
-                    missing,
-                    message: msg,
-                };
-            }
-            return RouterConfigWriteOutcome::Refused {
-                dish_name,
-                message: "That mesh node is missing from your router right now. Nothing was sent."
-                    .into(),
-            };
-        };
-        if !current_map.contains_key(&node_id) {
-            return RouterConfigWriteOutcome::Refused {
-                dish_name,
-                message: "That mesh node is no longer listed by your router. Nothing was sent."
-                    .into(),
-            };
-        }
-        let missing = self
-            .saved_mesh_configs
-            .missing_nodes(&router_id, &current_map);
-        if !allow_missing && (current_map.is_empty() || !missing.is_empty()) {
             let msg = if missing.is_empty() {
-                "Your router's mesh node list looks empty. Nothing was sent.".into()
+                "Your router did not include its mesh node list. Nothing was sent. Try again later."
+                    .into()
             } else {
                 format!(
-                    "Your router's mesh node list is missing: {}. Renaming now could drop them. Nothing was sent.",
+                    "Your router did not include its mesh node list ({} missing). Nothing was sent. Try again later.",
                     missing.join(", ")
                 )
             };
@@ -1643,8 +1608,37 @@ impl Worker {
                 router_id,
                 node_id,
                 display_name: trimmed,
-                missing,
                 message: msg,
+                can_send_anyway: false,
+            };
+        };
+        if !current_map.contains_key(&node_id) {
+            return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
+                dish_id,
+                dish_name,
+                router_id,
+                node_id,
+                display_name: trimmed,
+                message: "That mesh node is missing from your router's list right now. Nothing was sent. Try again later.".into(),
+                can_send_anyway: false,
+            };
+        }
+        let missing = self
+            .saved_mesh_configs
+            .missing_nodes(&router_id, &current_map);
+        if !allow_missing && !missing.is_empty() {
+            let msg = format!(
+                "Your router left out: {}. Sending anyway may remove them from the mesh.",
+                missing.join(", ")
+            );
+            return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
+                dish_id,
+                dish_name,
+                router_id,
+                node_id,
+                display_name: trimmed,
+                message: msg,
+                can_send_anyway: true,
             };
         }
 
@@ -1695,6 +1689,31 @@ impl Worker {
                 .map(str::trim)
                 == Some(trimmed.as_str())
         };
+        let other_nodes_warning = |cfg: &RouterConfigState| -> Option<String> {
+            let Some(ref after_map) = cfg.mesh_configs else {
+                return Some(
+                    "Other mesh nodes couldn't be checked because your router did not return its mesh list."
+                        .into(),
+                );
+            };
+            let (missing_after, changed_after) =
+                diff_other_mesh_nodes(&current_map, after_map, &node_id);
+            let mut parts = Vec::new();
+            if !missing_after.is_empty() {
+                parts.push(format!("missing: {}", missing_after.join(", ")));
+            }
+            if !changed_after.is_empty() {
+                parts.push(format!("changed: {}", changed_after.join(", ")));
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Warning: other mesh nodes differ from before this change ({}). Check your Starlink app.",
+                    parts.join("; ")
+                ))
+            }
+        };
         match (write_err, check) {
             (None, Ok(raw)) => {
                 let Some(cfg) = parse_router_config(&raw) else {
@@ -1708,17 +1727,35 @@ impl Worker {
                     self.saved_mesh_configs
                         .update(&router_id, map, allow_missing);
                 }
+                let other_warn = other_nodes_warning(&cfg);
                 if verified(&cfg) {
-                    RouterConfigWriteOutcome::Saved {
-                        dish_name,
-                        config: cfg,
-                        message: format!("Saved mesh node name \"{trimmed}\"."),
+                    if let Some(warn) = other_warn {
+                        RouterConfigWriteOutcome::Unconfirmed {
+                            dish_name,
+                            read_back: Some(cfg),
+                            message: format!("Renamed to \"{trimmed}\". {warn}"),
+                        }
+                    } else {
+                        RouterConfigWriteOutcome::Saved {
+                            dish_name,
+                            config: cfg,
+                            message: format!("Saved mesh node name \"{trimmed}\"."),
+                        }
                     }
                 } else {
-                    RouterConfigWriteOutcome::NoEffect {
-                        dish_name,
-                        config: cfg,
-                        message: "Your router accepted this change, but it still shows the previous mesh node name.".into(),
+                    let base = "Your router accepted this change, but it still shows the previous mesh node name.";
+                    if let Some(warn) = other_warn {
+                        RouterConfigWriteOutcome::Unconfirmed {
+                            dish_name,
+                            read_back: Some(cfg),
+                            message: format!("{base} {warn}"),
+                        }
+                    } else {
+                        RouterConfigWriteOutcome::NoEffect {
+                            dish_name,
+                            config: cfg,
+                            message: base.into(),
+                        }
                     }
                 }
             }
@@ -1737,6 +1774,7 @@ impl Worker {
             },
             (Some(reason), Ok(raw)) => {
                 let parsed = parse_router_config(&raw);
+                let other_warn = parsed.as_ref().and_then(other_nodes_warning);
                 if let Some(ref cfg) = parsed
                     && let Some(ref map) = cfg.mesh_configs
                 {
@@ -1748,10 +1786,14 @@ impl Worker {
                     Some(_) => "Checking afterward still shows the previous mesh node name.",
                     None => "Your router's reply could not be read.",
                 };
+                let msg = match other_warn {
+                    Some(warn) => format!("Uplook couldn't confirm this. {reason} {finding} {warn}"),
+                    None => format!("Uplook couldn't confirm this. {reason} {finding}"),
+                };
                 RouterConfigWriteOutcome::Unconfirmed {
                     dish_name,
                     read_back: parsed,
-                    message: format!("Uplook couldn't confirm this. {reason} {finding}"),
+                    message: msg,
                 }
             }
             (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
@@ -2492,4 +2534,44 @@ pub fn parse_router_config(raw: &Value) -> Option<RouterConfigState> {
         mesh_nodes,
         bypass_mode,
     })
+}
+
+/// Compare every mesh node except `target_id` between `before` and `after`, ignoring
+/// `incarnation` (which the router increments itself). Returns `(missing, changed)` labels.
+fn diff_other_mesh_nodes(
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+    target_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let strip_incarnation = |v: &Value| {
+        let mut c = v.clone();
+        if let Some(obj) = c.as_object_mut() {
+            obj.remove("incarnation");
+        }
+        c
+    };
+    let node_label = |id: &str, v: &Value| {
+        v["displayName"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Unnamed mesh node ({id})"))
+    };
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    for (id, prev) in before {
+        if id == target_id {
+            continue;
+        }
+        let label = node_label(id, prev);
+        match after.get(id) {
+            None => missing.push(label),
+            Some(cur) if strip_incarnation(prev) != strip_incarnation(cur) => changed.push(label),
+            Some(_) => {}
+        }
+    }
+    missing.sort();
+    changed.sort();
+    (missing, changed)
 }
