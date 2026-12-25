@@ -51,6 +51,7 @@ SCENARIOS = (
     "bars-single",
     "router-writes",
     "write-refused",
+    "write-refused-paused",
     "write-no-effect",
     "write-list-changed",
     "write-dish-offline",
@@ -575,6 +576,15 @@ class State:
                 c["givenName"] = ""
                 c["weeklyBlockSchedules"] = []
                 c["groupId"] = ""
+        if scenario == "write-refused-paused":
+            for c in self.client_configs:
+                if c["clientId"] == 102:
+                    c["weeklyBlockSchedules"].append(
+                        {
+                            "groupId": "_permanent",
+                            "blockRanges": [{"startMinutes": 0, "endMinutes": 10080}],
+                        }
+                    )
 
     def is_dish_refusing(self) -> bool:
         if self.scenario in ("dish-offline", "dish-quiet"):
@@ -953,7 +963,7 @@ def make_handler(state: State):
                     )
                     if sc == "write-dish-offline":
                         return grpc_frame(b"", status=14, message="dish unreachable")
-                    if sc == "write-refused":
+                    if sc in ("write-refused", "write-refused-paused"):
                         return grpc_frame(b"", status=7, message="write refused by router")
                     if sc == "write-no-effect":
                         # Accepts OK but silently drops the change (read-back must catch this).

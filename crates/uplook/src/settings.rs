@@ -1,14 +1,17 @@
 //! Settings page: account & plan, notifications, background recording, and about.
 //! No empty or "coming soon" sections.
 
+use crate::account::AccountFeed;
 use crate::alerts::Alerts;
 use crate::look::{
     AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, fact, outlined_button,
-    primary_button, sample_data_note, status_text, time_since,
+    primary_button, sample_data_note, status_text, text_button, time_since,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use uplook_cloud::ServiceLine;
+use uplook_recorder::rules::{ReleaseBatchResult, RulePausedDevice, paused_by_rules};
 use uplook_recorder::{Report, Store, autostart};
 
 pub enum SettingsAction {
@@ -17,9 +20,19 @@ pub enum SettingsAction {
     SignOutConfirmed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseIntent {
+    SignOut,
+    TurnOffRecording,
+}
+
 #[derive(Default)]
 pub struct Settings {
     confirm_signout: bool,
+    release_intent: Option<ReleaseIntent>,
+    paused_devices: Vec<RulePausedDevice>,
+    release_error: Option<String>,
+    release_rx: Option<Receiver<ReleaseBatchResult>>,
     recorder_problem: Option<String>,
     folder: Option<PathBuf>,
     report: Report,
@@ -50,6 +63,7 @@ impl Settings {
         self.running = uplook_recorder::is_running(folder);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -58,6 +72,7 @@ impl Settings {
         dish_name: Option<&str>,
         plan: Option<&ServiceLine>,
         alerts: &mut Alerts,
+        account: Option<&AccountFeed>,
     ) -> SettingsAction {
         self.refresh_recorder();
         let mut action = SettingsAction::None;
@@ -169,13 +184,20 @@ impl Settings {
                     )
                     .changed()
                 {
-                    let res = if on {
-                        autostart::turn_on(&folder)
+                    if on {
+                        self.recorder_problem = autostart::turn_on(&folder).err();
+                        self.checked_ms = None;
                     } else {
-                        autostart::turn_off(&folder)
-                    };
-                    self.recorder_problem = res.err();
-                    self.checked_ms = None;
+                        let paused_now = paused_by_rules(&folder, None, None);
+                        if paused_now.is_empty() {
+                            self.recorder_problem = autostart::turn_off(&folder).err();
+                            self.checked_ms = None;
+                        } else {
+                            self.release_intent = Some(ReleaseIntent::TurnOffRecording);
+                            self.paused_devices = paused_now;
+                            self.release_error = None;
+                        }
+                    }
                 }
                 if let Some(problem) = &self.recorder_problem {
                     ui.label(RichText::new(problem).color(CRITICAL).size(12.5));
@@ -213,8 +235,130 @@ impl Settings {
             });
         });
 
+        if let Some(rx) = &self.release_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.release_rx = None;
+            if res.still_paused.is_empty() {
+                match self.release_intent.take() {
+                    Some(ReleaseIntent::SignOut) => {
+                        self.confirm_signout = false;
+                        self.paused_devices.clear();
+                        self.release_error = None;
+                        action = SettingsAction::SignOutConfirmed;
+                    }
+                    Some(ReleaseIntent::TurnOffRecording) => {
+                        if let Some(folder) = &self.folder {
+                            self.recorder_problem = autostart::turn_off(folder).err();
+                        }
+                        self.paused_devices.clear();
+                        self.release_error = None;
+                        self.checked_ms = None;
+                    }
+                    None => {}
+                }
+            } else {
+                let list: Vec<String> = res
+                    .still_paused
+                    .iter()
+                    .map(|(n, why)| format!("{n} ({why})"))
+                    .collect();
+                self.release_error = Some(format!("Still paused: {}.", list.join(", ")));
+            }
+        }
+
+        if let Some(intent) = self.release_intent
+            && !self.paused_devices.is_empty()
+            && !self.confirm_signout
+        {
+            let mut close = false;
+            let title = match intent {
+                ReleaseIntent::SignOut => "Release paused devices before signing out?",
+                ReleaseIntent::TurnOffRecording => {
+                    "Release paused devices before turning off recording?"
+                }
+            };
+            egui::Modal::new(egui::Id::unique("confirm_release_before_settings"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(420.0);
+                    ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("These devices are currently paused by rules:")
+                            .color(TEXT)
+                            .size(13.0),
+                    );
+                    for dev in &self.paused_devices {
+                        ui.label(
+                            RichText::new(format!("• {}", dev.label))
+                                .color(AMBER)
+                                .size(13.0),
+                        );
+                    }
+                    if let Some(err) = &self.release_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).color(CRITICAL).size(12.5));
+                    }
+                    ui.add_space(14.0);
+                    let releasing = self.release_rx.is_some();
+                    ui.horizontal(|ui| {
+                        if releasing {
+                            ui.spinner();
+                            ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
+                        } else {
+                            if outlined_button(ui, "Release and continue").clicked()
+                                && let (Some(feed), Some(folder)) = (account, &self.folder)
+                            {
+                                let (tx, rx) = channel();
+                                self.release_rx = Some(rx);
+                                feed.release_rule_devices(
+                                    folder.clone(),
+                                    self.paused_devices.clone(),
+                                    tx,
+                                );
+                            }
+                            if outlined_button(ui, "Keep paused").clicked() {
+                                match intent {
+                                    ReleaseIntent::SignOut => {
+                                        action = SettingsAction::SignOutConfirmed;
+                                    }
+                                    ReleaseIntent::TurnOffRecording => {
+                                        if let Some(folder) = &self.folder {
+                                            self.recorder_problem =
+                                                autostart::turn_off(folder).err();
+                                        }
+                                        self.checked_ms = None;
+                                    }
+                                }
+                                close = true;
+                            }
+                            if text_button(ui, "Cancel").clicked() {
+                                close = true;
+                            }
+                        }
+                    });
+                });
+            if close {
+                self.release_intent = None;
+                self.paused_devices.clear();
+                self.release_error = None;
+            }
+        }
+
         if self.confirm_signout {
             let mut close = false;
+            let paused_now = self
+                .folder
+                .as_deref()
+                .map(|f| paused_by_rules(f, None, None))
+                .unwrap_or_default();
             let modal = egui::Modal::new(egui::Id::unique("confirm_signout"))
                 .frame(
                     egui::Frame::new()
@@ -240,36 +384,73 @@ impl Settings {
                         .color(TEXT)
                         .size(13.0),
                     );
+                    if !paused_now.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("These devices are currently paused by rules:")
+                                .color(AMBER)
+                                .size(12.5)
+                                .strong(),
+                        );
+                        for dev in &paused_now {
+                            ui.label(
+                                RichText::new(format!("• {}", dev.label))
+                                    .color(AMBER)
+                                    .size(12.5),
+                            );
+                        }
+                    }
+                    if let Some(err) = &self.release_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).color(CRITICAL).size(12.5));
+                    }
                     ui.add_space(16.0);
+                    let releasing = self.release_rx.is_some();
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Sign out")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(20, 20, 22)),
+                            if releasing {
+                                ui.spinner();
+                                ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
+                            } else {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Sign out")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(20, 20, 22)),
+                                        )
+                                        .fill(CRITICAL)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(99)),
                                     )
-                                    .fill(CRITICAL)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(99)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                action = SettingsAction::SignOutConfirmed;
-                                close = true;
-                            }
-                            if outlined_button(ui, "Cancel").clicked() {
-                                close = true;
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    action = SettingsAction::SignOutConfirmed;
+                                    close = true;
+                                }
+                                if !paused_now.is_empty()
+                                    && outlined_button(ui, "Release first").clicked()
+                                    && let (Some(feed), Some(folder)) = (account, &self.folder)
+                                {
+                                    self.release_intent = Some(ReleaseIntent::SignOut);
+                                    self.paused_devices = paused_now.clone();
+                                    let (tx, rx) = channel();
+                                    self.release_rx = Some(rx);
+                                    feed.release_rule_devices(folder.clone(), paused_now, tx);
+                                }
+                                if outlined_button(ui, "Cancel").clicked() {
+                                    close = true;
+                                }
                             }
                         });
                     });
                 });
             if close || modal.should_close() {
                 self.confirm_signout = false;
+                self.release_error = None;
             }
         }
 

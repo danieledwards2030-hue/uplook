@@ -10,7 +10,7 @@ use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
 use crate::look::{
     AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, card, chip, duration,
-    fact, outlined_button, primary_button, status_text, time_since,
+    fact, outlined_button, primary_button, status_text, text_button, time_since,
 };
 use crate::overview::{DOWNLOAD, UPLOAD};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
@@ -80,6 +80,10 @@ pub struct Network {
     join_pick: Option<String>,
     /// Keep `in_flight` safe across dish switches.
     active_dish: Option<String>,
+    /// Whether the Rules view is selected instead of Connected devices.
+    show_rules: bool,
+    /// Network rules panel (items 1, 3, 9–15).
+    rules_panel: crate::rules_ui::RulesPanel,
 }
 
 impl Default for Network {
@@ -100,6 +104,8 @@ impl Default for Network {
             rename_draft: String::new(),
             join_pick: None,
             active_dish: None,
+            show_rules: false,
+            rules_panel: crate::rules_ui::RulesPanel::default(),
         }
     }
 }
@@ -181,8 +187,18 @@ impl Network {
     }
 
     pub fn set_host_for_dish(&mut self, dish_id: &str, client_key: Option<String>) {
-        self.prefs.set_host(dish_id, client_key);
+        self.prefs.set_host(dish_id, client_key.clone());
         self.prefs.save(self.prefs_folder.as_ref());
+        if let Some(dir) = &self.prefs_folder {
+            let dish_prefs = self.prefs.dish(dish_id);
+            let _ = uplook_recorder::rules::sync_dish_context(
+                dir,
+                dish_id,
+                None,
+                client_key.as_deref(),
+                &dish_prefs.joined,
+            );
+        }
     }
 
     pub fn open_pause_confirm(&mut self, client: &Value) {
@@ -527,7 +543,25 @@ impl Network {
             && !nctx.login_expired
             && self.in_flight.is_none();
 
+        let mut pending_unpause_key: Option<String> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Devices / Rules view toggle
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(!self.show_rules, RichText::new("Devices").size(13.0))
+                    .clicked()
+                {
+                    self.show_rules = false;
+                }
+                if ui
+                    .selectable_label(self.show_rules, RichText::new("Rules").size(13.0))
+                    .clicked()
+                {
+                    self.show_rules = true;
+                }
+            });
+            ui.add_space(8.0);
+
             // Write feedback / offline notice
             if self.in_flight.is_some() {
                 egui::Frame::new()
@@ -552,18 +586,64 @@ impl Network {
                 ui.add_space(8.0);
             } else if let Some(banner) = &self.write_banner {
                 let color = if banner.is_warning { AMBER } else { GOOD };
+                let mut dismiss = false;
                 egui::Frame::new()
                     .fill(color.gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let resp = ui.label(RichText::new(&banner.message).color(color).size(12.5));
-                        if let Some(detail) = &banner.detail {
-                            resp.on_hover_text(detail);
-                        }
+                        ui.horizontal(|ui| {
+                            let resp =
+                                ui.label(RichText::new(&banner.message).color(color).size(12.5));
+                            if let Some(detail) = &banner.detail {
+                                resp.on_hover_text(detail);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if text_button(ui, "Dismiss").clicked() {
+                                        dismiss = true;
+                                    }
+                                },
+                            );
+                        });
                     });
+                if dismiss {
+                    self.write_banner = None;
+                }
                 ui.add_space(8.0);
+            }
+
+            if self.show_rules {
+                let owned_clients: Vec<Value> = live_devices.iter().map(|c| (*c).clone()).collect();
+                match self.rules_panel.show(
+                    ui,
+                    self.prefs_folder.as_ref(),
+                    nctx.account,
+                    nctx.dish_id,
+                    nctx.router_id,
+                    &owned_clients,
+                    nctx.dish_reachable,
+                ) {
+                    crate::rules_ui::RulesAction::None => {}
+                    crate::rules_ui::RulesAction::UnpauseDevice(ck) => {
+                        pending_unpause_key = Some(ck);
+                    }
+                    crate::rules_ui::RulesAction::PickHost => {
+                        self.show_rules = false;
+                    }
+                }
+                if let (Some(ck), Some(account), Some(dish_id), Some(router_id)) = (
+                    pending_unpause_key,
+                    nctx.account,
+                    nctx.dish_id,
+                    nctx.router_id,
+                ) && let Some(client) = live_devices.iter().find(|c| key(c) == ck)
+                {
+                    self.trigger_pause_write(account, dish_id, router_id, client, false);
+                }
+                return;
             }
 
             if !nctx.dish_reachable && !nctx.login_expired {

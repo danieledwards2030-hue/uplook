@@ -220,3 +220,10 @@ pub fn settle(store: &Store, dish: &str, source: AlertSource, active: &[&str]) {
         }
     }
 }
+
+/// Sends a one-shot rule notification when notifications are enabled.
+pub fn rule_notice(title: &str, body: &str) {
+    if wanted() {
+        send_os_notification(title.to_owned(), body.to_owned());
+    }
+}

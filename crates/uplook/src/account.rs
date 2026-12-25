@@ -202,6 +202,11 @@ enum WorkerMsg {
         allow_missing: bool,
         reply: Sender<DeviceWriteOutcome>,
     },
+    ReleaseRuleDevices {
+        folder: PathBuf,
+        devices: Vec<uplook_recorder::rules::RulePausedDevice>,
+        reply: Sender<uplook_recorder::rules::ReleaseBatchResult>,
+    },
 }
 
 struct Load {
@@ -374,6 +379,19 @@ impl AccountFeed {
             new_name,
             live,
             allow_missing,
+            reply,
+        });
+    }
+
+    pub fn release_rule_devices(
+        &self,
+        folder: PathBuf,
+        devices: Vec<uplook_recorder::rules::RulePausedDevice>,
+        reply: Sender<uplook_recorder::rules::ReleaseBatchResult>,
+    ) {
+        let _ = self.load.send(WorkerMsg::ReleaseRuleDevices {
+            folder,
+            devices,
             reply,
         });
     }
@@ -640,6 +658,19 @@ impl Worker {
                     let _ = reply.send(out);
                     wake();
                 }
+                WorkerMsg::ReleaseRuleDevices {
+                    folder,
+                    devices,
+                    reply,
+                } => {
+                    let out = uplook_recorder::rules::release_devices_now(
+                        &mut self.account,
+                        &folder,
+                        &devices,
+                    );
+                    let _ = reply.send(out);
+                    wake();
+                }
             }
         }
     }
@@ -703,10 +734,11 @@ impl Worker {
                     self.safety.chosen_host.as_deref(),
                     &self.safety.joined,
                 );
-                let any_connected_is_host = self.live_clients.iter().any(|c| {
+                let any_detected_is_host = self.live_clients.iter().any(|c| {
                     let k = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
                     all_protected.contains(&k) || self.safety.protected_keys.contains(&k)
                 });
+                let host_known = self.safety.chosen_host.is_some() || any_detected_is_host;
                 let target_key = usage_key(Some(self.client_id), self.live["macAddress"].as_str());
                 let is_self = self.safety.protected_keys.contains(&target_key)
                     || all_protected.contains(&target_key)
@@ -718,7 +750,7 @@ impl Worker {
                         crate::device_prefs::HOST_LONG_LABEL
                     ));
                 }
-                if !any_connected_is_host {
+                if !host_known {
                     return Err(format!(
                         "Refused to pause — Uplook doesn't know which connected device is {}. Pick it on Network first.",
                         crate::device_prefs::HOST_THIS_LOWER
@@ -782,6 +814,20 @@ impl Worker {
                 }
             }
             lock(&self.overview).router = Arc::new(self.router.clone());
+            if let (Some(want_paused), Some(dir)) = (paused, lock_folder.as_deref()) {
+                let ck = usage_key(Some(client_id), live["macAddress"].as_str());
+                let lbl = crate::devices::name(live);
+                let _ = uplook_recorder::rules::note_manual_pause(
+                    dir,
+                    dish_id,
+                    &ck,
+                    Some(client_id),
+                    lbl,
+                    live["macAddress"].as_str(),
+                    want_paused,
+                    now_ms(),
+                );
+            }
         }
         outcome
     }

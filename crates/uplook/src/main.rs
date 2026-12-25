@@ -16,6 +16,7 @@ mod look;
 mod network;
 mod overview;
 mod plan;
+mod rules_ui;
 mod selftest;
 mod settings;
 mod sky;

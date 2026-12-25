@@ -1197,6 +1197,7 @@ impl eframe::App for App {
                                     dish_name.as_deref(),
                                     plan.as_deref(),
                                     &mut self.alerts,
+                                    self.account.as_ref(),
                                 ) {
                                     SettingsAction::None => {}
                                     SettingsAction::OpenPlan => {

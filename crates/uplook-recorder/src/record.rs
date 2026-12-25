@@ -1,5 +1,5 @@
 use crate::store::Store;
-use crate::{autostart, notify, now_ms, usage};
+use crate::{autostart, notify, now_ms, rules, usage};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 use uplook_cloud::{Account, CloudError, DeviceKind, Read, Session, Vault, main_router, vault};
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, DISH_UNREACHABLE};
 use uplook_core::alert_engine::{AlertEngine, AlertObservation, DishReading, SystemReading};
+use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
     EventKind, OutageEvent, RouterReadings, TelemetryAccumulator, decode_history_window,
@@ -146,6 +147,7 @@ pub fn run() -> Result<u8, String> {
     let mut next_ms = Report::read(&store)
         .last_read_ms
         .map_or(0.0, |last| last + READ_EVERY_MS);
+    let mut last_tick_ms = now_ms();
     loop {
         if autostart::is_off(&folder) || !vault::holds_login(&folder) {
             return Ok(0);
@@ -158,6 +160,8 @@ pub fn run() -> Result<u8, String> {
             return Ok(RESTART);
         }
         let now = now_ms();
+        let sleep_jumped = now - last_tick_ms > (LOOK_EVERY.as_millis() as f64) * 3.0;
+        last_tick_ms = now;
         // A clock set back must not stop recording.
         if now >= next_ms || next_ms - now > READ_EVERY_MS {
             let account = match &mut recorder {
@@ -177,7 +181,7 @@ pub fn run() -> Result<u8, String> {
                     }
                 }
             };
-            let outcome = read(account, &mut store, &mut held);
+            let outcome = read(account, &mut store, &folder, &mut held);
             let problem = outcome
                 .as_ref()
                 .err()
@@ -192,6 +196,12 @@ pub fn run() -> Result<u8, String> {
                     Err(Problem::SignedOut) => SIGNED_OUT_RETRY_MS,
                     Err(Problem::Other(_)) => RETRY_AFTER_MS,
                 };
+        } else if (sleep_jumped || rules::any_rule_due(&folder, now))
+            && let Some(account) = &mut recorder
+        {
+            // Items 7 & 8: start/end schedules and countdowns within ~1 minute (and
+            // immediately after sleep), using only the approved read/write/read-back.
+            rules::tick_all_dishes(account, &store, &folder, now, sleep_jumped);
         }
         std::thread::sleep(LOOK_EVERY);
     }
@@ -200,6 +210,7 @@ pub fn run() -> Result<u8, String> {
 fn read(
     account: &mut Account,
     store: &mut Store,
+    folder: &Path,
     held: &mut HashMap<String, Kit>,
 ) -> Result<(), Problem> {
     let now = now_ms();
@@ -211,7 +222,7 @@ fn read(
         "No dish on your account has reported in the last hour".into(),
     ));
     for dish in &dishes {
-        let read = read_dish(account, store, held, &dish.id);
+        let read = read_dish(account, store, folder, held, &dish.id);
         // One dish answering is recording. Another's trouble must not hide it.
         if read.is_ok() || outcome.is_err() {
             outcome = read;
@@ -223,6 +234,7 @@ fn read(
 fn read_dish(
     account: &mut Account,
     store: &mut Store,
+    folder: &Path,
     held: &mut HashMap<String, Kit>,
     dish: &str,
 ) -> Result<(), Problem> {
@@ -273,13 +285,13 @@ fn read_dish(
         store.add_sky(dish, &map)?;
     }
     // The dish is recorded by now, whatever its router says.
-    count_devices(account, store, kit, dish);
+    count_devices(account, store, folder, kit, dish);
     Ok(())
 }
 
 /// One light read of the router, at the same pace as the dish. Its counters hold
 /// everything since a device connected, so nothing needs asking more often.
-fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str) {
+fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut Kit, dish: &str) {
     let now = now_ms();
     let known = kit.router.take();
     let mut fetched_status = None;
@@ -299,11 +311,25 @@ fn count_devices(account: &mut Account, store: &Store, kit: &mut Kit, dish: &str
     let Ok(reply) = account.read(&router.0, Read::RouterClients) else {
         return;
     };
+    let router_id = router.0.clone();
     kit.router = Some(router);
-    if let Some(clients) = reply["clients"].as_array()
-        && let Err(error) = usage::count(store, dish, clients, now_ms())
-    {
-        let _ = store.note("device totals problem", &error);
+    if let Some(clients) = reply["clients"].as_array() {
+        let now = now_ms();
+        if let Err(error) = usage::count(store, dish, clients, now) {
+            let _ = store.note("device totals problem", &error);
+        }
+        // Data limits stay on the 5-minute read (item 7).
+        rules::evaluate_and_apply_dish(
+            account,
+            Some(store),
+            folder,
+            dish,
+            &router_id,
+            Some(clients),
+            now,
+            &HostNetworkIdentity::default(),
+            false,
+        );
     }
 }
 

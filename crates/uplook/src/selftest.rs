@@ -159,6 +159,7 @@ impl PreviewTour {
             "part3-dish-switch" => self.advance_part3_dish_switch(app, ctx),
             "part3-long-name" => self.advance_part3_long_name(app, ctx),
             "part4-lock" => self.advance_part4_lock(app, ctx),
+            "part4-host-picked" => self.advance_part4_host_picked(app, ctx),
             "two-dishes" => self.advance_two_dishes(app, ctx),
             "req-count" => self.advance_req_count(app, ctx),
             _ => self.advance_speedtest(app, ctx),
@@ -1089,6 +1090,56 @@ impl PreviewTour {
                     !app.fake_write_waiting_lock(),
                 );
                 self.save(ctx, &format!("part4_lock_{expect}.png"));
+                self.due = Instant::now() + Duration::from_millis(300);
+            }
+            _ => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        self.step += 1;
+    }
+
+    /// Item 6: A picked This Mac counts as known even when NOT connected to that dish.
+    /// Manual pause still refuses when no pick exists and none is detected.
+    fn advance_part4_host_picked(&mut self, app: &mut App, ctx: &egui::Context) {
+        use crate::app::Page;
+        match self.step {
+            0 => {
+                app.show_page(Page::Network);
+                if app.fake_router_clients().is_none() && self.retries < 60 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                self.retries = 0;
+                if let Some((dish, router, clients)) = app.fake_router_clients()
+                    && let Some(c102) = clients.iter().find(|c| c["clientId"].as_u64() == Some(102))
+                {
+                    // Pick a MAC that is NOT connected to this dish.
+                    app.fake_mark_host(&dish, "mac:de:ad:be:ef:00:01");
+                    app.fake_trigger_pause(&dish, &router, c102, true);
+                    self.due = Instant::now() + Duration::from_millis(300);
+                } else {
+                    self.check("part4-host-picked clients loaded", false);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+            }
+            1 => {
+                let (busy, msg) = app.fake_write_status();
+                if (busy || msg.is_none()) && self.retries < 40 {
+                    self.retries += 1;
+                    self.due = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+                println!("P4_HOST_PICKED_OFFLINE={msg:?}");
+                self.check(
+                    "part4-host-picked allowed manual pause when picked host is disconnected",
+                    msg.as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains("confirmed")),
+                );
+                self.save(ctx, "part4_host_picked.png");
                 self.due = Instant::now() + Duration::from_millis(300);
             }
             _ => {
