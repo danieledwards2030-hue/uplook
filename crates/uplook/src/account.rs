@@ -53,6 +53,8 @@ pub struct Router {
     pub clients: Vec<Value>,
     /// True when `clients` came from `Read::RouterStatus` because `Read::RouterClients` had no devices.
     pub clients_from_status: bool,
+    /// Privacy-safe summary of `RouterClients` and `RouterStatus.clients` (counts & roles only).
+    pub clients_diag: String,
     /// None until its log has been read.
     pub events: Option<Vec<OutageEvent>>,
     /// What the recorder has counted.
@@ -313,6 +315,63 @@ impl AccountFeed {
             .is_ok();
         LIVE_EVERY
     }
+}
+
+fn format_index_info(reply: &Value) -> String {
+    let has_idx = reply["hasClientIndex"].as_bool();
+    let idx = reply["clientIndex"].as_u64();
+    match (has_idx, idx) {
+        (Some(true), Some(i)) => format!("hasClientIndex=true clientIndex={i}"),
+        (Some(true), None) => "hasClientIndex=true".into(),
+        _ => String::new(),
+    }
+}
+
+/// Counts entries by role/iface/id-presence without including any names, MACs, IPs, or IDs.
+fn format_client_diag(clients: &[Value], index_info: &str) -> String {
+    let mut roles: HashMap<String, usize> = HashMap::new();
+    let mut with_mac = 0usize;
+    let mut with_id = 0usize;
+    let mut with_name = 0usize;
+    for c in clients {
+        let role = match &c["role"] {
+            Value::Null => "(omitted)".to_owned(),
+            Value::String(s) if s.is_empty() => "(empty)".to_owned(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        *roles.entry(role).or_insert(0) += 1;
+        if c["macAddress"].as_str().is_some_and(|s| !s.is_empty()) {
+            with_mac += 1;
+        }
+        if c["clientId"].as_u64().is_some() {
+            with_id += 1;
+        }
+        if c["name"].as_str().is_some_and(|s| !s.is_empty())
+            || c["givenName"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            with_name += 1;
+        }
+    }
+    let mut role_pairs: Vec<_> = roles.into_iter().collect();
+    role_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let roles_str = if role_pairs.is_empty() {
+        "none".to_owned()
+    } else {
+        role_pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = format!(
+        "{} total [roles: {roles_str}; withMac={with_mac}, withClientId={with_id}, withName={with_name}]",
+        clients.len()
+    );
+    if !index_info.is_empty() {
+        out.push_str(&format!(" ({index_info})"));
+    }
+    out
 }
 
 fn lock(overview: &Mutex<Overview>) -> MutexGuard<'_, Overview> {
@@ -690,6 +749,7 @@ impl Worker {
 
     fn ask_router(&mut self, id: &str) -> Result<(), CloudError> {
         let mut reply = self.account.read(id, Read::RouterClients)?;
+        let clients_index_info = format_index_info(&reply);
         let now = now_ms();
         let router = &mut self.router;
         router.problem = None;
@@ -698,6 +758,7 @@ impl Worker {
             Value::Array(clients) => clients,
             _ => Vec::new(),
         };
+        let main_diag = format_client_diag(&router.clients, &clients_index_info);
         if let (Some(store), Some(dish)) = (&self.store, &self.showing) {
             router.usage = Usage::read(store, dish);
         }
@@ -717,6 +778,12 @@ impl Worker {
                 }
             }
         }
+        let status_clients = self.router.status["clients"].as_array();
+        let status_diag = match status_clients {
+            Some(list) => format_client_diag(list, &format_index_info(&self.router.status)),
+            None if self.router.status.is_object() => "no clients field".to_owned(),
+            None => "status not read yet".to_owned(),
+        };
         // The status carries a list too, which stands in when the first names no device.
         let router = &mut self.router;
         router.clients_from_status = false;
@@ -727,6 +794,15 @@ impl Worker {
             router.clients = listed.clone();
             router.clients_from_status = true;
         }
+        let recorded = router.usage.devices.len();
+        router.clients_diag = format!(
+            "RouterClients: {main_diag}\nRouterStatus: {status_diag}\nUsed fallback: {}\nSaved monthly device rows: {recorded}",
+            if router.clients_from_status {
+                "yes"
+            } else {
+                "no"
+            },
+        );
         for client in &router.clients {
             let (down, up) = network::rates(client);
             let speeds = router.speeds.entry(network::key(client)).or_default();

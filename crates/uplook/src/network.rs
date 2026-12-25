@@ -162,6 +162,25 @@ impl Network {
                          That is right if nothing is using this Starlink's WiFi or cable now."
                         );
                         ui.label(RichText::new(text).color(AMBER));
+                        if !router.clients_diag.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Details (counts and roles only — no names, addresses, or IDs):",
+                                )
+                                .color(MUTED)
+                                .size(11.5),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&router.clients_diag)
+                                        .color(MUTED)
+                                        .monospace()
+                                        .size(11.5),
+                                )
+                                .selectable(true),
+                            );
+                        }
                         return;
                     }
                     self.list(ui, router, devices);
