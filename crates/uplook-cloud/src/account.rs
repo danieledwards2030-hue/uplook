@@ -607,6 +607,61 @@ impl Account {
         Ok(reply["dishClearObstructionMap"].take())
     }
 
+    /// Rename one mesh node on the selected dish's main router via `wifiSetConfig`.
+    /// Reuses `mesh_name_refusal` and `build_mesh_configs` from `uplook-core` so every
+    /// other node is sent back unchanged (with `incarnation` stripped). Sent at most once.
+    pub fn rename_mesh_node(
+        &mut self,
+        router: &str,
+        mesh_configs: &serde_json::Map<String, Value>,
+        node_id: &str,
+        display_name: &str,
+    ) -> Result<Value, CloudError> {
+        let trimmed = display_name.trim();
+        if let Some(refusal) = uplook_core::router_config::mesh_name_refusal(trimmed) {
+            return Err(CloudError::Unreadable(match refusal {
+                "errors.meshNameEmpty" => "mesh node name cannot be empty",
+                _ => "invalid mesh node name",
+            }));
+        }
+        let body = uplook_core::router_config::build_router_config_request(
+            router,
+            &uplook_core::router_config::RouterConfigUpdate::MeshName {
+                device_id: node_id.to_owned(),
+                display_name: trimmed.to_owned(),
+            },
+            &uplook_core::router_config::RouterConfigContext {
+                networks: Vec::new(),
+                mesh_configs: mesh_configs.clone(),
+            },
+        )
+        .map_err(|_| CloudError::Unreadable("mesh node rename request could not be built"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+    }
+
+    /// Set custom DNS nameservers (up to 4 valid IP addresses) or turn custom DNS off
+    /// (empty list for Automatic / Starlink DNS) via `wifiSetConfig`. Sends only
+    /// `nameservers` and `applyNameservers: true`. Sent at most once.
+    pub fn set_custom_dns(
+        &mut self,
+        router: &str,
+        nameservers: &[String],
+    ) -> Result<Value, CloudError> {
+        let body = uplook_core::router_config::build_router_config_request(
+            router,
+            &uplook_core::router_config::RouterConfigUpdate::CustomDns {
+                nameservers: nameservers.to_vec(),
+            },
+            &uplook_core::router_config::RouterConfigContext::default(),
+        )
+        .map_err(|_| CloudError::Unreadable("invalid DNS server address"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+    }
+
     /// Ensure a fresh auth token exists before sending a user-initiated write so we can
     /// tell whether a login expiry happened before anything was sent.
     pub fn ensure_signed_in(&mut self) -> Result<(), CloudError> {

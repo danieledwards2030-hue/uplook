@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 pub use uplook_cloud::DeviceWriteOutcome;
 use uplook_cloud::{
     Account, CloudError, Device, DeviceKind, DeviceWriteRequest, LOCK_TIMEOUT, Read,
-    SavedRouterConfigs, ServiceLine, Session, SnowMeltMode, WriteHooks, execute_device_write,
-    main_router, number,
+    SavedMeshConfigs, SavedRouterConfigs, ServiceLine, Session, SnowMeltMode, WriteHooks,
+    execute_device_write, main_router, number,
 };
 use uplook_core::client_rates::usage_key;
 use uplook_core::host_identity::client_is_host;
@@ -277,6 +277,94 @@ enum WorkerMsg {
         baseline_uptime_s: Option<f64>,
         reply: Sender<MaintenanceOutcome>,
     },
+    ReadRouterConfig {
+        dish_id: String,
+        router_id: String,
+        reply: Sender<RouterConfigReadOutcome>,
+    },
+    RenameMeshNode {
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        node_id: String,
+        display_name: String,
+        allow_missing: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    },
+    SetCustomDns {
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        nameservers: Vec<String>,
+        reply: Sender<RouterConfigWriteOutcome>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshNodeInfo {
+    pub id: String,
+    pub display_name: String,
+    pub auth_label: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RouterConfigState {
+    pub country_code: Option<String>,
+    pub nameservers: Vec<String>,
+    /// `None` if `meshConfigs` was absent from the reply (missing is not proof of empty).
+    pub mesh_configs: Option<serde_json::Map<String, Value>>,
+    pub mesh_nodes: Vec<MeshNodeInfo>,
+    pub bypass_mode: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum RouterConfigReadOutcome {
+    Loaded {
+        dish_id: String,
+        router_id: String,
+        config: RouterConfigState,
+    },
+    DishSwitched,
+    SignedOut,
+    Failed {
+        dish_id: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum RouterConfigWriteOutcome {
+    Saved {
+        dish_name: String,
+        config: RouterConfigState,
+        message: String,
+    },
+    NeedsConfirmMissingMesh {
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        node_id: String,
+        display_name: String,
+        missing: Vec<String>,
+        message: String,
+    },
+    NoEffect {
+        dish_name: String,
+        config: RouterConfigState,
+        message: String,
+    },
+    Unconfirmed {
+        dish_name: String,
+        read_back: Option<RouterConfigState>,
+        message: String,
+    },
+    Refused {
+        dish_name: String,
+        message: String,
+    },
+    DishSwitched {
+        dish_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,7 +443,8 @@ impl AccountFeed {
             devices_read: None,
             router_read: None,
             router_log_read: None,
-            saved_configs: SavedRouterConfigs::load(configs_folder),
+            saved_configs: SavedRouterConfigs::load(configs_folder.clone()),
+            saved_mesh_configs: SavedMeshConfigs::load(configs_folder),
             store,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
@@ -517,6 +606,64 @@ impl AccountFeed {
         });
     }
 
+    /// Read `wifiGetConfig` once when Router settings opens (user-initiated only).
+    pub fn read_router_config(
+        &self,
+        dish_id: String,
+        router_id: String,
+        reply: Sender<RouterConfigReadOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::ReadRouterConfig {
+            dish_id,
+            router_id,
+            reply,
+        });
+    }
+
+    /// Rename one mesh node on the selected dish's main router (lock -> pre-read ->
+    /// missing-node guard -> single write -> single check afterward).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_mesh_node(
+        &self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        node_id: String,
+        display_name: String,
+        allow_missing: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::RenameMeshNode {
+            dish_id,
+            dish_name,
+            router_id,
+            node_id,
+            display_name,
+            allow_missing,
+            reply,
+        });
+    }
+
+    /// Set custom DNS nameservers (up to 4 valid IP addresses) or turn custom DNS off
+    /// (empty list for Automatic / Starlink DNS). Holds `router-write.lock` across
+    /// pre-read -> single write -> single check afterward.
+    pub fn set_custom_dns(
+        &self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        nameservers: Vec<String>,
+        reply: Sender<RouterConfigWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::SetCustomDns {
+            dish_id,
+            dish_name,
+            router_id,
+            nameservers,
+            reply,
+        });
+    }
+
     /// Call while the window can be seen. Loads when it is time, and returns how long
     /// to wait before calling again.
     pub fn keep_live(&self, network: bool) -> Duration {
@@ -626,6 +773,8 @@ struct Worker {
     /// Last complete `clientConfigs` seen per router id, kept on disk (`0600`).
     /// Never print or log its contents.
     saved_configs: SavedRouterConfigs,
+    /// Last complete `meshConfigs` seen per router id, kept on disk (`0600`).
+    saved_mesh_configs: SavedMeshConfigs,
     /// What the background recorder keeps. Only read here.
     store: Option<Store>,
 }
@@ -815,6 +964,46 @@ impl Worker {
                 } => {
                     let out =
                         self.run_maintenance_action(dish_id, dish_name, action, baseline_uptime_s);
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::ReadRouterConfig {
+                    dish_id,
+                    router_id,
+                    reply,
+                } => {
+                    let out = self.run_read_router_config(dish_id, router_id);
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::RenameMeshNode {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    node_id,
+                    display_name,
+                    allow_missing,
+                    reply,
+                } => {
+                    let out = self.run_rename_mesh_node(
+                        dish_id,
+                        dish_name,
+                        router_id,
+                        node_id,
+                        display_name,
+                        allow_missing,
+                    );
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::SetCustomDns {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    nameservers,
+                    reply,
+                } => {
+                    let out = self.run_set_custom_dns(dish_id, dish_name, router_id, nameservers);
                     let _ = reply.send(out);
                     wake();
                 }
@@ -1231,6 +1420,504 @@ impl Worker {
                         .into(),
                 }
             }
+        }
+    }
+
+    fn run_read_router_config(
+        &mut self,
+        dish_id: String,
+        router_id: String,
+    ) -> RouterConfigReadOutcome {
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return RouterConfigReadOutcome::DishSwitched;
+        }
+        match self.account.router_config(&router_id) {
+            Ok(raw) => match parse_router_config(&raw) {
+                Some(config) => {
+                    if let Some(ref map) = config.mesh_configs
+                        && !map.is_empty()
+                    {
+                        self.saved_mesh_configs.update(&router_id, map, false);
+                    }
+                    RouterConfigReadOutcome::Loaded {
+                        dish_id,
+                        router_id,
+                        config,
+                    }
+                }
+                None => RouterConfigReadOutcome::Failed {
+                    dish_id,
+                    message: "The router returned settings that could not be read.".into(),
+                },
+            },
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                RouterConfigReadOutcome::SignedOut
+            }
+            Err(_) => RouterConfigReadOutcome::Failed {
+                dish_id,
+                message: "Could not read settings from your router right now.".into(),
+            },
+        }
+    }
+
+    fn acquire_router_settings_lock(
+        &self,
+    ) -> Result<Option<uplook_cloud::RouterWriteGuard>, String> {
+        let Some(folder) = self.saved_configs.folder() else {
+            return Ok(None);
+        };
+        let ov = Arc::clone(&self.overview);
+        match uplook_cloud::acquire_router_lock(folder, LOCK_TIMEOUT, |waiting| {
+            lock(&ov).write_waiting_lock = waiting;
+        }) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(uplook_cloud::LockError::TimedOut) => Err(
+                "Timed out waiting for a rule to finish after 30 seconds. Nothing was sent.".into(),
+            ),
+            Err(_) => {
+                Err("Could not pause other router changes right now. Nothing was sent.".into())
+            }
+        }
+    }
+
+    fn classify_router_write_error(
+        &self,
+        res: Result<Value, CloudError>,
+    ) -> Result<Option<&'static str>, (bool, String)> {
+        match res {
+            Ok(_) => Ok(None),
+            Err(CloudError::Unreachable(_)) | Err(CloudError::Unreadable(_)) => {
+                Ok(Some("No reply arrived from your router."))
+            }
+            Err(CloudError::Device(dev)) if matches!(dev.http_status, Some(502..=504)) => {
+                Ok(Some("The connection timed out waiting for a reply."))
+            }
+            Err(CloudError::Device(dev)) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
+                Ok(Some("Your router did not answer in time."))
+            }
+            Err(CloudError::Device(dev))
+                if dev.grpc_status == 2.0 && matches!(dev.http_status, None | Some(200..=299)) =>
+            {
+                Ok(Some("The reply from your router could not be read."))
+            }
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                Err((
+                    true,
+                    "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
+                ))
+            }
+            Err(CloudError::Device(dev)) if dev.http_status.is_some() => Err((
+                false,
+                "Couldn't apply this change right now. Nothing was saved to send later.".into(),
+            )),
+            Err(CloudError::Device(_)) => Err((false, "Your router refused this change.".into())),
+            Err(CloudError::Http {
+                status: 502..=504, ..
+            }) => Ok(Some("The connection timed out waiting for a reply.")),
+            Err(CloudError::Http { .. }) => Err((
+                false,
+                "Couldn't apply this change right now. Nothing was saved to send later.".into(),
+            )),
+        }
+    }
+
+    fn run_rename_mesh_node(
+        &mut self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        node_id: String,
+        display_name: String,
+        allow_missing: bool,
+    ) -> RouterConfigWriteOutcome {
+        let trimmed = display_name.trim().to_owned();
+        if uplook_core::router_config::mesh_name_refusal(&trimmed).is_some() {
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Enter a name for this mesh node.".into(),
+            };
+        }
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        }
+        // Hold router-write.lock from the first read to the last.
+        let _lock = match self.acquire_router_settings_lock() {
+            Ok(g) => g,
+            Err(message) => {
+                return RouterConfigWriteOutcome::Refused { dish_name, message };
+            }
+        };
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        }
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
+        self.saved_mesh_configs.reload();
+
+        // Pre-read current router config under lock so other mesh nodes are preserved.
+        let raw_before = match self.account.router_config(&router_id) {
+            Ok(raw) => raw,
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+                };
+            }
+            Err(_) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: "Could not check your router first. Nothing was sent.".into(),
+                };
+            }
+        };
+        let Some(before) = parse_router_config(&raw_before) else {
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Your router returned settings that could not be read. Nothing was sent."
+                    .into(),
+            };
+        };
+        let Some(current_map) = before.mesh_configs.clone() else {
+            let missing = self
+                .saved_mesh_configs
+                .get(&router_id)
+                .map(|saved| uplook_cloud::find_missing_mesh_nodes(saved, &serde_json::Map::new()))
+                .unwrap_or_default();
+            if !allow_missing {
+                let msg = if missing.is_empty() {
+                    "Your router did not include its mesh node list. Nothing was sent.".into()
+                } else {
+                    format!(
+                        "Your router left out these mesh nodes: {}. Nothing was sent.",
+                        missing.join(", ")
+                    )
+                };
+                return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    node_id,
+                    display_name: trimmed,
+                    missing,
+                    message: msg,
+                };
+            }
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "That mesh node is missing from your router right now. Nothing was sent."
+                    .into(),
+            };
+        };
+        if !current_map.contains_key(&node_id) {
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "That mesh node is no longer listed by your router. Nothing was sent."
+                    .into(),
+            };
+        }
+        let missing = self
+            .saved_mesh_configs
+            .missing_nodes(&router_id, &current_map);
+        if !allow_missing && (current_map.is_empty() || !missing.is_empty()) {
+            let msg = if missing.is_empty() {
+                "Your router's mesh node list looks empty. Nothing was sent.".into()
+            } else {
+                format!(
+                    "Your router's mesh node list is missing: {}. Renaming now could drop them. Nothing was sent.",
+                    missing.join(", ")
+                )
+            };
+            return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
+                dish_id,
+                dish_name,
+                router_id,
+                node_id,
+                display_name: trimmed,
+                missing,
+                message: msg,
+            };
+        }
+
+        // Single narrow write (never retried).
+        let write_res = self
+            .account
+            .rename_mesh_node(&router_id, &current_map, &node_id, &trimmed);
+        let write_err = match self.classify_router_write_error(write_res) {
+            Ok(w) => w,
+            Err((true, msg)) => {
+                return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: None,
+                    message: msg,
+                };
+            }
+            Err((false, msg)) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: msg,
+                };
+            }
+        };
+
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            let msg = match write_err {
+                None => {
+                    "Sent, but you switched dishes before Uplook could check the result.".into()
+                }
+                Some(reason) => {
+                    format!("Sent ({reason}), and you switched dishes before Uplook could check.")
+                }
+            };
+            return RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: msg,
+            };
+        }
+
+        // Single check afterward.
+        let check = self.account.router_config(&router_id);
+        let verified = |cfg: &RouterConfigState| {
+            cfg.mesh_configs
+                .as_ref()
+                .and_then(|m| m.get(&node_id))
+                .and_then(|n| n["displayName"].as_str())
+                .map(str::trim)
+                == Some(trimmed.as_str())
+        };
+        match (write_err, check) {
+            (None, Ok(raw)) => {
+                let Some(cfg) = parse_router_config(&raw) else {
+                    return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_name,
+                        read_back: None,
+                        message: "Uplook couldn't confirm this because your router's reply could not be read.".into(),
+                    };
+                };
+                if let Some(ref map) = cfg.mesh_configs {
+                    self.saved_mesh_configs
+                        .update(&router_id, map, allow_missing);
+                }
+                if verified(&cfg) {
+                    RouterConfigWriteOutcome::Saved {
+                        dish_name,
+                        config: cfg,
+                        message: format!("Saved mesh node name \"{trimmed}\"."),
+                    }
+                } else {
+                    RouterConfigWriteOutcome::NoEffect {
+                        dish_name,
+                        config: cfg,
+                        message: "Your router accepted this change, but it still shows the previous mesh node name.".into(),
+                    }
+                }
+            }
+            (_, Err(CloudError::SignedOut)) => {
+                lock(&self.overview).signed_out = true;
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: None,
+                    message: "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
+                }
+            }
+            (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: "Uplook couldn't confirm this because your router couldn't be checked afterward.".into(),
+            },
+            (Some(reason), Ok(raw)) => {
+                let parsed = parse_router_config(&raw);
+                if let Some(ref cfg) = parsed
+                    && let Some(ref map) = cfg.mesh_configs
+                {
+                    self.saved_mesh_configs
+                        .update(&router_id, map, allow_missing);
+                }
+                let finding = match &parsed {
+                    Some(cfg) if verified(cfg) => "Checking afterward shows the new mesh node name.",
+                    Some(_) => "Checking afterward still shows the previous mesh node name.",
+                    None => "Your router's reply could not be read.",
+                };
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: parsed,
+                    message: format!("Uplook couldn't confirm this. {reason} {finding}"),
+                }
+            }
+            (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: format!(
+                    "Uplook couldn't confirm this. {reason} Checking afterward also failed."
+                ),
+            },
+        }
+    }
+
+    fn run_set_custom_dns(
+        &mut self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        nameservers: Vec<String>,
+    ) -> RouterConfigWriteOutcome {
+        let Some(normalized) = uplook_core::router_config::normalize_nameservers(&nameservers)
+        else {
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Enter up to 4 valid IP addresses. Nothing was sent.".into(),
+            };
+        };
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        }
+        // Hold router-write.lock from the first read to the last.
+        let _lock = match self.acquire_router_settings_lock() {
+            Ok(g) => g,
+            Err(message) => {
+                return RouterConfigWriteOutcome::Refused { dish_name, message };
+            }
+        };
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        }
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
+
+        // One approved read immediately before the change (to confirm router is reachable).
+        if let Err(err) = self.account.router_config(&router_id) {
+            if matches!(err, CloudError::SignedOut) {
+                lock(&self.overview).signed_out = true;
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+                };
+            }
+            return RouterConfigWriteOutcome::Refused {
+                dish_name,
+                message: "Could not check your router first. Nothing was sent.".into(),
+            };
+        }
+
+        // Single narrow write (never retried).
+        let write_res = self.account.set_custom_dns(&router_id, &normalized);
+        let write_err = match self.classify_router_write_error(write_res) {
+            Ok(w) => w,
+            Err((true, msg)) => {
+                return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: None,
+                    message: msg,
+                };
+            }
+            Err((false, msg)) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: msg,
+                };
+            }
+        };
+
+        if self.showing.as_deref() != Some(dish_id.as_str()) {
+            let msg = match write_err {
+                None => {
+                    "Sent, but you switched dishes before Uplook could check the result.".into()
+                }
+                Some(reason) => {
+                    format!("Sent ({reason}), and you switched dishes before Uplook could check.")
+                }
+            };
+            return RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: msg,
+            };
+        }
+
+        // Single check afterward.
+        let check = self.account.router_config(&router_id);
+        let verified = |cfg: &RouterConfigState| {
+            let actual = uplook_core::router_config::normalize_nameservers(&cfg.nameservers);
+            actual.as_deref() == Some(normalized.as_slice())
+        };
+        let label = if normalized.is_empty() {
+            "Automatic (Starlink)".to_owned()
+        } else {
+            normalized.join(", ")
+        };
+        match (write_err, check) {
+            (None, Ok(raw)) => {
+                let Some(cfg) = parse_router_config(&raw) else {
+                    return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_name,
+                        read_back: None,
+                        message: "Uplook couldn't confirm this because your router's reply could not be read.".into(),
+                    };
+                };
+                if verified(&cfg) {
+                    RouterConfigWriteOutcome::Saved {
+                        dish_name,
+                        config: cfg,
+                        message: format!("Saved DNS setting: {label}."),
+                    }
+                } else {
+                    RouterConfigWriteOutcome::NoEffect {
+                        dish_name,
+                        config: cfg,
+                        message: "Your router accepted this change, but it still shows the previous DNS setting.".into(),
+                    }
+                }
+            }
+            (_, Err(CloudError::SignedOut)) => {
+                lock(&self.overview).signed_out = true;
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: None,
+                    message: "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
+                }
+            }
+            (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: "Uplook couldn't confirm this because your router couldn't be checked afterward.".into(),
+            },
+            (Some(reason), Ok(raw)) => {
+                let parsed = parse_router_config(&raw);
+                let finding = match &parsed {
+                    Some(cfg) if verified(cfg) => "Checking afterward shows the new DNS setting.",
+                    Some(_) => "Checking afterward still shows the previous DNS setting.",
+                    None => "Your router's reply could not be read.",
+                };
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_name,
+                    read_back: parsed,
+                    message: format!("Uplook couldn't confirm this. {reason} {finding}"),
+                }
+            }
+            (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_name,
+                read_back: None,
+                message: format!(
+                    "Uplook couldn't confirm this. {reason} Checking afterward also failed."
+                ),
+            },
         }
     }
 
@@ -1733,4 +2420,76 @@ pub fn verify_dish_change(change: &DishConfigChange, actual: &DishConfigState) -
             actual.swupdate_three_day_deferral_enabled == *enabled
         }
     }
+}
+
+fn mesh_auth_label(val: &Value) -> &'static str {
+    match val {
+        Value::String(s) => match s.as_str() {
+            "MESH_AUTH_TRUSTED" => "Trusted",
+            "MESH_AUTH_NEW" => "New (not yet trusted)",
+            "MESH_AUTH_UNTRUSTED" => "Not trusted",
+            _ => "Unknown",
+        },
+        Value::Number(n) => match n.as_u64() {
+            Some(2) => "Trusted",
+            Some(1) => "New (not yet trusted)",
+            Some(3) => "Not trusted",
+            _ => "Unknown",
+        },
+        _ => "Unknown",
+    }
+}
+
+/// Parse a `wifiGetConfig` reply (`wifiConfig` object). Returns `None` if not an object.
+/// On a successful read, omitted `nameservers` means empty (Automatic / Starlink DNS),
+/// while omitted `meshConfigs` stays `None` because a missing list is not proof it is empty.
+pub fn parse_router_config(raw: &Value) -> Option<RouterConfigState> {
+    let obj = raw.as_object()?;
+    let country_code = obj
+        .get("countryCode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let nameservers = obj
+        .get("nameservers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mesh_configs = obj.get("meshConfigs").and_then(Value::as_object).cloned();
+    let mut mesh_nodes = Vec::new();
+    if let Some(ref map) = mesh_configs {
+        for (id, node) in map {
+            let display_name = node["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unnamed mesh node")
+                .to_owned();
+            let auth_label = mesh_auth_label(&node["auth"]).to_owned();
+            mesh_nodes.push(MeshNodeInfo {
+                id: id.clone(),
+                display_name,
+                auth_label,
+            });
+        }
+        mesh_nodes.sort_by(|a, b| a.display_name.cmp(&b.display_name).then(a.id.cmp(&b.id)));
+    }
+    let bypass_mode = obj
+        .get("bypassMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(RouterConfigState {
+        country_code,
+        nameservers,
+        mesh_configs,
+        mesh_nodes,
+        bypass_mode,
+    })
 }

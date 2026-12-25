@@ -774,3 +774,103 @@ pub fn execute_device_write(
         DeviceWriteOutcome::Confirmed { message: base_msg }
     }
 }
+
+pub const SAVED_MESH_CONFIGS_FILE: &str = "router-mesh-configs.json";
+
+/// Per-router last complete `meshConfigs` map, stored on disk with user-only permissions
+/// (`0600` on Unix) so missing/shortened mesh lists are caught even across restarts.
+#[derive(Debug, Default)]
+pub struct SavedMeshConfigs {
+    folder: Option<PathBuf>,
+    routers: HashMap<String, serde_json::Map<String, Value>>,
+}
+
+impl SavedMeshConfigs {
+    pub fn load(folder: Option<PathBuf>) -> Self {
+        let routers = folder
+            .as_deref()
+            .and_then(|dir| fs::read_to_string(dir.join(SAVED_MESH_CONFIGS_FILE)).ok())
+            .and_then(|text| {
+                serde_json::from_str::<HashMap<String, serde_json::Map<String, Value>>>(&text).ok()
+            })
+            .unwrap_or_default();
+        Self { folder, routers }
+    }
+
+    pub fn reload(&mut self) {
+        let Some(dir) = self.folder.as_deref() else {
+            return;
+        };
+        if let Ok(text) = fs::read_to_string(dir.join(SAVED_MESH_CONFIGS_FILE))
+            && let Ok(routers) =
+                serde_json::from_str::<HashMap<String, serde_json::Map<String, Value>>>(&text)
+        {
+            self.routers = routers;
+        }
+    }
+
+    pub fn get(&self, router_id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.routers.get(router_id)
+    }
+
+    /// Return human-readable names for any previously saved mesh nodes absent from `current`.
+    pub fn missing_nodes(
+        &self,
+        router_id: &str,
+        current: &serde_json::Map<String, Value>,
+    ) -> Vec<String> {
+        let Some(existing) = self.routers.get(router_id) else {
+            return Vec::new();
+        };
+        find_missing_mesh_nodes(existing, current)
+    }
+
+    /// Update stored mesh nodes for `router_id`. Refuses empty or shortened maps unless
+    /// `allow_shorter` is true (user confirmed sending anyway).
+    pub fn update(
+        &mut self,
+        router_id: &str,
+        entries: &serde_json::Map<String, Value>,
+        allow_shorter: bool,
+    ) -> bool {
+        if entries.is_empty() && !allow_shorter {
+            return false;
+        }
+        if !allow_shorter
+            && let Some(existing) = self.routers.get(router_id)
+            && existing.keys().any(|k| !entries.contains_key(k))
+        {
+            return false;
+        }
+        if entries.is_empty() {
+            self.routers.remove(router_id);
+        } else {
+            self.routers.insert(router_id.to_owned(), entries.clone());
+        }
+        if let Some(dir) = self.folder.as_deref() {
+            let _ = write_private_json(dir, SAVED_MESH_CONFIGS_FILE, &self.routers);
+        }
+        true
+    }
+}
+
+/// Human-readable labels for mesh nodes present in `expected` but absent from `current`.
+pub fn find_missing_mesh_nodes(
+    expected: &serde_json::Map<String, Value>,
+    current: &serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (id, node) in expected {
+        if !current.contains_key(id) {
+            let label = node["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Unnamed mesh node".into());
+            missing.push(label);
+        }
+    }
+    missing.sort();
+    missing
+}

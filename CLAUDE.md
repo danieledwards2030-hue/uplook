@@ -40,9 +40,10 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   through there, one at a time, because Starlink may replace it on any refresh.
 - `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for, `dish_config` (`dishGetConfig`), `router_config` (`wifiGetConfig`),
-  and the narrow `set_device_paused`, `rename_device`, `set_snow_melt_mode`,
-  `set_sleep_schedule_changes`, `set_update_window`, `set_update_deferral`,
-  `reboot_dish`, `reboot_router`, and `clear_obstruction_map` requests.
+  and the narrow `set_device_paused`, `rename_device`, `rename_mesh_node`,
+  `set_custom_dns`, `set_snow_melt_mode`, `set_sleep_schedule_changes`,
+  `set_update_window`, `set_update_deferral`, `reboot_dish`, `reboot_router`,
+  and `clear_obstruction_map` requests.
   Do not add a general "send any request".
 
 ## Checking work

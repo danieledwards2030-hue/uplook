@@ -268,18 +268,99 @@ def encode_client_config(c: dict) -> bytes:
     return out
 
 
-def encode_wifi_config_response(client_configs) -> bytes:
+def encode_mesh_config(node: dict) -> bytes:
+    out = b""
+    if node.get("displayName"):
+        out += f_str(1, node["displayName"])
+    if node.get("auth"):
+        out += f_varint(3, int(node["auth"]))
+    if node.get("incarnation"):
+        out += f_varint(7, int(node["incarnation"]))
+    if node.get("hardwareVersion"):
+        out += f_str(9, node["hardwareVersion"])
+    return out
+
+
+def decode_mesh_config(buf: bytes) -> dict:
+    node = {"displayName": "", "auth": 0, "incarnation": 0, "hardwareVersion": ""}
+    for f, wt, v in iter_proto_fields(buf):
+        if f == 1 and wt == 2:
+            node["displayName"] = v.decode("utf-8", "ignore")
+        elif f == 3 and wt == 0:
+            node["auth"] = int(v)
+        elif f == 7 and wt == 0:
+            node["incarnation"] = int(v)
+        elif f == 9 and wt == 2:
+            node["hardwareVersion"] = v.decode("utf-8", "ignore")
+    return node
+
+
+def decode_wifi_set_config_ext(payload: bytes):
+    apply_clients = False
+    clients = []
+    apply_mesh = False
+    mesh_configs = {}
+    apply_ns = False
+    nameservers = []
+    for f, wt, v in iter_proto_fields(payload):
+        if f == 1 and wt == 2:  # wifi_config
+            for cf, cwt, cv in iter_proto_fields(v):
+                if cf == 1089 and cwt == 0:
+                    apply_clients = bool(cv)
+                elif cf == 74 and cwt == 2:
+                    clients.append(decode_client_config(cv))
+                elif cf == 1033 and cwt == 0:
+                    apply_mesh = bool(cv)
+                elif cf == 33 and cwt == 2:
+                    k, val = "", {}
+                    for mf, mwt, mv in iter_proto_fields(cv):
+                        if mf == 1 and mwt == 2:
+                            k = mv.decode("utf-8", "ignore")
+                        elif mf == 2 and mwt == 2:
+                            val = decode_mesh_config(mv)
+                    if k:
+                        mesh_configs[k] = val
+                elif cf == 1054 and cwt == 0:
+                    apply_ns = bool(cv)
+                elif cf == 30 and cwt == 2:
+                    nameservers.append(cv.decode("utf-8", "ignore"))
+    return apply_clients, clients, apply_mesh, mesh_configs, apply_ns, nameservers
+
+
+def encode_wifi_config_response(
+    client_configs, country_code: str = "US", mesh_configs=None, nameservers=None
+) -> bytes:
     wc = b""
+    if country_code:
+        wc += f_str(3, country_code)
     if client_configs is not None:
         for c in client_configs:
             wc += f_bytes(74, encode_client_config(c))
+    if mesh_configs is not None:
+        for k, node in mesh_configs.items():
+            entry = f_str(1, k) + f_bytes(2, encode_mesh_config(node))
+            wc += f_bytes(33, entry)
+    if nameservers is not None:
+        for ns in nameservers:
+            wc += f_str(30, ns)
     return f_bytes(3009, f_bytes(1, wc))
 
 
-def encode_wifi_set_config_response(client_configs: list) -> bytes:
+def encode_wifi_set_config_response(
+    client_configs: list, country_code: str = "US", mesh_configs=None, nameservers=None
+) -> bytes:
     wc = b""
+    if country_code:
+        wc += f_str(3, country_code)
     for c in client_configs:
         wc += f_bytes(74, encode_client_config(c))
+    if mesh_configs is not None:
+        for k, node in mesh_configs.items():
+            entry = f_str(1, k) + f_bytes(2, encode_mesh_config(node))
+            wc += f_bytes(33, entry)
+    if nameservers is not None:
+        for ns in nameservers:
+            wc += f_str(30, ns)
     return f_bytes(3001, f_bytes(1, wc))
 
 
@@ -754,6 +835,22 @@ class State:
         self.dish_configs = {
             DISH_ID: default_dish_config(),
             DISH_ID_2: default_dish_config(),
+        }
+        self.country_code = "US"
+        self.nameservers = []
+        self.mesh_configs = {
+            "Router-mesh-001": {
+                "displayName": "Office Mesh",
+                "auth": 2,  # MESH_AUTH_TRUSTED
+                "incarnation": 3,
+                "hardwareVersion": "v3_proto",
+            },
+            "Router-mesh-002": {
+                "displayName": "Garage Node",
+                "auth": 1,  # MESH_AUTH_NEW
+                "incarnation": 1,
+                "hardwareVersion": "v3_proto",
+            },
         }
         # Initial router clientConfigs with multiple devices, schedules, and groups.
         self.client_configs = [
@@ -1425,13 +1522,26 @@ def make_handler(state: State):
                             cfgs = [c for c in json.loads(json.dumps(st.client_configs)) if c["clientId"] != 103]
                         return grpc_frame(encode_wifi_config_response(cfgs))
                     cfgs = json.loads(json.dumps(st.client_configs))
-                return grpc_frame(encode_wifi_config_response(cfgs))
+                    mesh = json.loads(json.dumps(st.mesh_configs))
+                    ns = list(st.nameservers)
+                    cc = st.country_code
+                return grpc_frame(encode_wifi_config_response(cfgs, cc, mesh, ns))
             if op == 3001:  # wifiSetConfig
-                apply_clients, new_clients = decode_wifi_set_config(op_payload)
+                apply_clients, new_clients, apply_mesh, new_mesh, apply_ns, new_ns = (
+                    decode_wifi_set_config_ext(op_payload)
+                )
                 with st.lock:
                     st.router_set_config_calls += 1
                     st.write_history.append(
-                        {"target": target, "applyClientConfigs": apply_clients, "clientConfigs": new_clients}
+                        {
+                            "target": target,
+                            "applyClientConfigs": apply_clients,
+                            "clientConfigs": new_clients,
+                            "applyMeshConfigs": apply_mesh,
+                            "meshConfigs": new_mesh,
+                            "applyNameservers": apply_ns,
+                            "nameservers": new_ns,
+                        }
                     )
                     if sc == "write-dish-offline":
                         return grpc_frame(b"", status=14, message="dish unreachable")
@@ -1439,7 +1549,11 @@ def make_handler(state: State):
                         return grpc_frame(b"", status=7, message="write refused by router")
                     if sc == "write-no-effect":
                         # Accepts OK but silently drops the change (read-back must catch this).
-                        return grpc_frame(encode_wifi_set_config_response(st.client_configs))
+                        return grpc_frame(
+                            encode_wifi_set_config_response(
+                                st.client_configs, st.country_code, st.mesh_configs, st.nameservers
+                            )
+                        )
                     if sc == "write-list-changed" and not st.list_mutated_once:
                         st.list_mutated_once = True
                         st.client_configs.append(
@@ -1455,31 +1569,55 @@ def make_handler(state: State):
                     if sc in ("write-lost-reply-applied", "write-lost-reply-no-readback"):
                         if apply_clients:
                             st.client_configs = new_clients
+                        if apply_mesh:
+                            st.mesh_configs = new_mesh
+                        if apply_ns:
+                            st.nameservers = new_ns
                         return None  # Drop TCP connection after applying!
                     if sc == "write-lost-reply-status14":
                         if apply_clients:
                             st.client_configs = new_clients
+                        if apply_mesh:
+                            st.mesh_configs = new_mesh
+                        if apply_ns:
+                            st.nameservers = new_ns
                         return grpc_frame(b"", status=14, message="relay timeout after send")
                     if sc == "write-expired-after-send":
                         if apply_clients:
                             st.client_configs = new_clients
+                        if apply_mesh:
+                            st.mesh_configs = new_mesh
+                        if apply_ns:
+                            st.nameservers = new_ns
                         return grpc_frame(b"", status=16, message="session expired after send")
                     if sc == "write-http-504-applied":
                         if apply_clients:
                             st.client_configs = new_clients
+                        if apply_mesh:
+                            st.mesh_configs = new_mesh
+                        if apply_ns:
+                            st.nameservers = new_ns
                         return ("HTTP", 504, b"Gateway Timeout")
                     if sc == "write-http-504-not-applied":
                         return ("HTTP", 504, b"Gateway Timeout")
                     if sc == "write-unreadable-applied":
                         if apply_clients:
                             st.client_configs = new_clients
+                        if apply_mesh:
+                            st.mesh_configs = new_mesh
+                        if apply_ns:
+                            st.nameservers = new_ns
                         return ("HTTP", 200, b"\x00\x00\x00\x00\xfftruncated")
                     if sc == "write-corrupt-other-no-effect":
                         # Leaves target unchanged, silently erases 101's name for read-back!
                         for c in st.client_configs:
                             if c["clientId"] == 101:
                                 c["givenName"] = ""
-                        return grpc_frame(encode_wifi_set_config_response(st.client_configs))
+                        return grpc_frame(
+                            encode_wifi_set_config_response(
+                                st.client_configs, st.country_code, st.mesh_configs, st.nameservers
+                            )
+                        )
                     if sc == "write-corrupt-other":
                         if apply_clients:
                             st.client_configs = new_clients
@@ -1488,11 +1626,22 @@ def make_handler(state: State):
                             if c["clientId"] == 101:
                                 c["givenName"] = ""
                         cfgs = json.loads(json.dumps(st.client_configs))
-                        return grpc_frame(encode_wifi_set_config_response(cfgs))
+                        return grpc_frame(
+                            encode_wifi_set_config_response(
+                                cfgs, st.country_code, st.mesh_configs, st.nameservers
+                            )
+                        )
                     if apply_clients:
                         st.client_configs = new_clients
+                    if apply_mesh:
+                        st.mesh_configs = new_mesh
+                    if apply_ns:
+                        st.nameservers = new_ns
                     cfgs = json.loads(json.dumps(st.client_configs))
-                return grpc_frame(encode_wifi_set_config_response(cfgs))
+                    mesh = json.loads(json.dumps(st.mesh_configs))
+                    ns = list(st.nameservers)
+                    cc = st.country_code
+                return grpc_frame(encode_wifi_set_config_response(cfgs, cc, mesh, ns))
             if op == 1027:  # startSpeedtest
                 with st.lock:
                     st.start_calls += 1

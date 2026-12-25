@@ -813,7 +813,9 @@ impl App {
                     dish_id,
                     dish_name,
                     router_id,
+                    router_bypass,
                     dish_off_reason,
+                    dish_not_answering,
                     waiting_lock,
                     router_status,
                     client_count,
@@ -828,12 +830,19 @@ impl App {
                     } else {
                         None
                     };
+                    let not_answering =
+                        ov.internet_unreachable || ov.dish_quiet || ov.dish_unreachable;
                     let dish_name = ov
                         .dish_names
                         .get(ov.chosen)
                         .and_then(|n| n.as_deref())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                    let bypass = ov
+                        .main_router
+                        .as_ref()
+                        .err()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains("bypass"));
                     let rid = ov.main_router.as_ref().ok().cloned();
                     let rs = ov
                         .router
@@ -845,7 +854,9 @@ impl App {
                         ov.dish.clone(),
                         dish_name,
                         rid,
+                        bypass,
                         off,
+                        not_answering,
                         ov.write_waiting_lock,
                         rs,
                         count,
@@ -855,12 +866,35 @@ impl App {
                         None,
                         "Dish".into(),
                         None,
+                        false,
                         Some("not signed in to Starlink."),
+                        false,
                         false,
                         None,
                         None,
                     )
                 };
+                let asleep_reason = if self.account.is_some()
+                    && !self.login_expired
+                    && dish_not_answering
+                    && let Some(folder) = self.dish_configs_folder()
+                    && let Some(id) = dish_id.as_deref()
+                    && let Some((
+                        uplook_recorder::dish_settings::SleepStatus::Asleep {
+                            wake_local_label,
+                            ..
+                        },
+                        _,
+                    )) = uplook_recorder::dish_settings::saved_sleep_status(
+                        &folder,
+                        id,
+                        feed::now_ms(),
+                    ) {
+                    Some(format!("this dish is asleep until {wake_local_label}."))
+                } else {
+                    None
+                };
+                let effective_off = asleep_reason.as_deref().or(dish_off_reason);
                 let active_alerts = self.alerts.active_dish_alert_keys();
                 self.router_settings.show(
                     ui,
@@ -869,7 +903,8 @@ impl App {
                     dish_id.as_deref(),
                     &dish_name,
                     router_id.as_deref(),
-                    dish_off_reason,
+                    router_bypass,
+                    effective_off,
                     waiting_lock,
                     &shown.status,
                     router_status.as_ref(),
