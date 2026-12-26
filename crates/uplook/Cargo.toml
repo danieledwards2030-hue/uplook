@@ -5,14 +5,47 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["file-vault"]
+file-vault = ["uplook-cloud/file-vault", "uplook-recorder/file-vault"]
+app-store = ["uplook-cloud/app-store", "uplook-recorder/app-store"]
+
 [dependencies]
 uplook-core.workspace = true
 uplook-device.workspace = true
-uplook-cloud.workspace = true
-uplook-recorder.workspace = true
+uplook-cloud = { workspace = true, default-features = false }
+uplook-recorder = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 egui_plot = "0.39"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSGeometry",
+    "NSHTTPCookie",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKHTTPCookieStore",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+] }

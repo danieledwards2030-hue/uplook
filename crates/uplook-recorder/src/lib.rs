@@ -18,14 +18,43 @@ pub use usage::{Usage, is_device};
 
 use std::path::PathBuf;
 
-/// The folder's name.
+/// The folder's name for unsandboxed builds.
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 const NAME: &str = "uplook";
+
+/// Shared App Group identifier for Mac App Store builds.
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub const APP_GROUP: &str = "group.net.etherealpulse.uplook.shared";
 
 pub(crate) fn now_ms() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
 
+/// Where the history, rules, preferences, and locks are kept.
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub fn folder() -> Result<PathBuf, String> {
+    use objc2_foundation::{NSFileManager, NSString};
+    let fm = NSFileManager::defaultManager();
+    let gid = NSString::from_str(APP_GROUP);
+    let url = fm
+        .containerURLForSecurityApplicationGroupIdentifier(&gid)
+        .ok_or("macOS did not return the shared App Group container")?;
+    let path = url
+        .path()
+        .ok_or("shared App Group container has no filesystem path")?;
+    let folder = PathBuf::from(path.to_string()).join("uplook");
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let private = std::fs::Permissions::from_mode(0o700);
+        let _ = std::fs::set_permissions(&folder, private);
+    }
+    Ok(folder)
+}
+
 /// Where the login and the history are kept.
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 pub fn folder() -> Result<PathBuf, String> {
     let folder = dirs::data_local_dir()
         .ok_or("this system names no folder for app data")?

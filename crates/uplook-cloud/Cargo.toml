@@ -5,18 +5,25 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["file-vault"]
+file-vault = ["dep:chacha20poly1305", "dep:keyring"]
+app-store = []
+
 [dependencies]
 uplook-core.workspace = true
 uplook-device.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.10", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+keyring = { version = "3", features = ["apple-native"], optional = true }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSBundle", "NSDictionary", "NSObject", "NSString"] }
 [target.'cfg(windows)'.dependencies]
-keyring = { version = "3", features = ["windows-native"] }
+keyring = { version = "3", features = ["windows-native"], optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"], optional = true }

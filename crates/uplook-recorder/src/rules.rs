@@ -2,7 +2,7 @@
 //! ownership records, retry policy, and shared evaluation/execution used by both
 //! the desktop app and the background recorder.
 
-use crate::host::{DevicePrefs, detect_host_identity, joined_component};
+use crate::host::{DevicePrefs, client_matches_host, detect_host_identity, joined_component};
 use crate::store::Store;
 use crate::{notify, usage};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use uplook_core::device_pause::{
     DevicePause, DevicePauses, PauseAction, PauseState, blocks_landed, clear_settled_overrides,
     forget_settled, note_pause, released_by_hand,
 };
-use uplook_core::host_identity::{HostNetworkIdentity, client_is_host};
+use uplook_core::host_identity::HostNetworkIdentity;
 use uplook_core::local_time::wall;
 use uplook_core::schedule::{Schedule, ScheduleMode};
 
@@ -1005,7 +1005,7 @@ pub fn check_host_for_pause(
     }
     let mut any_detected = false;
     for client in live_clients {
-        if client_is_host(client, auto_host) {
+        if client_matches_host(client, auto_host) {
             any_detected = true;
             protected.insert(usage_key(
                 client["clientId"].as_u64(),
@@ -1018,8 +1018,8 @@ pub fn check_host_for_pause(
         protected.extend(joined_component(joined, &s));
     }
     let is_self = protected.contains(target_key)
-        || client_is_host(target, auto_host)
-        || config_entry.is_some_and(|c| client_is_host(c, auto_host));
+        || client_matches_host(target, auto_host)
+        || config_entry.is_some_and(|c| client_matches_host(c, auto_host));
     if is_self {
         return Err(
             "Refused to pause this computer — pausing yourself would disconnect Uplook.".into(),

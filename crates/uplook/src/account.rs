@@ -17,11 +17,11 @@ use uplook_cloud::{
     execute_device_write, main_router, number,
 };
 use uplook_core::client_rates::usage_key;
-use uplook_core::host_identity::client_is_host;
 use uplook_core::telemetry::{
     OutageEvent, TelemetryAccumulator, TelemetrySample, decode_wifi_history_events,
 };
 use uplook_recorder::dish_settings::{DishConfigState, parse_dish_config, save_dish_config};
+use uplook_recorder::host::client_matches_host;
 use uplook_recorder::{SkySnapshot, Store, Usage, is_device};
 
 /// The cadence the user asked for, and the dish's own over a local network. Each asks
@@ -2030,8 +2030,8 @@ impl Worker {
                 let target_key = usage_key(Some(self.client_id), self.live["macAddress"].as_str());
                 let is_self = self.safety.protected_keys.contains(&target_key)
                     || all_protected.contains(&target_key)
-                    || client_is_host(self.live, &fresh_host)
-                    || config_entry.is_some_and(|c| client_is_host(c, &fresh_host));
+                    || client_matches_host(self.live, &fresh_host)
+                    || config_entry.is_some_and(|c| client_matches_host(c, &fresh_host));
                 if is_self {
                     return Err(format!(
                         "Refused to pause {} — pausing yourself would disconnect Uplook.",

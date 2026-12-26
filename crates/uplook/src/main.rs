@@ -15,6 +15,7 @@ mod events;
 mod feed;
 mod login;
 mod look;
+mod macos_signin;
 mod network;
 mod overview;
 mod plan;

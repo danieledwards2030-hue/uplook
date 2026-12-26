@@ -6,11 +6,55 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use uplook_core::client_rates::usage_key;
-use uplook_core::host_identity::{HostNetworkIdentity, client_is_host, identity_from_env};
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+use uplook_core::host_identity::identity_from_env;
+use uplook_core::host_identity::{HostNetworkIdentity, client_is_host};
 
 pub const PREFS_FILE: &str = "device-prefs.json";
+/// Placeholder locally-administered MAC that macOS 27+ reportedly returns to ordinary apps.
+pub const PLACEHOLDER_MAC: &str = "02:00:00:00:00:00";
+const ZERO_MAC: &str = "00:00:00:00:00:00";
+
+fn is_ignored_mac(mac: &str) -> bool {
+    let lower = mac.trim().to_lowercase();
+    lower.is_empty() || lower == PLACEHOLDER_MAC || lower == ZERO_MAC
+}
+
+fn is_ignored_ip(ip: &str) -> bool {
+    let clean = ip.split('%').next().unwrap_or(ip).trim().to_lowercase();
+    clean.is_empty()
+        || clean == "0.0.0.0"
+        || clean.starts_with("127.")
+        || clean.starts_with("169.254.")
+        || clean == "::"
+        || clean == "::1"
+        || clean.starts_with("fe80:")
+}
+
+/// Remove placeholder MACs (`02:00:00:00:00:00`, `00:00:00:00:00:00`) and loopback/link-local IPs.
+pub fn sanitize_host_identity(mut id: HostNetworkIdentity) -> HostNetworkIdentity {
+    id.mac_addresses.retain(|m| !is_ignored_mac(m));
+    id.mac_addresses.sort();
+    id.mac_addresses.dedup();
+    id.ip_addresses.retain(|ip| !is_ignored_ip(ip));
+    id.ip_addresses.sort();
+    id.ip_addresses.dedup();
+    id
+}
+
+/// Wrapper over `client_is_host` that always ignores `02:00:00:00:00:00` and link-local/loopback IPs.
+pub fn client_matches_host(client: &Value, auto_host: &HostNetworkIdentity) -> bool {
+    let clean_host = sanitize_host_identity(auto_host.clone());
+    if let Some(mac) = client["macAddress"].as_str()
+        && is_ignored_mac(mac)
+    {
+        let mut scrubbed = client.clone();
+        scrubbed["macAddress"] = Value::String(String::new());
+        return client_is_host(&scrubbed, &clean_host);
+    }
+    client_is_host(client, &clean_host)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,8 +165,8 @@ pub fn joined_component(joined: &[(String, String)], seed: &str) -> HashSet<Stri
 }
 
 /// Every client key that represents this computer:
-/// - ALL live entries matching `client_is_host` (WiFi, Ethernet, IPv4, IPv6, MAC)
-/// - the user-picked host key for this dish (even if it differs from auto-detected)
+/// - ALL live entries matching `client_matches_host` (WiFi, Ethernet, IPv4, IPv6, real MAC)
+/// - the user-picked host key for this dish (even if it differs from auto-detection)
 /// - ANY record joined with any of the above.
 pub fn host_key_set(
     clients: &[Value],
@@ -130,12 +174,13 @@ pub fn host_key_set(
     chosen_host: Option<&str>,
     joined: &[(String, String)],
 ) -> HashSet<String> {
+    let clean_host = sanitize_host_identity(auto_host.clone());
     let mut keys = HashSet::new();
     if let Some(chosen) = chosen_host {
         keys.insert(chosen.to_owned());
     }
     for client in clients {
-        if client_is_host(client, auto_host) {
+        if client_matches_host(client, &clean_host) {
             keys.insert(usage_key(
                 client["clientId"].as_u64(),
                 client["macAddress"].as_str(),
@@ -158,66 +203,102 @@ pub fn is_host_client(
     auto_host: &HostNetworkIdentity,
     chosen_host: Option<&str>,
 ) -> bool {
-    chosen_host == Some(key) || client_is_host(client, auto_host)
+    chosen_host == Some(key) || client_matches_host(client, auto_host)
 }
 
-/// Detect local IP and MAC addresses of this computer so Uplook never pauses itself.
+/// Detect local IP and MAC addresses of this computer via `getifaddrs` (no `ifconfig` subprocess).
+/// Ignores `02:00:00:00:00:00`, `00:00:00:00:00:00`, loopback, unspecified, and link-local addresses.
 /// Shared by both the desktop app and the background recorder. Never reads or logs credentials.
 pub fn detect_host_identity() -> HostNetworkIdentity {
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     if let Some(env_id) = identity_from_env(|name| std::env::var(name).ok()) {
-        return env_id;
+        return sanitize_host_identity(env_id);
     }
+
     let mut macs = Vec::new();
     let mut ips = Vec::new();
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        if let Ok(output) = Command::new("ifconfig").output()
-            && output.status.success()
-        {
-            parse_ifconfig(
-                &String::from_utf8_lossy(&output.stdout),
-                &mut macs,
-                &mut ips,
-            );
-        }
-    }
+    read_getifaddrs(&mut macs, &mut ips);
 
-    macs.sort();
-    macs.dedup();
-    ips.sort();
-    ips.dedup();
-    HostNetworkIdentity {
+    sanitize_host_identity(HostNetworkIdentity {
         mac_addresses: macs,
         ip_addresses: ips,
         client_id: None,
-    }
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn parse_ifconfig(text: &str, macs: &mut Vec<String>, ips: &mut Vec<String>) {
-    for raw in text.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("ether ") {
-            if let Some(mac) = rest.split_whitespace().next()
-                && mac.contains(':')
-            {
-                macs.push(mac.to_lowercase());
+fn read_getifaddrs(macs: &mut Vec<String>, ips: &mut Vec<String>) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 || head.is_null() {
+        return;
+    }
+
+    let mut cur = head;
+    while !cur.is_null() {
+        unsafe {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let is_up = (flags & libc::IFF_UP) != 0;
+            let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+            if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                let family = (*ifa.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let s = ip.to_string();
+                    if !is_ignored_ip(&s) {
+                        ips.push(s);
+                    }
+                } else if family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let s = ip.to_string().to_lowercase();
+                    if !is_ignored_ip(&s) {
+                        ips.push(s);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if family == libc::AF_LINK {
+                    let sdl = &*(ifa.ifa_addr as *const libc::sockaddr_dl);
+                    let alen = sdl.sdl_alen as usize;
+                    let nlen = sdl.sdl_nlen as usize;
+                    if alen == 6 && nlen + alen <= sdl.sdl_data.len() {
+                        let bytes = &sdl.sdl_data[nlen..nlen + 6];
+                        let mac = format!(
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            bytes[0] as u8,
+                            bytes[1] as u8,
+                            bytes[2] as u8,
+                            bytes[3] as u8,
+                            bytes[4] as u8,
+                            bytes[5] as u8,
+                        );
+                        if !is_ignored_mac(&mac) {
+                            macs.push(mac);
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if family == libc::AF_PACKET {
+                    let sll = &*(ifa.ifa_addr as *const libc::sockaddr_ll);
+                    if sll.sll_halen == 6 {
+                        let b = &sll.sll_addr[..6];
+                        let mac = format!(
+                            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            b[0], b[1], b[2], b[3], b[4], b[5],
+                        );
+                        if !is_ignored_mac(&mac) {
+                            macs.push(mac);
+                        }
+                    }
+                }
             }
-        } else if let Some(rest) = line.strip_prefix("inet ") {
-            if let Some(ip) = rest.split_whitespace().next()
-                && !ip.starts_with("127.")
-                && !ip.starts_with("169.254.")
-            {
-                ips.push(ip.to_owned());
-            }
-        } else if let Some(rest) = line.strip_prefix("inet6 ")
-            && let Some(ip) = rest.split_whitespace().next()
-        {
-            let clean = ip.split('%').next().unwrap_or(ip).to_lowercase();
-            if clean != "::1" && !clean.starts_with("fe80:") {
-                ips.push(clean);
-            }
+            cur = ifa.ifa_next;
         }
     }
+    unsafe { libc::freeifaddrs(head) };
 }

@@ -1,113 +1,524 @@
-//! The login on disk: encrypted, with its key in the system's own keychain.
+//! The login at rest:
+//! - Standard builds (`file-vault`): encrypted on disk with XChaCha20-Poly1305, key in the system keychain.
+//! - Mac App Store builds (`app-store` on macOS): stored directly in Apple's Data Protection Keychain
+//!   (using only Apple's encryption) in the shared access group `<TEAM_ID>.net.etherealpulse.uplook`,
+//!   readable after first unlock so the background recorder works while the screen is locked.
 
-use crate::Session;
-use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-const SERVICE: &str = "uplook";
-/// Where the key was before the app was renamed.
-const FORMER_SERVICE: &str = "dishylink-rs";
-const ENTRY: &str = "login key";
-const NONCE_LENGTH: usize = 24;
+#[cfg(all(
+    not(target_os = "macos"),
+    feature = "app-store",
+    not(feature = "file-vault")
+))]
+compile_error!("The `app-store` feature is supported on macOS only.");
 
-#[derive(Clone)]
-pub struct Vault {
-    file: PathBuf,
-    cipher: XChaCha20Poly1305,
+fn lock_file_in(folder: &Path) -> PathBuf {
+    folder.join("login.lock")
 }
 
-fn file_in(folder: &Path) -> PathBuf {
-    folder.join("login")
-}
-
-/// Whether a login is kept here. Does not touch the keychain, which may ask the user.
-pub fn holds_login(folder: &Path) -> bool {
-    file_in(folder).exists()
-}
-
-/// Waits for a refresh under way, which would otherwise put the login back.
-pub fn forget(folder: &Path) {
-    let _turn = turn(&file_in(folder));
-    let _ = fs::remove_file(file_in(folder));
-}
-
-fn turn(login: &Path) -> std::io::Result<File> {
-    let file = File::create(login.with_extension("lock"))?;
+fn turn(folder: &Path) -> std::io::Result<File> {
+    let file = File::create(lock_file_in(folder))?;
     file.lock()?;
     Ok(file)
 }
 
-impl Vault {
-    /// May wait on the user, where the system asks before giving out the key.
-    pub fn open(folder: &Path) -> Result<Self, String> {
-        let why = |error: keyring::Error| format!("the system keychain is not available: {error}");
-        let entry = keyring::Entry::new(SERVICE, ENTRY).map_err(why)?;
-        let key = match entry.get_secret() {
-            Ok(key) if key.len() == 32 => *Key::from_slice(&key),
-            // Only a missing key is replaced. A refusal is not.
-            Ok(_) | Err(keyring::Error::NoEntry) => {
-                let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
-                let key = match former.get_secret() {
-                    Ok(key) if key.len() == 32 => *Key::from_slice(&key),
-                    Ok(_) | Err(keyring::Error::NoEntry) => {
-                        XChaCha20Poly1305::generate_key(&mut OsRng)
-                    }
-                    Err(error) => return Err(why(error)),
-                };
-                entry.set_secret(&key).map_err(why)?;
-                let _ = former.delete_credential();
-                key
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+mod mac_dp_vault {
+    use super::turn;
+    use crate::Session;
+    use serde::{Deserialize, Serialize};
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const SERVICE: &str = "net.etherealpulse.uplook.login";
+    const ACCOUNT: &str = "session";
+    const GROUP_SUFFIX: &str = "net.etherealpulse.uplook";
+
+    type OSStatus = i32;
+    type CFIndex = isize;
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFBooleanTrue: CFBooleanRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(
+            length: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut u8,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> u8;
+        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrAccessGroup: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlock: CFStringRef;
+        static kSecUseDataProtectionKeychain: CFStringRef;
+        static kSecValueData: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecReturnAttributes: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+        -> OSStatus;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+        fn SecCopyErrorMessageString(status: OSStatus, reserved: *mut c_void) -> CFStringRef;
+    }
+
+    struct CfOwned(CFTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
             }
-            Err(error) => return Err(why(error)),
+        }
+    }
+
+    fn cf_str(s: &str) -> Result<CfOwned, String> {
+        let p = unsafe {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
         };
-        Ok(Self {
-            file: file_in(folder),
-            cipher: XChaCha20Poly1305::new(&key),
-        })
+        if p.is_null() {
+            Err("could not create keychain string".into())
+        } else {
+            Ok(CfOwned(p))
+        }
     }
 
-    pub fn load(&self) -> Option<Session> {
-        let bytes = fs::read(&self.file).ok()?;
-        let (nonce, sealed) = bytes.split_at_checked(NONCE_LENGTH)?;
-        let plain = self
-            .cipher
-            .decrypt(XNonce::from_slice(nonce), sealed)
-            .ok()?;
-        serde_json::from_slice(&plain).ok().map(Session::new)
+    fn cf_data(bytes: &[u8]) -> Result<CfOwned, String> {
+        let p =
+            unsafe { CFDataCreate(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as CFIndex) };
+        if p.is_null() {
+            Err("could not create keychain data".into())
+        } else {
+            Ok(CfOwned(p))
+        }
     }
 
-    pub fn save(&self, session: &Session) -> Result<(), String> {
-        let plain = serde_json::to_vec(session.pairs()).map_err(|error| error.to_string())?;
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-        let sealed = self.cipher.encrypt(&nonce, &plain[..]);
-        let sealed = sealed.map_err(|_| "the login could not be encrypted")?;
-        let partial = self.file.with_extension("new");
-        let write = || {
-            let mut options = File::options();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(&partial)?;
-            file.write_all(&nonce)?;
-            file.write_all(&sealed)?;
-            file.sync_all()?;
-            fs::rename(&partial, &self.file)
+    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfOwned, String> {
+        let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
+        let p = unsafe {
+            CFDictionaryCreate(
+                kCFAllocatorDefault,
+                keys.as_ptr(),
+                vals.as_ptr(),
+                pairs.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )
         };
-        write().map_err(|error: std::io::Error| error.to_string())
+        if p.is_null() {
+            Err("could not create keychain query".into())
+        } else {
+            Ok(CfOwned(p))
+        }
     }
 
-    /// Since the login was last refreshed.
-    pub(crate) fn age(&self) -> Option<Duration> {
-        let written = fs::metadata(&self.file).ok()?.modified().ok()?;
-        SystemTime::now().duration_since(written).ok()
+    fn status_err(status: OSStatus) -> String {
+        let desc = unsafe {
+            let s = SecCopyErrorMessageString(status, ptr::null_mut());
+            if s.is_null() {
+                None
+            } else {
+                let owned = CfOwned(s);
+                let len = CFStringGetLength(owned.0);
+                let max = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+                let mut buf = vec![0u8; max as usize];
+                if CFStringGetCString(owned.0, buf.as_mut_ptr(), max, K_CF_STRING_ENCODING_UTF8)
+                    != 0
+                {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+                } else {
+                    None
+                }
+            }
+        };
+        match desc {
+            Some(d) => format!("the macOS keychain returned error {status}: {d}"),
+            None => format!("the macOS keychain returned error {status}"),
+        }
     }
 
-    /// Waits for any other process that is refreshing the login. Let go by dropping it.
-    pub(crate) fn take_turn(&self) -> Result<File, String> {
-        turn(&self.file).map_err(|error| format!("the saved login is not available: {error}"))
+    fn access_group() -> Result<String, String> {
+        use objc2_foundation::{NSBundle, NSString};
+        let info = NSBundle::mainBundle()
+            .infoDictionary()
+            .ok_or("missing app Info.plist")?;
+        let key = NSString::from_str("UplookTeamID");
+        let obj = info
+            .objectForKey(&key)
+            .ok_or("missing UplookTeamID in Info.plist")?;
+        let team = obj
+            .downcast::<NSString>()
+            .map_err(|_| "invalid UplookTeamID in Info.plist")?
+            .to_string();
+        let trimmed = team.trim();
+        if trimmed.is_empty() || trimmed.starts_with("__") {
+            return Err("UplookTeamID is not set in Info.plist".into());
+        }
+        Ok(format!("{trimmed}.{GROUP_SUFFIX}"))
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct StoredLogin {
+        saved_at_ms: u64,
+        pairs: Vec<(String, String)>,
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    #[derive(Clone)]
+    pub struct Vault {
+        folder: PathBuf,
+        access_group: String,
+    }
+
+    pub fn holds_login(_folder: &Path) -> bool {
+        let Ok(group) = access_group() else {
+            return false;
+        };
+        let (Ok(group), Ok(service), Ok(account)) =
+            (cf_str(&group), cf_str(SERVICE), cf_str(ACCOUNT))
+        else {
+            return false;
+        };
+        let Ok(query) = (unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                (kSecAttrAccessGroup, group.0),
+                (kSecAttrService, service.0),
+                (kSecAttrAccount, account.0),
+                (kSecReturnAttributes, kCFBooleanTrue),
+                (kSecMatchLimit, kSecMatchLimitOne),
+            ])
+        }) else {
+            return false;
+        };
+        let mut out: CFTypeRef = ptr::null();
+        let status = unsafe { SecItemCopyMatching(query.0, &raw mut out) };
+        if !out.is_null() {
+            let _ = CfOwned(out);
+        }
+        status == ERR_SEC_SUCCESS
+    }
+
+    pub fn forget(folder: &Path) {
+        let _turn = turn(folder);
+        let Ok(group) = access_group() else {
+            return;
+        };
+        if let (Ok(group), Ok(service), Ok(account)) =
+            (cf_str(&group), cf_str(SERVICE), cf_str(ACCOUNT))
+            && let Ok(query) = (unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecAttrAccessGroup, group.0),
+                    (kSecAttrService, service.0),
+                    (kSecAttrAccount, account.0),
+                ])
+            })
+        {
+            let _ = unsafe { SecItemDelete(query.0) };
+        }
+    }
+
+    impl Vault {
+        pub fn open(folder: &Path) -> Result<Self, String> {
+            Ok(Self {
+                folder: folder.to_path_buf(),
+                access_group: access_group()?,
+            })
+        }
+
+        fn load_raw(&self) -> Option<StoredLogin> {
+            let group = cf_str(&self.access_group).ok()?;
+            let service = cf_str(SERVICE).ok()?;
+            let account = cf_str(ACCOUNT).ok()?;
+            let query = unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecAttrAccessGroup, group.0),
+                    (kSecAttrService, service.0),
+                    (kSecAttrAccount, account.0),
+                    (kSecReturnData, kCFBooleanTrue),
+                    (kSecMatchLimit, kSecMatchLimitOne),
+                ])
+                .ok()?
+            };
+            let mut out: CFTypeRef = ptr::null();
+            let status = unsafe { SecItemCopyMatching(query.0, &raw mut out) };
+            if status != ERR_SEC_SUCCESS {
+                return None;
+            }
+            let owned = CfOwned(out);
+            let bytes = unsafe {
+                let len = CFDataGetLength(owned.0);
+                let p = CFDataGetBytePtr(owned.0);
+                if p.is_null() || len < 0 {
+                    return None;
+                }
+                std::slice::from_raw_parts(p, len as usize)
+            };
+            serde_json::from_slice(bytes).ok()
+        }
+
+        pub fn load(&self) -> Option<Session> {
+            self.load_raw().map(|s| Session::new(s.pairs))
+        }
+
+        pub fn save(&self, session: &Session) -> Result<(), String> {
+            let payload = StoredLogin {
+                saved_at_ms: now_ms(),
+                pairs: session.pairs().to_vec(),
+            };
+            let plain = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            let group = cf_str(&self.access_group)?;
+            let service = cf_str(SERVICE)?;
+            let account = cf_str(ACCOUNT)?;
+            let data = cf_data(&plain)?;
+
+            let query = unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecAttrAccessGroup, group.0),
+                    (kSecAttrService, service.0),
+                    (kSecAttrAccount, account.0),
+                ])?
+            };
+            let attrs = unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecAttrAccessGroup, group.0),
+                    (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock),
+                    (kSecAttrService, service.0),
+                    (kSecAttrAccount, account.0),
+                    (kSecValueData, data.0),
+                ])?
+            };
+            let status = unsafe { SecItemAdd(attrs.0, ptr::null_mut()) };
+            if status == ERR_SEC_SUCCESS {
+                return Ok(());
+            }
+            if status == ERR_SEC_DUPLICATE_ITEM {
+                let update = unsafe {
+                    cf_dict(&[
+                        (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock),
+                        (kSecValueData, data.0),
+                    ])?
+                };
+                let upd = unsafe { SecItemUpdate(query.0, update.0) };
+                return if upd == ERR_SEC_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(status_err(upd))
+                };
+            }
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Err(status_err(status));
+            }
+            Err(status_err(status))
+        }
+
+        pub(crate) fn age(&self) -> Option<Duration> {
+            let stored = self.load_raw()?;
+            let elapsed_ms = now_ms().saturating_sub(stored.saved_at_ms);
+            Some(Duration::from_millis(elapsed_ms))
+        }
+
+        pub(crate) fn take_turn(&self) -> Result<File, String> {
+            turn(&self.folder).map_err(|error| format!("the saved login is not available: {error}"))
+        }
     }
 }
+
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+mod file_vault {
+    use super::turn;
+    use crate::Session;
+    use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
+    use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    const SERVICE: &str = "uplook";
+    /// Where the key was before the app was renamed.
+    const FORMER_SERVICE: &str = "dishylink-rs";
+    const ENTRY: &str = "login key";
+    const NONCE_LENGTH: usize = 24;
+
+    #[derive(Clone)]
+    pub struct Vault {
+        file: PathBuf,
+        cipher: XChaCha20Poly1305,
+    }
+
+    fn file_in(folder: &Path) -> PathBuf {
+        folder.join("login")
+    }
+
+    /// Whether a login is kept here. Does not touch the keychain, which may ask the user.
+    pub fn holds_login(folder: &Path) -> bool {
+        file_in(folder).exists()
+    }
+
+    /// Waits for a refresh under way, which would otherwise put the login back.
+    pub fn forget(folder: &Path) {
+        let _turn = turn(folder);
+        let _ = fs::remove_file(file_in(folder));
+    }
+
+    impl Vault {
+        /// May wait on the user, where the system asks before giving out the key.
+        pub fn open(folder: &Path) -> Result<Self, String> {
+            let why =
+                |error: keyring::Error| format!("the system keychain is not available: {error}");
+            let entry = keyring::Entry::new(SERVICE, ENTRY).map_err(why)?;
+            let key = match entry.get_secret() {
+                Ok(key) if key.len() == 32 => *Key::from_slice(&key),
+                // Only a missing key is replaced. A refusal is not.
+                Ok(_) | Err(keyring::Error::NoEntry) => {
+                    let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
+                    let key = match former.get_secret() {
+                        Ok(key) if key.len() == 32 => *Key::from_slice(&key),
+                        Ok(_) | Err(keyring::Error::NoEntry) => {
+                            XChaCha20Poly1305::generate_key(&mut OsRng)
+                        }
+                        Err(error) => return Err(why(error)),
+                    };
+                    entry.set_secret(&key).map_err(why)?;
+                    let _ = former.delete_credential();
+                    key
+                }
+                Err(error) => return Err(why(error)),
+            };
+            Ok(Self {
+                file: file_in(folder),
+                cipher: XChaCha20Poly1305::new(&key),
+            })
+        }
+
+        pub fn load(&self) -> Option<Session> {
+            let bytes = fs::read(&self.file).ok()?;
+            let (nonce, sealed) = bytes.split_at_checked(NONCE_LENGTH)?;
+            let plain = self
+                .cipher
+                .decrypt(XNonce::from_slice(nonce), sealed)
+                .ok()?;
+            serde_json::from_slice(&plain).ok().map(Session::new)
+        }
+
+        pub fn save(&self, session: &Session) -> Result<(), String> {
+            let plain = serde_json::to_vec(session.pairs()).map_err(|error| error.to_string())?;
+            let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+            let sealed = self.cipher.encrypt(&nonce, &plain[..]);
+            let sealed = sealed.map_err(|_| "the login could not be encrypted")?;
+            let partial = self.file.with_extension("new");
+            let write = || {
+                let mut options = File::options();
+                options.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut file = options.open(&partial)?;
+                file.write_all(&nonce)?;
+                file.write_all(&sealed)?;
+                file.sync_all()?;
+                fs::rename(&partial, &self.file)
+            };
+            write().map_err(|error: std::io::Error| error.to_string())
+        }
+
+        /// Since the login was last refreshed.
+        pub(crate) fn age(&self) -> Option<Duration> {
+            let written = fs::metadata(&self.file).ok()?.modified().ok()?;
+            SystemTime::now().duration_since(written).ok()
+        }
+
+        /// Waits for any other process that is refreshing the login. Let go by dropping it.
+        pub(crate) fn take_turn(&self) -> Result<File, String> {
+            let folder = self.file.parent().unwrap_or_else(|| Path::new("."));
+            turn(folder).map_err(|error| format!("the saved login is not available: {error}"))
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+pub use file_vault::{Vault, forget, holds_login};
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub use mac_dp_vault::{Vault, forget, holds_login};
+
+/// Keep the helper signature clean when unused in docs/checks.
+#[allow(dead_code)]
+fn _unused_duration_check(_: Duration) {}

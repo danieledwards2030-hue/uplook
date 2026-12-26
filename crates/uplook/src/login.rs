@@ -1,7 +1,9 @@
 //! Signing in, staying signed in, and the recorder that depends on it.
 
 use std::sync::mpsc::{Receiver, channel};
-use uplook_cloud::{Session, Vault, signin, vault};
+#[cfg(not(target_os = "macos"))]
+use uplook_cloud::signin;
+use uplook_cloud::{Session, Vault, vault};
 use uplook_recorder::autostart;
 
 pub struct Login {
@@ -45,6 +47,34 @@ pub fn resume(wake: impl Fn() + Send + 'static) -> Option<Receiver<Outcome>> {
     Some(in_background(work, wake))
 }
 
+/// Save a session returned by the sign-in window and start recording if enabled.
+#[cfg(target_os = "macos")]
+pub fn finish_sign_in(session: Session, wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
+    let work = move || {
+        let kept = uplook_recorder::folder().and_then(|folder| {
+            let vault = Vault::open(&folder)?;
+            vault.save(&session)?;
+            Ok(vault)
+        });
+        Ok(Some(match kept {
+            Ok(vault) => Login {
+                session,
+                vault: Some(vault),
+                problem: record(),
+            },
+            Err(error) => Login {
+                session,
+                vault: None,
+                problem: Some(format!(
+                    "Your login could not be saved, so nothing is recorded in the background: {error}"
+                )),
+            },
+        }))
+    };
+    in_background(work, wake)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
     let work = || {
         let Some(session) = signin::run()? else {

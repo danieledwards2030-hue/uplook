@@ -100,6 +100,8 @@ pub struct App {
     router_settings: RouterSettingsPage,
     alerts: Alerts,
     signing_in: Option<Receiver<Outcome>>,
+    #[cfg(target_os = "macos")]
+    mac_signin: Option<crate::macos_signin::SignInWindow>,
     account: Option<AccountFeed>,
     account_error: Option<String>,
     login_expired: bool,
@@ -148,6 +150,8 @@ impl App {
             router_settings: RouterSettingsPage::default(),
             alerts: Alerts::new(persist_prefs),
             signing_in,
+            #[cfg(target_os = "macos")]
+            mac_signin: None,
             account,
             account_error: None,
             login_expired: false,
@@ -189,8 +193,30 @@ impl App {
     fn begin_sign_in(&mut self, ctx: &egui::Context) {
         self.account_error = None;
         // Keep any expired-login snapshot and message visible until sign-in actually succeeds.
-        let ctx = ctx.clone();
-        self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = ctx;
+            if let Some(prev) = self.mac_signin.take() {
+                prev.close();
+            }
+            match crate::macos_signin::SignInWindow::open() {
+                Ok(win) => self.mac_signin = Some(win),
+                Err(error) => self.account_error = Some(error),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let ctx = ctx.clone();
+            self.signing_in = Some(login::sign_in(move || ctx.request_repaint()));
+        }
+    }
+
+    fn is_signing_in(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.mac_signin.is_some() {
+            return true;
+        }
+        self.signing_in.is_some()
     }
 
     fn sign_out(&mut self) {
@@ -494,7 +520,7 @@ impl App {
                         self.dish_area(ui);
                         status_text(ui, dot_color, &status_label).on_hover_text(&status_hover);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.signing_in.is_some() {
+                            if self.is_signing_in() {
                                 ui.spinner();
                             } else if self.login_expired {
                                 if primary_button(ui, "Sign in again").clicked() {
@@ -948,6 +974,23 @@ fn with_past(past: &[OutageEvent], live: &Arc<Vec<OutageEvent>>) -> Arc<Vec<Outa
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if let Some(win) = &mut self.mac_signin {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            match win.poll() {
+                crate::macos_signin::PollState::Pending => {}
+                crate::macos_signin::PollState::Cancelled => {
+                    self.mac_signin = None;
+                }
+                crate::macos_signin::PollState::Completed(session) => {
+                    self.mac_signin = None;
+                    let ctx = ctx.clone();
+                    self.signing_in = Some(login::finish_sign_in(session, move || {
+                        ctx.request_repaint()
+                    }));
+                }
+            }
+        }
         if let Some(outcome) = self.signing_in.as_ref().and_then(|o| o.try_recv().ok()) {
             self.signing_in = None;
             match outcome {
