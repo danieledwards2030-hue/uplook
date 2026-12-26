@@ -1,4 +1,4 @@
-name: TestFlight (Trials A & B)
+name: TestFlight (Mac App Store)
 
 on:
   workflow_dispatch:
@@ -27,8 +27,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  testflight-trials:
-    name: Build, sign, validate, and optionally upload Trials A & B (Apple silicon)
+  testflight-app:
+    name: Build, sign, validate, and optionally upload Uplook (Apple silicon)
     runs-on: macos-26
     timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -52,12 +52,24 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: trials/mas-trials
 
-      - name: Build Trials A & B (aarch64-apple-darwin release)
-        working-directory: trials/mas-trials
-        run: cargo build --release --target aarch64-apple-darwin
+      - name: Verify no third-party crypto or wry/tao in App Store dependency graph
+        run: |
+          set -euo pipefail
+          TREE="$(cargo tree --target aarch64-apple-darwin --no-default-features --features app-store -p uplook -p uplook-recorder -e normal --prefix none)"
+          for forbidden in chacha20poly1305 keyring wry tao uplook-signin uplook-probe; do
+            if printf '%s\n' "$TREE" | grep -Eq "^${forbidden} v"; then
+              echo "ERROR: Forbidden crate '${forbidden}' found in App Store build graph!" >&2
+              exit 1
+            fi
+          done
+          echo "Dependency graph OK: no chacha20poly1305, keyring, wry, tao, uplook-signin, or uplook-probe."
+
+      - name: Build Uplook and UplookRecorder (aarch64-apple-darwin release, app-store)
+        run: |
+          cargo build --release --target aarch64-apple-darwin \
+            --no-default-features --features app-store \
+            -p uplook -p uplook-recorder
 
       - name: Validate profiles, assemble, sign, and package .pkg (temporary keychain)
         env:
@@ -177,14 +189,14 @@ jobs:
             -e "s/__SHORT_VERSION__/${SHORT_VERSION}/g" \
             -e "s/__BUILD_NUMBER__/${BUILD_NUMBER}/g" \
             -e "s/__TEAM_ID__/${TEAM_ID}/g" \
-            trials/mas-trials/macos/App.Info.plist.tmpl > "$WORKDIR/Info.plist"
+            macos/app-store/App.Info.plist.tmpl > "$WORKDIR/Info.plist"
           sed \
             -e "s/__SHORT_VERSION__/${SHORT_VERSION}/g" \
             -e "s/__BUILD_NUMBER__/${BUILD_NUMBER}/g" \
             -e "s/__TEAM_ID__/${TEAM_ID}/g" \
-            trials/mas-trials/macos/Recorder.Info.plist.tmpl > "$WORKDIR/Recorder.Info.plist"
-          sed "s/__TEAM_ID__/${TEAM_ID}/g" trials/mas-trials/macos/App.entitlements.tmpl > "$WORKDIR/App.entitlements"
-          sed "s/__TEAM_ID__/${TEAM_ID}/g" trials/mas-trials/macos/Recorder.entitlements.tmpl > "$WORKDIR/Recorder.entitlements"
+            macos/app-store/Recorder.Info.plist.tmpl > "$WORKDIR/Recorder.Info.plist"
+          sed "s/__TEAM_ID__/${TEAM_ID}/g" macos/app-store/App.entitlements.tmpl > "$WORKDIR/App.entitlements"
+          sed "s/__TEAM_ID__/${TEAM_ID}/g" macos/app-store/Recorder.entitlements.tmpl > "$WORKDIR/Recorder.entitlements"
 
           # Generate AppIcon.icns from the repo PNG asset.
           ICONSET="$WORKDIR/AppIcon.iconset"
@@ -195,7 +207,7 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o "$WORKDIR/AppIcon.icns"
 
-          # Assemble Uplook.app with embedded UplookRecorder.app (Trials A & B only).
+          # Assemble Uplook.app with embedded UplookRecorder.app (no uplook-probe, no uplook-signin).
           APP="$WORKDIR/Uplook.app"
           REC_APP="$APP/Contents/Library/LoginItems/UplookRecorder.app"
           mkdir -p \
@@ -205,27 +217,20 @@ jobs:
             "$REC_APP/Contents/MacOS"
 
           cp "$WORKDIR/Info.plist" "$APP/Contents/Info.plist"
-          cp trials/mas-trials/macos/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
+          cp macos/app-store/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
           cp "$WORKDIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
           cp "$APP_PROFILE" "$APP/Contents/embedded.provisionprofile"
-          cp trials/mas-trials/macos/Recorder.plist "$APP/Contents/Library/LaunchAgents/net.etherealpulse.uplook.recorder.plist"
+          cp macos/app-store/Recorder.plist "$APP/Contents/Library/LaunchAgents/net.etherealpulse.uplook.recorder.plist"
 
           cp "$WORKDIR/Recorder.Info.plist" "$REC_APP/Contents/Info.plist"
           cp "$REC_PROFILE" "$REC_APP/Contents/embedded.provisionprofile"
 
-          TARGET_DIR="trials/mas-trials/target/aarch64-apple-darwin/release"
-          cp "$TARGET_DIR/uplook-mas-trial" "$APP/Contents/MacOS/uplook-mas-trial"
-          cp "$TARGET_DIR/uplook-mas-signin" "$APP/Contents/MacOS/uplook-mas-signin"
-          cp "$TARGET_DIR/uplook-mas-recorder" "$REC_APP/Contents/MacOS/uplook-mas-recorder"
-          chmod +x "$APP/Contents/MacOS/"* "$REC_APP/Contents/MacOS/"*
+          TARGET_DIR="target/aarch64-apple-darwin/release"
+          cp "$TARGET_DIR/uplook" "$APP/Contents/MacOS/uplook"
+          cp "$TARGET_DIR/uplook-recorder" "$REC_APP/Contents/MacOS/uplook-recorder"
+          chmod +x "$APP/Contents/MacOS/uplook" "$REC_APP/Contents/MacOS/uplook-recorder"
 
           # Sign inside-out with exact entitlements (no --deep).
-          codesign --force --options runtime --timestamp \
-            --keychain "$KEYCHAIN" \
-            --sign "$APP_SIGN_ID" \
-            --entitlements trials/mas-trials/macos/Signin.entitlements.plist \
-            "$APP/Contents/MacOS/uplook-mas-signin"
-
           codesign --force --options runtime --timestamp \
             --keychain "$KEYCHAIN" \
             --sign "$APP_SIGN_ID" \
@@ -241,7 +246,7 @@ jobs:
           codesign --verify --strict --verbose=2 "$REC_APP"
           codesign --verify --strict --verbose=2 "$APP"
 
-          PKG="$WORKDIR/UplookMonitor-trials-${SHORT_VERSION}-${BUILD_NUMBER}.pkg"
+          PKG="$WORKDIR/UplookMonitor-${SHORT_VERSION}-${BUILD_NUMBER}.pkg"
           productbuild --component "$APP" /Applications \
             --keychain "$KEYCHAIN" \
             --sign "$PKG_SIGN_ID" \

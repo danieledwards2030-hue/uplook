@@ -57,18 +57,30 @@ confirmation where it interrupts service.
 | Reboot the dish and reset its obstruction map (stow/unstow stays in the Starlink app) | Done (Part 5B approved: narrow single-shot requests with confirmations, Stow/Unstow removed because a stowed dish loses its account link — motorized dishes note to use the Starlink app; `"Starlink doesn't allow this through your account."` only on permission/unsupported refusals, `"Couldn't do this right now."` otherwise, pre-send expiry says `"Nothing was sent"`, dish-named result banners stay across dish switches, `saw_silence`/lower-uptime 10-minute reboot grace via `pending-reboots.json` with neutral `"Restarting"` on Home; unproven through Starlink account) |
 | Router reboot | Done (Part 5B approved: `Router settings` page linked from Settings and Network, `reboot` sent under `router-write.lock` with confirmation and dish-switch banner persistence) |
 | Router details, mesh node rename, and custom DNS | Done (Part 5C: read-only firmware with `"Open Network to load this"` hint before Network is opened, country, and mesh nodes with trust state; mesh node rename with missing/empty/shortened list guard, Close-only when whole list or target node is missing, single-list missing-node warning, and post-write comparison of every other node ignoring `incarnation` using `build_mesh_configs` / `mesh_name_refusal`; custom DNS up to 4 addresses with `normalize_nameservers`, draft preservation across mesh renames, and "Automatic (Starlink)" disabled when already Automatic plus warning modal; card-local saving/waiting/result banners inside each card across Router and Dish settings; holds `router-write.lock` from pre-read to check afterward; bypass/offline/asleep gating; unproven on real hardware) |
-| WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D) |
-| Bypass mode | Logic ported (Part 5E) |
+| WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D; waits until after first Mac App Store release) |
+| Bypass mode | Logic ported (Part 5E; waits until after first Mac App Store release) |
 | Router address | Left out (Uplook reaches the router through the account) |
 | Copy debug data | Done (Part 5B approved: strict explicit allowlist JSON of in-memory status, config, and alerts — omits `wifi.config`, IPv4/IPv6 prefixes, ports, DHCP/HTTP domains, TLS certs, and embedded IDs; preview modal before copying, zero network requests) |
+
+## Mac App Store (Apple silicon, macOS 13+)
+
+| Stage | State |
+| :-- | :-- |
+| A: App Group storage, Data Protection Keychain login (Apple encryption only), direct `WKWebView` sign-in (no `wry`/`tao`), `getifaddrs` host detection ignoring `02:00:00:00:00:00` | Done (verify on real Mac) |
+| B: Embedded `UplookRecorder.app` via `SMAppService.agent` (off until turned on) and recorder-only `UNUserNotificationCenter` notifications with real status & System Settings link | Done (verify on real Mac) |
+| C: `"Prepare to move"` in cargo version and user-chosen verified import into App Group (`NSOpenPanel`, refuses if old recorder running, skips lock files & login, gates recording/rules until Import or Start fresh) | Done (verify on real Mac) |
+| D: Completely offline demo mode covering every screen, Privacy Policy link & draft (`docs/privacy-policy.md`), truthful encryption & non-affiliation notes, CLI/env test hooks stripped from store build | Done |
+| E: `macos/app-store/` bundle templates/entitlements/privacy manifest and `testflight.yml` building real `uplook` + `uplook-recorder` (`uplook-probe` & `uplook-signin` excluded; `trials/mas-trials/` kept until first real build works on Mac) | Done (awaiting validation & approval to upload) |
 
 ## Order
 
 1. Pausing and network rules
 2. Speed test, alert bell
 3. Settings and maintenance
-4. Satellites, themes
-5. Installers and updates for macOS and Windows
+4. Mac App Store release (Apple silicon)
+5. WiFi networks (5D) and bypass mode (5E)
+6. Satellites, themes
+7. Installers and updates for unsandboxed macOS and Windows
 
 ## Left out on purpose
 
