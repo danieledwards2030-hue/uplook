@@ -76,7 +76,14 @@ jobs:
 
       - name: Run validator
         working-directory: validator
-        run: npm start
+        run: |
+          NODE_TZ="$(node -p 'process.versions.tz')"
+          PY_TZ="$(python3 -c 'import sys; s = sys.argv[1]; print(f"{s[:-1]}.{ord(s[-1])-96}" if s[-1].isalpha() else s)' "$NODE_TZ")"
+          echo "Matching Rust TZDIR to Node tzdata $NODE_TZ (PyPI tzdata==$PY_TZ)"
+          python3 -m venv "$RUNNER_TEMP/tz-venv"
+          "$RUNNER_TEMP/tz-venv/bin/pip" install --quiet "tzdata==${PY_TZ}"
+          TZDIR="$("$RUNNER_TEMP/tz-venv/bin/python" -c 'import pathlib, tzdata; print(pathlib.Path(tzdata.__file__).parent / "zoneinfo")')"
+          TZDIR="$TZDIR" npm start
 
       - name: Upload validator report
         if: always()
