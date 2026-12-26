@@ -138,6 +138,7 @@ pub fn run() -> Result<u8, String> {
     let Some(_claim) = claim_patiently(&folder) else {
         return Ok(0);
     };
+    notify::set_is_recorder_process(true);
     let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
     let mut held = HashMap::new();
     let app = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -148,9 +149,14 @@ pub fn run() -> Result<u8, String> {
         .map_or(0.0, |last| last + READ_EVERY_MS);
     let mut last_tick_ms = now_ms();
     loop {
+        if autostart::stop_flag_path(&folder).exists() {
+            let _ = fs::remove_file(autostart::stop_flag_path(&folder));
+            return Ok(0);
+        }
         if autostart::is_off(&folder) || !vault::holds_login(&folder) {
             return Ok(0);
         }
+        notify::process_pending_auth_request(&folder);
         let built = built_at(&app);
         let settled = built
             .and_then(|at| at.elapsed().ok())

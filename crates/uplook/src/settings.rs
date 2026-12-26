@@ -188,11 +188,46 @@ impl Settings {
                     reason
                         .as_deref()
                         .unwrap_or("System notifications are not available on this OS.")
+                } else if cfg!(all(target_os = "macos", feature = "app-store")) {
+                    "Shared with the alert bell. Only Uplook Recorder sends system notifications while background recording is on."
                 } else {
                     "Shared with the alert bell. Notifications are throttled per alert across both the app and background recorder."
                 };
                 ui.add_space(4.0);
                 ui.label(RichText::new(note).color(MUTED).size(12.0));
+                #[cfg(all(target_os = "macos", feature = "app-store"))]
+                if let Some(folder) = &self.folder {
+                    let rec_off = autostart::is_off(folder);
+                    if rec_off {
+                        ui.add_space(4.0);
+                        status_text(
+                            ui,
+                            AMBER,
+                            "Notifications need background recording to be turned on.",
+                        );
+                    } else if let Some(st) = uplook_recorder::notify::load_auth_status(folder) {
+                        ui.add_space(4.0);
+                        let color = match st.status.as_str() {
+                            "Authorized" | "Provisional" => GOOD,
+                            "Denied" => CRITICAL,
+                            _ => AMBER,
+                        };
+                        let text = match st.error {
+                            Some(err) => format!("Uplook Recorder: {} ({err})", st.status),
+                            None => format!("Uplook Recorder: {}", st.status),
+                        };
+                        status_text(ui, color, &text);
+                    } else if enabled {
+                        ui.add_space(4.0);
+                        status_text(ui, MUTED, "Checking permission with Uplook Recorder…");
+                    }
+                    ui.add_space(6.0);
+                    if outlined_button(ui, "Open System Settings").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+                        ));
+                    }
+                }
             });
 
             ui.add_space(12.0);

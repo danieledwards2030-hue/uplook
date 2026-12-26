@@ -4,6 +4,7 @@
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use std::process::Command;
 use std::sync::LazyLock;
 use uplook_core::alert_definitions::AlertSource;
@@ -11,6 +12,58 @@ use uplook_core::alert_engine::{AlertTransition, TransitionKind, describe_transi
 use uplook_core::telemetry::{OutageEvent, canonical_cause};
 
 const PREFS_FILE: &str = "alerts-prefs.json";
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const NOTIFY_STATUS_FILE: &str = "notify-status.json";
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const NOTIFY_AUTH_REQUEST_FILE: &str = "notify-auth-request";
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+static IS_RECORDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_is_recorder_process(yes: bool) {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    IS_RECORDER.store(yes, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    let _ = yes;
+}
+
+/// Persisted notification permission status reported by `UplookRecorder.app`.
+#[derive(Debug, Clone, Default)]
+pub struct NotifyAuthStatus {
+    pub status: String,
+    pub error: Option<String>,
+    pub checked_ms: f64,
+}
+
+pub fn load_auth_status(folder: &std::path::Path) -> Option<NotifyAuthStatus> {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        let text = std::fs::read_to_string(folder.join(NOTIFY_STATUS_FILE)).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        Some(NotifyAuthStatus {
+            status: v["status"].as_str().unwrap_or("Unknown").to_owned(),
+            error: v["error"].as_str().map(str::to_owned),
+            checked_ms: v["checkedMs"].as_f64().unwrap_or(0.0),
+        })
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+pub fn request_auth_via_recorder(folder: &std::path::Path) {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        let _ = std::fs::write(folder.join(NOTIFY_AUTH_REQUEST_FILE), "");
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        let _ = folder;
+    }
+}
+
 /// Shorter outages are only listed.
 const WORTH_TELLING_MS: f64 = 10_000.0;
 /// Older news is only listed, such as after the computer was off.
@@ -71,16 +124,144 @@ pub fn load_pref() -> Option<bool> {
 }
 
 pub fn save_pref(enabled: bool) {
-    let Some(path) = prefs_path() else {
+    let Ok(folder) = crate::folder() else {
         return;
     };
+    let path = folder.join(PREFS_FILE);
     let payload = json!({ "systemNotifications": enabled });
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
         let _ = std::fs::write(path, text);
     }
+    if enabled {
+        request_auth_via_recorder(&folder);
+    }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn auth_status_label(status: isize) -> &'static str {
+    match status {
+        0 => "Not determined",
+        1 => "Denied",
+        2 => "Authorized",
+        3 => "Provisional",
+        4 => "Ephemeral",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn save_auth_status(folder: &std::path::Path, status: &str, error: Option<String>) {
+    let payload = json!({
+        "status": status,
+        "error": error,
+        "checkedMs": crate::now_ms(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let tmp = folder.join("notify-status.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, folder.join(NOTIFY_STATUS_FILE));
+        }
+    }
+}
+
+/// Called by the recorder on its wake loop to process any user-initiated permission request
+/// (only asks macOS when the user explicitly turned notifications on).
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub fn process_pending_auth_request(folder: &std::path::Path) {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::NSError;
+    use std::ptr::NonNull;
+
+    let req_path = folder.join(NOTIFY_AUTH_REQUEST_FILE);
+    let ask_user = req_path.exists();
+    if ask_user {
+        let _ = std::fs::remove_file(&req_path);
+    } else if folder.join(NOTIFY_STATUS_FILE).exists() {
+        // Already checked; refresh only when requested or on first run.
+        return;
+    }
+
+    let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+        save_auth_status(
+            folder,
+            "Unavailable",
+            Some("UserNotifications framework unavailable.".into()),
+        );
+        return;
+    };
+
+    let folder_for_cb = folder.to_path_buf();
+    unsafe {
+        let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
+        if ask_user {
+            let opts: usize = (1 << 1) | (1 << 2); // Sound | Alert
+            let auth_block = RcBlock::new(move |_granted: Bool, err: *mut NSError| {
+                let auth_err = if err.is_null() {
+                    None
+                } else {
+                    Some((*err).localizedDescription().to_string())
+                };
+                let folder_inner = folder_for_cb.clone();
+                let center2: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
+                let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
+                    let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
+                    save_auth_status(&folder_inner, auth_status_label(raw), auth_err.clone());
+                });
+                let (): () = msg_send![
+                    &center2,
+                    getNotificationSettingsWithCompletionHandler: &*settings_block
+                ];
+            });
+            let (): () = msg_send![
+                &center,
+                requestAuthorizationWithOptions: opts,
+                completionHandler: &*auth_block
+            ];
+        } else {
+            let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
+                let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
+                save_auth_status(&folder_for_cb, auth_status_label(raw), None);
+            });
+            let (): () = msg_send![
+                &center,
+                getNotificationSettingsWithCompletionHandler: &*settings_block
+            ];
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+pub fn process_pending_auth_request(_folder: &std::path::Path) {}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub fn detect_support() -> (bool, Option<String>) {
+    let Ok(folder) = crate::folder() else {
+        return (false, Some("Shared app folder is unavailable.".into()));
+    };
+    if crate::autostart::is_off(&folder) {
+        return (
+            true,
+            Some("Notifications need background recording to be turned on.".into()),
+        );
+    }
+    match load_auth_status(&folder) {
+        Some(s) if s.status == "Denied" => (
+            true,
+            Some("Notifications are turned off for Uplook Recorder in System Settings.".into()),
+        ),
+        Some(s) => (true, s.error),
+        None => (true, None),
+    }
+}
+
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 pub fn detect_support() -> (bool, Option<String>) {
     if std::path::Path::new("/usr/bin/osascript").exists() {
         (true, None)
@@ -115,7 +296,7 @@ pub fn detect_support() -> (bool, Option<String>) {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn escape_applescript(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -131,7 +312,64 @@ fn escape_applescript(input: &str) -> String {
 }
 
 /// Send an OS notification on a background thread so callers never block.
+/// In Mac App Store builds, ONLY the background recorder sends system notifications.
 fn send_os_notification(title: String, body: String) {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        if !IS_RECORDER.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        use block2::RcBlock;
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2_foundation::{NSError, NSString};
+
+        let (Some(center_cls), Some(content_cls), Some(sound_cls), Some(req_cls)) = (
+            AnyClass::get(c"UNUserNotificationCenter"),
+            AnyClass::get(c"UNMutableNotificationContent"),
+            AnyClass::get(c"UNNotificationSound"),
+            AnyClass::get(c"UNNotificationRequest"),
+        ) else {
+            return;
+        };
+        unsafe {
+            let content: Retained<AnyObject> = msg_send![content_cls, new];
+            let ns_title = NSString::from_str(&title);
+            let ns_body = NSString::from_str(&body);
+            let (): () = msg_send![&content, setTitle: &*ns_title];
+            let (): () = msg_send![&content, setBody: &*ns_body];
+            let sound: Retained<AnyObject> = msg_send![sound_cls, defaultSound];
+            let (): () = msg_send![&content, setSound: &*sound];
+            let id = NSString::from_str(&format!("uplook-{}", crate::now_ms() as u64));
+            let nil_trigger: *const AnyObject = std::ptr::null();
+            let req: Retained<AnyObject> = msg_send![
+                req_cls,
+                requestWithIdentifier: &*id,
+                content: &*content,
+                trigger: nil_trigger
+            ];
+            let folder = crate::folder().ok();
+            let block = RcBlock::new(move |del_err: *mut NSError| {
+                if !del_err.is_null()
+                    && let Some(f) = &folder
+                {
+                    let msg = (*del_err).localizedDescription().to_string();
+                    let status = load_auth_status(f)
+                        .map(|s| s.status)
+                        .unwrap_or_else(|| "Unknown".into());
+                    save_auth_status(f, &status, Some(msg));
+                }
+            });
+            let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
+            let (): () = msg_send![
+                &center,
+                addNotificationRequest: &*req,
+                withCompletionHandler: &*block
+            ];
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {

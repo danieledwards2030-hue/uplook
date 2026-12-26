@@ -1,14 +1,25 @@
 //! Has the system start the recorder at login and keep it going.
+//! - Mac App Store builds (`app-store` on macOS): uses `SMAppService.agent` for the bundled
+//!   `UplookRecorder.app` inside `Contents/Library/LoginItems/`, OFF until the user turns it on.
+//! - Standard builds: uses a LaunchAgent plist on macOS or a desktop entry on Linux.
 
 use crate::record::is_running;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use std::process::{Command, Stdio};
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 use std::time::Duration;
 
 /// The argument that makes the app record instead of opening a window.
 pub const ARGUMENT: &str = "--record";
 const LABEL: &str = "uplook.recorder";
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const AGENT_PLIST: &str = "net.etherealpulse.uplook.recorder.plist";
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const ON_FILE: &str = "recording-on";
+const STOP_FLAG: &str = "stop-flag";
 
 /// macOS keeps it running. Linux starts it at login. Elsewhere it is not set up yet.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
@@ -17,29 +28,151 @@ fn off_file(folder: &Path) -> PathBuf {
     folder.join("recording-off")
 }
 
-/// The user's own choice. On until they turn it off.
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn on_file(folder: &Path) -> PathBuf {
+    folder.join(ON_FILE)
+}
+
+pub fn stop_flag_path(folder: &Path) -> PathBuf {
+    folder.join(STOP_FLAG)
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn sm_agent_status() -> Option<isize> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+
+    let cls = AnyClass::get(c"SMAppService")?;
+    unsafe {
+        let name = NSString::from_str(AGENT_PLIST);
+        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
+        if svc.is_null() {
+            return None;
+        }
+        Some(msg_send![svc, status])
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn sm_agent_register() -> Result<(), String> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::{NSError, NSString};
+
+    let cls = AnyClass::get(c"SMAppService").ok_or("ServiceManagement is not available.")?;
+    unsafe {
+        let name = NSString::from_str(AGENT_PLIST);
+        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
+        if svc.is_null() {
+            return Err("macOS could not find the background recorder service.".into());
+        }
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let ok: bool = msg_send![svc, registerAndReturnError: &mut err];
+        if ok {
+            Ok(())
+        } else if !err.is_null() {
+            Err((*err).localizedDescription().to_string())
+        } else {
+            Err("macOS could not enable the background recorder.".into())
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn sm_agent_unregister() -> Result<(), String> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::{NSError, NSString};
+
+    let cls = AnyClass::get(c"SMAppService").ok_or("ServiceManagement is not available.")?;
+    unsafe {
+        let name = NSString::from_str(AGENT_PLIST);
+        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
+        if svc.is_null() {
+            return Err("macOS could not find the background recorder service.".into());
+        }
+        let mut err: *mut NSError = std::ptr::null_mut();
+        let ok: bool = msg_send![svc, unregisterAndReturnError: &mut err];
+        if ok {
+            Ok(())
+        } else if !err.is_null() {
+            Err((*err).localizedDescription().to_string())
+        } else {
+            Err("macOS could not disable the background recorder.".into())
+        }
+    }
+}
+
+/// The user's own choice.
+/// - Mac App Store builds: OFF until the user explicitly turns it on (and stays off if disabled in System Settings).
+/// - Standard builds: ON until the user turns it off.
 pub fn is_off(folder: &Path) -> bool {
-    off_file(folder).exists()
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        if !on_file(folder).exists() || off_file(folder).exists() {
+            return true;
+        }
+        // Status 2 = Requires approval / disabled in System Settings; 0 = not registered.
+        matches!(sm_agent_status(), Some(0) | Some(2))
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        off_file(folder).exists()
+    }
 }
 
 /// Start it now and at every login.
 pub fn turn_on(folder: &Path) -> Result<(), String> {
     unmark_off(folder);
-    let app = std::env::current_exe().map_err(|error| error.to_string())?;
-    if cfg!(target_os = "macos") {
-        start_with_launchd(&app)
-    } else if cfg!(target_os = "linux") {
-        start_with_desktop(&app, folder)
-    } else {
-        Err("Recording in the background is not set up for this system yet.".into())
+    let _ = fs::remove_file(stop_flag_path(folder));
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        fs::write(on_file(folder), "").map_err(|error| error.to_string())?;
+        if let Err(err) = sm_agent_register() {
+            let _ = fs::remove_file(on_file(folder));
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        let app = std::env::current_exe().map_err(|error| error.to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = folder;
+            start_with_launchd(&app)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            start_with_desktop(&app, folder)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (app, folder);
+            Err("Recording in the background is not set up for this system yet.".into())
+        }
     }
 }
 
 /// Stop it, and keep it stopped.
 pub fn turn_off(folder: &Path) -> Result<(), String> {
     mark_off(folder)?;
-    remove();
-    Ok(())
+    let _ = fs::write(stop_flag_path(folder), "");
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        let _ = fs::remove_file(on_file(folder));
+        sm_agent_unregister()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        remove();
+        Ok(())
+    }
 }
 
 pub(crate) fn mark_off(folder: &Path) -> Result<(), String> {
@@ -52,9 +185,17 @@ pub(crate) fn unmark_off(folder: &Path) {
 
 /// Stop it until the next sign-in.
 pub fn remove() {
-    remove_entry(LABEL);
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        let _ = sm_agent_unregister();
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        remove_entry(LABEL);
+    }
 }
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 pub(crate) fn remove_entry(label: &str) {
     if cfg!(target_os = "macos")
         && let Ok(domain) = domain()
@@ -66,6 +207,7 @@ pub(crate) fn remove_entry(label: &str) {
     }
 }
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 fn entry(label: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         Some(dirs::home_dir()?.join(format!("Library/LaunchAgents/{label}.plist")))
@@ -75,6 +217,7 @@ fn entry(label: &str) -> Option<PathBuf> {
 }
 
 /// Writes the entry the system reads at login.
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 fn write_entry(content: &str) -> Result<PathBuf, String> {
     let entry = entry(LABEL).ok_or("this system names no home folder")?;
     let folder = entry.parent().expect("it is inside a folder");
@@ -84,6 +227,7 @@ fn write_entry(content: &str) -> Result<PathBuf, String> {
     Ok(entry)
 }
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 fn launchctl(arguments: &[&str]) -> Result<bool, String> {
     let run = Command::new("/bin/launchctl")
         .args(arguments)
@@ -94,16 +238,19 @@ fn launchctl(arguments: &[&str]) -> Result<bool, String> {
         .map_err(|error| error.to_string())
 }
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 fn domain() -> Result<String, String> {
     let id = Command::new("/usr/bin/id").arg("-u").output();
     let id = id.map_err(|error| error.to_string())?.stdout;
     Ok(format!("gui/{}", String::from_utf8_lossy(&id).trim()))
 }
 
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn service() -> Result<String, String> {
     Ok(format!("{}/{LABEL}", domain()?))
 }
 
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn plist(app: &Path) -> String {
     let app = app.display().to_string();
     let app = app
@@ -128,6 +275,7 @@ fn plist(app: &Path) -> String {
     )
 }
 
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn start_with_launchd(app: &Path) -> Result<(), String> {
     let (domain, service) = (domain()?, service()?);
     let wanted = plist(app);
@@ -152,6 +300,7 @@ fn start_with_launchd(app: &Path) -> Result<(), String> {
     Err("macOS did not accept the background recorder.".into())
 }
 
+#[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
 fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
     let quoted = app.display().to_string().replace('\\', "\\\\");
     let quoted = quoted.replace('"', "\\\"").replace('%', "%%");
@@ -169,4 +318,15 @@ fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
         std::thread::spawn(move || child.wait());
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
+fn start_with_desktop(_app: &Path, _folder: &Path) -> Result<(), String> {
+    unreachable!("desktop entries are Linux-only")
+}
+
+/// Silence unused import warning when building with app-store.
+#[allow(dead_code)]
+fn _check_is_running_ref(folder: &Path) -> bool {
+    is_running(folder)
 }
