@@ -91,7 +91,7 @@ mod imp {
             // Ensure Command-V/C/X/A/Z work inside winit/eframe even without a full Edit menu,
             // and allow Escape or Command-W to cancel sign-in cleanly.
             #[unsafe(method(performKeyEquivalent:))]
-            unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> objc2::runtime::Bool {
                 let flags = unsafe { event.modifierFlags() };
                 let cmd = flags.contains(NSEventModifierFlags::Command);
                 let shift = flags.contains(NSEventModifierFlags::Shift);
@@ -99,7 +99,7 @@ mod imp {
                 if !cmd && key_code == 53 {
                     // Escape cancels sign-in.
                     self.ivars().closed.store(true, Ordering::SeqCst);
-                    return true;
+                    return objc2::runtime::Bool::YES;
                 }
                 if cmd
                     && let Some(chars) = unsafe { event.charactersIgnoringModifiers() }
@@ -114,7 +114,7 @@ mod imp {
                         "z" => Some(sel!(undo:)),
                         "w" => {
                             self.ivars().closed.store(true, Ordering::SeqCst);
-                            return true;
+                            return objc2::runtime::Bool::YES;
                         }
                         _ => None,
                     };
@@ -127,7 +127,7 @@ mod imp {
                                 msg_send![&app, sendAction: sel, to: nil_target, from: self]
                             };
                             if sent {
-                                return true;
+                                return objc2::runtime::Bool::YES;
                             }
                         }
                     }
@@ -191,7 +191,7 @@ mod imp {
             window.setDelegate(Some(delegate_proto));
 
             let config = unsafe { WKWebViewConfiguration::new(mtm) };
-            let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore() };
+            let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
             unsafe { config.setWebsiteDataStore(&store) };
 
             let webview: Retained<SignInWebView> = unsafe {

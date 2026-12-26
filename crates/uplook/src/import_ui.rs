@@ -31,7 +31,7 @@ fn pick_folder() -> Option<PathBuf> {
     use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 
     let mtm = MainThreadMarker::new()?;
-    let panel = unsafe { NSOpenPanel::openPanel(mtm) };
+    let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(false);
     panel.setCanChooseDirectories(true);
     panel.setAllowsMultipleSelection(false);
