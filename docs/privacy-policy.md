@@ -31,7 +31,7 @@ This information stays on your Mac and is never sent anywhere other than back to
 
 ## 3. Sign-In & Credentials
 
-- Uplook opens a non-persistent `WKWebView` pointing directly to `https://www.starlink.com/auth/login` so you sign in directly with Starlink.
+- Uplook opens a non-persistent `WKWebView` pointing directly to `https://www.starlink.com/account` so you sign in directly with Starlink.
 - Uplook never sees or stores your Starlink password.
 - Once signed in, the resulting session cookies are stored **only** in Apple's Data Protection Keychain, accessible exclusively to Uplook and its embedded background helper (`Uplook Recorder`) via a shared keychain access group.
 - Signing out immediately removes the session from the keychain and stops background recording.

@@ -1,16 +1,29 @@
 //! The app was called dishylink-rs before. What it kept is carried over, once.
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use crate::autostart;
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use crate::record::is_running;
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use std::fs;
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use std::time::Duration;
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 const FORMER: &str = "dishylink-rs";
 /// The former recorder looks around every fifteen seconds, where nothing can stop it
 /// at once.
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 const PATIENCE: u32 = 40;
 
 /// Call before anything else opens the folder.
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+pub fn carry_over() -> Result<(), String> {
+    Ok(())
+}
+
+/// Call before anything else opens the folder.
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 pub fn carry_over() -> Result<(), String> {
     let base = dirs::data_local_dir().ok_or("this system names no folder for app data")?;
     let (from, to) = (base.join(FORMER), base.join(crate::NAME));
