@@ -11,7 +11,19 @@ use eframe::egui::{
 use serde_json::Value;
 use uplook_core::alignment::{Alignment, alignment};
 
-pub fn show(ui: &mut egui::Ui, shown: &Shown) -> bool {
+pub struct DishLocationContext<'a> {
+    pub dish_id: Option<&'a str>,
+    pub dish_name: &'a str,
+    pub h3_cell_id: Option<&'a Value>,
+    pub plan: Option<&'a uplook_cloud::ServiceLine>,
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    shown: &Shown,
+    location: &mut crate::location::LocationPanel,
+    loc_ctx: &DishLocationContext<'_>,
+) -> bool {
     let mut open_settings = false;
     let status = &shown.status;
     if !status.is_object() {
@@ -93,6 +105,14 @@ pub fn show(ui: &mut egui::Ui, shown: &Shown) -> bool {
                         terminal(ui, status);
                     });
             },
+        );
+        ui.add_space(12.0);
+        location.show(
+            ui,
+            loc_ctx.dish_id,
+            loc_ctx.dish_name,
+            loc_ctx.h3_cell_id,
+            loc_ctx.plan,
         );
     });
     open_settings

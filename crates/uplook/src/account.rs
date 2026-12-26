@@ -91,6 +91,8 @@ pub struct Overview {
     pub skies: Arc<Vec<SkySnapshot>>,
     pub uptime_s: Option<f64>,
     pub signal_quality: Option<f64>,
+    /// Approximate H3 cell index already returned in telemetry (`H3CellId`), kept out of logs and debug data.
+    pub h3_cell_id: Option<Value>,
     /// The chosen dish's main router id, or a plain-language reason there is none.
     pub main_router: Result<String, String>,
     pub router: Arc<Router>,
@@ -132,6 +134,7 @@ impl Default for Overview {
             skies: Arc::default(),
             uptime_s: None,
             signal_quality: None,
+            h3_cell_id: None,
             main_router: Err("Your dish has not named its router yet.".into()),
             router: Arc::default(),
             plan: None,
@@ -2244,6 +2247,7 @@ impl Worker {
             overview.main_router = Err("Your dish has not named its router yet.".into());
             overview.router = Arc::default();
             overview.plan = self.plan_of(&dish.id);
+            overview.h3_cell_id = dish.get("H3CellId").cloned();
             overview.dish_offline_streak = 0;
             overview.internet_down_streak = 0;
             overview.dish_unreachable = false;
@@ -2263,6 +2267,7 @@ impl Worker {
             overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
             overview.uptime_s = of("Uptime");
             overview.signal_quality = of("SignalQuality");
+            overview.h3_cell_id = dish.get("H3CellId").cloned();
         }
         wake();
 

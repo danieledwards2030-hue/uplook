@@ -115,7 +115,11 @@ fn build_service_line() -> ServiceLine {
                 "startDate": "2024-06-15T00:00:00Z"
             },
             "serviceAddress": {
-                "formattedAddress": "123 Example Meadow Rd, Sampletown, US"
+                "formattedAddress": "123 Example Meadow Rd, Sampletown, US",
+                "geoLocation": {
+                    "latitude": 45.5231,
+                    "longitude": -122.6765
+                }
             }
         }),
         usage: json!({

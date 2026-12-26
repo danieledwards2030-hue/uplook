@@ -113,6 +113,7 @@ pub struct App {
     needs_setup: bool,
     persist_prefs: bool,
     demo: Option<crate::demo::DemoData>,
+    dish_location: crate::location::LocationPanel,
 }
 
 impl App {
@@ -143,8 +144,10 @@ impl App {
             None
         };
         let mut network = Network::default();
+        let mut dish_location = crate::location::LocationPanel::default();
         if !persist_prefs {
             network.use_temp_prefs_folder(None);
+            dish_location.use_temp_folder(None);
         }
         Ok(Self {
             shared: feed::start(source, wake.clone()),
@@ -174,6 +177,7 @@ impl App {
             needs_setup,
             persist_prefs,
             demo: None,
+            dish_location,
         })
     }
 
@@ -182,6 +186,8 @@ impl App {
         let data = crate::demo::DemoData::build(now);
         self.network
             .use_temp_prefs_folder(Some(data.folder.clone()));
+        self.dish_location
+            .use_temp_folder(Some(data.folder.clone()));
         self.dish_settings.seed_demo(
             &data.dish_id,
             &data.dish_name,
@@ -831,20 +837,51 @@ impl App {
         ui.add_space(10.0);
         match view {
             Subview::Dish => {
+                let (dish_id, dish_name, h3_cell_id, plan) = if let Some(demo) = &self.demo {
+                    (
+                        Some(demo.dish_id.clone()),
+                        demo.dish_name.clone(),
+                        None,
+                        Some(demo.plan.clone()),
+                    )
+                } else if let Some(account) = &self.account {
+                    let ov = account.overview();
+                    let name = ov
+                        .dish_names
+                        .get(ov.chosen)
+                        .and_then(|n| n.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Your dish")
+                        .to_owned();
+                    (
+                        ov.dish.clone(),
+                        name,
+                        ov.h3_cell_id.clone(),
+                        ov.plan.as_deref().cloned(),
+                    )
+                } else {
+                    (None, "Your dish".to_owned(), None, None)
+                };
+                let loc_ctx = dish::DishLocationContext {
+                    dish_id: dish_id.as_deref(),
+                    dish_name: &dish_name,
+                    h3_cell_id: h3_cell_id.as_ref(),
+                    plan: plan.as_ref(),
+                };
                 let mut open_settings = false;
                 if self.login_expired {
                     self.expired_banner_inline(ui);
                     ui.add_space(10.0);
                     ui.scope(|ui| {
                         ui.set_opacity(0.6);
-                        open_settings = dish::show(ui, shown);
+                        open_settings = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
                     });
                 } else {
                     if self.account.is_none() && self.source == Source::Demo {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
-                    open_settings = dish::show(ui, shown);
+                    open_settings = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
                 }
                 if open_settings {
                     self.open_subview(Subview::DishSettings, Page::Home);
