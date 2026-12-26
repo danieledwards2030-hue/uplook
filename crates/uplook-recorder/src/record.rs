@@ -134,6 +134,9 @@ fn built_at(app: &Path) -> Option<SystemTime> {
 /// Records until told to stop. Returns the exit code.
 pub fn run() -> Result<u8, String> {
     let folder = crate::folder()?;
+    if !crate::migrate::is_setup_complete(&folder) {
+        return Ok(0);
+    }
     // Two would only ask twice.
     let Some(_claim) = claim_patiently(&folder) else {
         return Ok(0);
@@ -153,7 +156,10 @@ pub fn run() -> Result<u8, String> {
             let _ = fs::remove_file(autostart::stop_flag_path(&folder));
             return Ok(0);
         }
-        if autostart::is_off(&folder) || !vault::holds_login(&folder) {
+        if !crate::migrate::is_setup_complete(&folder)
+            || autostart::is_off(&folder)
+            || !vault::holds_login(&folder)
+        {
             return Ok(0);
         }
         notify::process_pending_auth_request(&folder);

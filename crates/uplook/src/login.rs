@@ -106,7 +106,10 @@ pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
 /// Makes sure the recorder runs, unless the user has turned it off.
 fn record() -> Option<String> {
     let folder = uplook_recorder::folder().ok()?;
-    if !autostart::SUPPORTED || autostart::is_off(&folder) {
+    if !autostart::SUPPORTED
+        || !uplook_recorder::migrate::is_setup_complete(&folder)
+        || autostart::is_off(&folder)
+    {
         return None;
     }
     autostart::turn_on(&folder)

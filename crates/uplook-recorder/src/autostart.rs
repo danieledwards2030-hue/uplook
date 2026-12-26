@@ -128,6 +128,12 @@ pub fn is_off(folder: &Path) -> bool {
 
 /// Start it now and at every login.
 pub fn turn_on(folder: &Path) -> Result<(), String> {
+    if !crate::migrate::is_setup_complete(folder) {
+        return Err(
+            "Finish moving your data or choose Start fresh before turning on background recording."
+                .into(),
+        );
+    }
     unmark_off(folder);
     let _ = fs::remove_file(stop_flag_path(folder));
     #[cfg(all(target_os = "macos", feature = "app-store"))]

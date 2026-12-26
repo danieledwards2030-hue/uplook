@@ -5,6 +5,7 @@ pub mod autostart;
 pub mod dish_settings;
 mod former;
 pub mod host;
+pub mod migrate;
 pub mod notify;
 mod record;
 pub mod rules;

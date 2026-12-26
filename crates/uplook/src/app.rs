@@ -109,6 +109,9 @@ pub struct App {
     source: Source,
     fake_mode: bool,
     test: Option<SelfTest>,
+    import_screen: crate::import_ui::ImportScreen,
+    needs_setup: bool,
+    persist_prefs: bool,
 }
 
 impl App {
@@ -125,8 +128,15 @@ impl App {
         let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
         let fake_mode = fake_port.is_some();
         let persist_prefs = test_folder.is_none() && !fake_mode;
+        let needs_setup = if cfg!(all(target_os = "macos", feature = "app-store")) {
+            uplook_recorder::folder()
+                .ok()
+                .is_some_and(|f| !uplook_recorder::migrate::is_setup_complete(&f))
+        } else {
+            false
+        };
         let account = fake_port.map(|port| AccountFeed::start_local(port, wake.clone()));
-        let signing_in = if test_folder.is_none() && !fake_mode {
+        let signing_in = if test_folder.is_none() && !fake_mode && !needs_setup {
             login::resume(wake.clone())
         } else {
             None
@@ -159,6 +169,9 @@ impl App {
             source,
             fake_mode,
             test: test_folder.map(|folder| SelfTest::new(folder, failures)),
+            import_screen: crate::import_ui::ImportScreen::default(),
+            needs_setup,
+            persist_prefs,
         })
     }
 
@@ -1069,6 +1082,25 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if self.needs_setup {
+            match self.import_screen.show(ui) {
+                crate::import_ui::SetupAction::None => {}
+                crate::import_ui::SetupAction::Completed => {
+                    self.needs_setup = false;
+                    self.alerts = Alerts::new(self.persist_prefs);
+                    self.settings = Settings::new();
+                    self.network = Network::default();
+                    if !self.persist_prefs {
+                        self.network.use_temp_prefs_folder(None);
+                    }
+                }
+                crate::import_ui::SetupAction::EnterDemo => {
+                    // Demo mode is wired in Stage D.
+                    self.needs_setup = false;
+                }
+            }
+            return;
+        }
         let mut shown = if self.login_expired {
             // Never fall back to sample data after a login expires.
             self.expired

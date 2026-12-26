@@ -40,6 +40,10 @@ pub struct Settings {
     report: Report,
     running: bool,
     checked_ms: Option<f64>,
+    #[cfg(all(target_os = "macos", not(feature = "app-store")))]
+    prepare_move_rx: Option<Receiver<Result<(), String>>>,
+    #[cfg(all(target_os = "macos", not(feature = "app-store")))]
+    prepare_move_status: Option<(bool, String)>,
 }
 
 impl Settings {
@@ -249,13 +253,15 @@ impl Settings {
                     return;
                 }
                 let mut on = !autostart::is_off(&folder);
-                if ui
-                    .checkbox(
-                        &mut on,
-                        "Record while the app is closed, starting when you log in",
-                    )
-                    .changed()
-                {
+                let setup_done = uplook_recorder::migrate::is_setup_complete(&folder);
+                ui.add_enabled_ui(setup_done, |ui| {
+                    if ui
+                        .checkbox(
+                            &mut on,
+                            "Record while the app is closed, starting when you log in",
+                        )
+                        .changed()
+                    {
                     if on {
                         self.recorder_problem = autostart::turn_on(&folder).err();
                         self.checked_ms = None;
@@ -270,6 +276,15 @@ impl Settings {
                             self.release_error = None;
                         }
                     }
+                    }
+                });
+                if !setup_done {
+                    ui.add_space(4.0);
+                    status_text(
+                        ui,
+                        AMBER,
+                        "Finish setup (Import or Start fresh) before turning on background recording.",
+                    );
                 }
                 if let Some(problem) = &self.recorder_problem {
                     ui.label(RichText::new(problem).color(CRITICAL).size(12.5));
@@ -290,6 +305,77 @@ impl Settings {
                 ui.add_space(4.0);
                 status_text(ui, color, &text);
             });
+
+            #[cfg(all(target_os = "macos", not(feature = "app-store")))]
+            {
+                if let Some(rx) = &self.prepare_move_rx
+                    && let Ok(res) = rx.try_recv()
+                {
+                    self.prepare_move_rx = None;
+                    self.checked_ms = None;
+                    self.prepare_move_status = Some(match res {
+                        Ok(()) => (
+                            true,
+                            "Ready to move. Background recording is stopped and its login item is removed. \
+                             Open the Mac App Store version of Uplook to import your data, then sign in again."
+                                .into(),
+                        ),
+                        Err(err) => (false, err),
+                    });
+                }
+                ui.add_space(12.0);
+                card(ui, "Move to Mac App Store version", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Turns off background recording, removes its login item, and confirms the \
+                             recorder has stopped so the Mac App Store version can safely copy your data. \
+                             This folder and your saved login are not changed.",
+                        )
+                        .color(MUTED)
+                        .size(12.5),
+                    );
+                    if let Some(folder) = self.folder.clone() {
+                        let paused_now = paused_by_rules(&folder, None, None);
+                        if !paused_now.is_empty() {
+                            ui.add_space(4.0);
+                            status_text(
+                                ui,
+                                AMBER,
+                                &format!(
+                                    "{} device(s) are currently paused by rules. Release them first if you want them online during the move.",
+                                    paused_now.len()
+                                ),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        let busy = self.prepare_move_rx.is_some();
+                        ui.horizontal(|ui| {
+                            if busy {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Stopping background recorder…")
+                                        .color(MUTED)
+                                        .size(12.5),
+                                );
+                            } else if outlined_button(ui, "Prepare to move").clicked() {
+                                let (tx, rx) = channel();
+                                self.prepare_move_rx = Some(rx);
+                                self.prepare_move_status = None;
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let res = uplook_recorder::migrate::prepare_to_move(&folder);
+                                    let _ = tx.send(res);
+                                    ctx.request_repaint();
+                                });
+                            }
+                        });
+                    }
+                    if let Some((ok, msg)) = &self.prepare_move_status {
+                        ui.add_space(6.0);
+                        status_text(ui, if *ok { GOOD } else { CRITICAL }, msg);
+                    }
+                });
+            }
 
             ui.add_space(12.0);
 

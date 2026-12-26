@@ -13,6 +13,7 @@ mod dish;
 mod dish_settings_ui;
 mod events;
 mod feed;
+mod import_ui;
 mod login;
 mod look;
 mod macos_signin;
