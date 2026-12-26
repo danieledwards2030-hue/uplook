@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub const LOCK_FILE: &str = "router-write.lock";
 pub const SAVED_CONFIGS_FILE: &str = "router-configs.json";
+pub const EMPTY_OK_FILE: &str = "router-empty-ok.json";
 /// How long the app waits for another process's router write lock before giving up.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -147,6 +148,9 @@ pub fn write_private_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> st
 pub struct SavedRouterConfigs {
     folder: Option<PathBuf>,
     routers: HashMap<String, Vec<Value>>,
+    /// Router IDs where the user confirmed no device has been renamed, paused, or scheduled.
+    /// Automatically forgotten as soon as the router returns a non-empty `clientConfigs` list.
+    confirmed_empty: HashSet<String>,
 }
 
 impl SavedRouterConfigs {
@@ -156,7 +160,16 @@ impl SavedRouterConfigs {
             .and_then(|dir| fs::read_to_string(dir.join(SAVED_CONFIGS_FILE)).ok())
             .and_then(|text| serde_json::from_str::<HashMap<String, Vec<Value>>>(&text).ok())
             .unwrap_or_default();
-        Self { folder, routers }
+        let confirmed_empty = folder
+            .as_deref()
+            .and_then(|dir| fs::read_to_string(dir.join(EMPTY_OK_FILE)).ok())
+            .and_then(|text| serde_json::from_str::<HashSet<String>>(&text).ok())
+            .unwrap_or_default();
+        Self {
+            folder,
+            routers,
+            confirmed_empty,
+        }
     }
 
     pub fn folder(&self) -> Option<&Path> {
@@ -174,25 +187,51 @@ impl SavedRouterConfigs {
         {
             self.routers = routers;
         }
+        if let Ok(text) = fs::read_to_string(dir.join(EMPTY_OK_FILE))
+            && let Ok(confirmed_empty) = serde_json::from_str::<HashSet<String>>(&text)
+        {
+            self.confirmed_empty = confirmed_empty;
+        }
     }
 
     pub fn get(&self, router_id: &str) -> &[Value] {
         self.routers.get(router_id).map_or(&[], Vec::as_slice)
     }
 
+    pub fn is_empty_confirmed(&self, router_id: &str) -> bool {
+        self.confirmed_empty.contains(router_id)
+    }
+
+    pub fn confirm_empty(&mut self, router_id: &str) {
+        if self.confirmed_empty.insert(router_id.to_owned()) {
+            self.save_empty_confirmed();
+        }
+    }
+
+    pub fn clear_empty_confirmed(&mut self, router_id: &str) {
+        if self.confirmed_empty.remove(router_id) {
+            self.save_empty_confirmed();
+        }
+    }
+
     /// Update stored entries for `router_id`.
     /// Refuses empty lists and refuses replacing a stored list with one missing any
-    /// previously saved device unless `allow_shorter` is true (user chose "Save anyway").
+    /// previously saved device that has a custom name or schedule unless `allow_shorter`
+    /// is true (user chose "Save anyway"). Automatically forgets any confirmed-empty
+    /// answer when a non-empty list arrives.
     pub fn update(&mut self, router_id: &str, entries: &[Value], allow_shorter: bool) -> bool {
         if entries.is_empty() && !allow_shorter {
             return false;
         }
         if !allow_shorter && let Some(existing) = self.routers.get(router_id) {
-            let missing_any = existing.iter().any(|prev| {
-                let cid = prev["clientId"].as_u64();
-                let mac = prev["macAddress"].as_str();
-                !entries.iter().any(|cur| entry_matches_id(cur, cid, mac))
-            });
+            let missing_any = existing
+                .iter()
+                .filter(|p| entry_has_settings(p))
+                .any(|prev| {
+                    let cid = prev["clientId"].as_u64();
+                    let mac = prev["macAddress"].as_str();
+                    !entries.iter().any(|cur| entry_matches_id(cur, cid, mac))
+                });
             if missing_any {
                 return false;
             }
@@ -201,6 +240,7 @@ impl SavedRouterConfigs {
             self.routers.remove(router_id);
         } else {
             self.routers.insert(router_id.to_owned(), entries.to_vec());
+            self.clear_empty_confirmed(router_id);
         }
         self.save();
         true
@@ -212,6 +252,13 @@ impl SavedRouterConfigs {
         };
         let _ = write_private_json(dir, SAVED_CONFIGS_FILE, &self.routers);
     }
+
+    fn save_empty_confirmed(&self) {
+        let Some(dir) = self.folder.as_deref() else {
+            return;
+        };
+        let _ = write_private_json(dir, EMPTY_OK_FILE, &self.confirmed_empty);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +268,13 @@ pub enum DeviceWriteOutcome {
     },
     ConfirmedWithWarning {
         message: String,
+    },
+    NeedsConfirmEmpty {
+        message: String,
+        client_id: u64,
+        paused: Option<bool>,
+        new_name: Option<String>,
+        live: Value,
     },
     NeedsConfirmMissing {
         message: String,
@@ -305,6 +359,26 @@ pub fn entry_matches_id(a: &Value, id: Option<u64>, mac: Option<&str>) -> bool {
     false
 }
 
+/// Returns true when a saved `clientConfigs` entry carries something worth protecting:
+/// a custom name or a schedule (including a permanent pause). Entries with neither have
+/// nothing to lose and are not counted as missing.
+pub fn entry_has_settings(entry: &Value) -> bool {
+    let has_name = entry["givenName"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_schedule = entry["weeklyBlockSchedules"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty());
+    has_name || has_schedule
+}
+
+/// Returns true when a `wifiGetConfig` reply includes config fields outside `clientConfigs`.
+pub fn rest_of_config_present(config: &Value) -> bool {
+    config
+        .as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k != "clientConfigs"))
+}
+
 /// Checks whether any device known to have saved settings or paused state is missing
 /// from `current` (comparing against live clients and any earlier `wifiGetConfig` read).
 pub fn find_missing_configs(current: &[Value], live: &[Value], previous: &[Value]) -> Vec<String> {
@@ -326,6 +400,9 @@ pub fn find_missing_configs(current: &[Value], live: &[Value], previous: &[Value
         }
     }
     for prev in previous {
+        if !entry_has_settings(prev) {
+            continue;
+        }
         let cid = prev["clientId"].as_u64();
         let mac = prev["macAddress"].as_str();
         if !current.iter().any(|cur| entry_matches_id(cur, cid, mac)) {
@@ -480,25 +557,42 @@ pub fn execute_device_write(
         .cloned()
         .unwrap_or_default();
     let previous: Vec<Value> = saved_configs.get(req.router_id).to_vec();
-    // Always stop and ask when clientConfigs is missing, null, or empty — even if nothing else looks wrong.
+    if raw_list_present {
+        // Forget any earlier "nothing customized" answer as soon as a non-empty list appears.
+        saved_configs.clear_empty_confirmed(req.router_id);
+    }
     if !raw_list_present && !req.allow_missing {
         let missing = find_missing_configs(&[], req.live_clients, &previous);
-        let msg = if missing.is_empty() {
-            "The router reported no saved device settings. Continuing could erase saved names and schedules on your router.".into()
+        if missing.is_empty() && rest_of_config_present(&before) {
+            if !saved_configs.is_empty_confirmed(req.router_id) {
+                return DeviceWriteOutcome::NeedsConfirmEmpty {
+                    message:
+                        "Has any device on this router been renamed, paused or given a schedule?"
+                            .into(),
+                    client_id: req.client_id,
+                    paused: req.paused,
+                    new_name: trimmed_name.map(str::to_owned),
+                    live: req.live.clone(),
+                };
+            }
         } else {
-            format!(
-                "The router reported no saved device settings. Continuing could erase saved names and schedules on your router (expected: {}).",
-                missing.join(", ")
-            )
-        };
-        return DeviceWriteOutcome::NeedsConfirmMissing {
-            message: msg,
-            missing,
-            client_id: req.client_id,
-            paused: req.paused,
-            new_name: trimmed_name.map(str::to_owned),
-            live: req.live.clone(),
-        };
+            let msg = if missing.is_empty() {
+                "The router reported no saved device settings. Continuing could erase saved names and schedules on your router.".into()
+            } else {
+                format!(
+                    "The router reported no saved device settings. Continuing could erase saved names and schedules on your router (expected: {}).",
+                    missing.join(", ")
+                )
+            };
+            return DeviceWriteOutcome::NeedsConfirmMissing {
+                message: msg,
+                missing,
+                client_id: req.client_id,
+                paused: req.paused,
+                new_name: trimmed_name.map(str::to_owned),
+                live: req.live.clone(),
+            };
+        }
     }
     let missing = find_missing_configs(&before_entries, req.live_clients, &previous);
     if !missing.is_empty() && !req.allow_missing {
@@ -670,6 +764,9 @@ pub fn execute_device_write(
         find_changed_other_entries(&before_entries, &after_entries, req.client_id);
     if !req.allow_missing {
         for old in &previous {
+            if !entry_has_settings(old) {
+                continue;
+            }
             let cid = old["clientId"].as_u64();
             if cid == Some(req.client_id) {
                 continue;

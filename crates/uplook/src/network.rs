@@ -15,10 +15,10 @@ use crate::look::{
 use crate::overview::{DOWNLOAD, UPLOAD};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
-use uplook_cloud::{MAX_DEVICE_NAME_CHARS, number};
+use uplook_cloud::{MAX_DEVICE_NAME_CHARS, SavedRouterConfigs, number};
 use uplook_core::alert_definitions::AlertSource;
 use uplook_core::client_rates::{throughput_mbps, usage_key};
 use uplook_core::client_totals::ClientTotal;
@@ -37,6 +37,15 @@ struct PendingPause {
     client_key: String,
     client_id: u64,
     display_name: String,
+    shared_name_with_host: Option<String>,
+    live: Value,
+}
+
+struct EmptyConfirm {
+    dish_id: Option<String>,
+    message: String,
+    paused: Option<bool>,
+    new_name: Option<String>,
     live: Value,
 }
 
@@ -66,6 +75,8 @@ pub struct Network {
     auto_host: HostNetworkIdentity,
     /// Pending manual pause waiting for user confirmation.
     confirm_pause: Option<PendingPause>,
+    /// One-time prompt when a router returns no `clientConfigs` and nothing is expected.
+    confirm_empty: Option<EmptyConfirm>,
     /// Pending confirmation when the router's saved list is missing expected devices.
     confirm_missing: Option<MissingConfirm>,
     /// Write request currently in flight, and the dish it was sent for.
@@ -96,6 +107,7 @@ impl Default for Network {
             prefs_folder,
             auto_host: detect_host_identity(),
             confirm_pause: None,
+            confirm_empty: None,
             confirm_missing: None,
             in_flight: None,
             in_flight_dish: None,
@@ -168,6 +180,54 @@ fn about(client: &Value) -> String {
     }
 }
 
+/// Build display names that tell apart any two connected devices sharing the same name.
+fn disambiguated_names(devices: &[&Value]) -> HashMap<String, String> {
+    let mut by_name: HashMap<String, Vec<&Value>> = HashMap::new();
+    for client in devices {
+        by_name
+            .entry(name(client).to_lowercase())
+            .or_default()
+            .push(client);
+    }
+    let mut out = HashMap::with_capacity(devices.len());
+    for group in by_name.into_values() {
+        if group.len() == 1 {
+            let c = group[0];
+            out.insert(key(c), name(c).to_owned());
+            continue;
+        }
+        let ips: HashSet<&str> = group
+            .iter()
+            .filter_map(|c| c["ipAddress"].as_str().filter(|s| !s.is_empty()))
+            .collect();
+        let all_unique_ips = ips.len() == group.len();
+        let mac_suffix = |c: &Value| -> Option<String> {
+            let hex: String = c["macAddress"]
+                .as_str()?
+                .chars()
+                .filter(char::is_ascii_hexdigit)
+                .collect();
+            (hex.len() >= 4).then(|| hex[hex.len() - 4..].to_uppercase())
+        };
+        let macs: HashSet<String> = group.iter().filter_map(|c| mac_suffix(c)).collect();
+        let all_unique_macs = macs.len() == group.len();
+        for c in group {
+            let base = name(c);
+            let label = if all_unique_ips && let Some(ip) = c["ipAddress"].as_str() {
+                format!("{base} ({ip})")
+            } else if all_unique_macs && let Some(suf) = mac_suffix(c) {
+                format!("{base} (·{suf})")
+            } else if let Some(cid) = c["clientId"].as_u64() {
+                format!("{base} (#{cid})")
+            } else {
+                base.to_owned()
+            };
+            out.insert(key(c), label);
+        }
+    }
+    out
+}
+
 impl Network {
     pub fn use_temp_prefs_folder(&mut self, folder: Option<PathBuf>) {
         self.prefs_folder = folder;
@@ -235,6 +295,7 @@ impl Network {
         };
         let (tx, rx) = channel();
         self.confirm_pause = None;
+        self.confirm_empty = None;
         self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.in_flight_dish = Some(dish_id.to_owned());
@@ -302,6 +363,7 @@ impl Network {
         }
         let (tx, rx) = channel();
         self.confirm_pause = None;
+        self.confirm_empty = None;
         self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.in_flight_dish = Some(dish_id.to_owned());
@@ -339,6 +401,30 @@ impl Network {
                         detail: None,
                     });
                 }
+                DeviceWriteOutcome::NeedsConfirmEmpty {
+                    message,
+                    client_id: _,
+                    paused,
+                    new_name,
+                    live,
+                } => {
+                    if outcome_dish.is_some() && outcome_dish == self.active_dish {
+                        self.write_banner = None;
+                        self.confirm_empty = Some(EmptyConfirm {
+                            dish_id: outcome_dish,
+                            message,
+                            paused,
+                            new_name,
+                            live,
+                        });
+                    } else {
+                        self.write_banner = Some(WriteBanner {
+                            is_warning: true,
+                            message,
+                            detail: None,
+                        });
+                    }
+                }
                 DeviceWriteOutcome::NeedsConfirmMissing {
                     message,
                     missing,
@@ -347,12 +433,9 @@ impl Network {
                     new_name,
                     live,
                 } => {
-                    self.write_banner = Some(WriteBanner {
-                        is_warning: true,
-                        message: message.clone(),
-                        detail: None,
-                    });
                     if outcome_dish.is_some() && outcome_dish == self.active_dish {
+                        // Show only the popup — never duplicate the same message in the banner.
+                        self.write_banner = None;
                         self.confirm_missing = Some(MissingConfirm {
                             dish_id: outcome_dish,
                             message,
@@ -361,6 +444,12 @@ impl Network {
                             paused,
                             new_name,
                             live,
+                        });
+                    } else {
+                        self.write_banner = Some(WriteBanner {
+                            is_warning: true,
+                            message,
+                            detail: None,
                         });
                     }
                 }
@@ -401,6 +490,7 @@ impl Network {
         let new_dish = nctx.dish_id.map(str::to_owned);
         if new_dish.is_none() || nctx.login_expired || new_dish != self.active_dish {
             self.confirm_pause = None;
+            self.confirm_empty = None;
             self.confirm_missing = None;
         }
         if new_dish != self.active_dish {
@@ -622,6 +712,7 @@ impl Network {
                     client,
                     &dish_prefs.joined,
                     is_host,
+                    &host_keys,
                     host_unknown,
                     can_write,
                     &mut pending_pause_modal,
@@ -798,14 +889,37 @@ impl Network {
                         .color(TEXT)
                         .size(13.0),
                     );
+                    if let Some(shared) = &pending.shared_name_with_host {
+                        ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(AMBER.gamma_multiply(0.14))
+                            .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Another device on this network shares the name \"{shared}\", and it may be {HOST_THIS_LOWER}. Check that {} is the right device before pausing.",
+                                        pending.display_name
+                                    ))
+                                    .color(AMBER)
+                                    .size(12.0),
+                                );
+                            });
+                    }
                     ui.add_space(16.0);
+                    let pause_label = if pending.shared_name_with_host.is_some() {
+                        "Yes, pause this one"
+                    } else {
+                        "Pause"
+                    };
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Pause")
+                                        RichText::new(pause_label)
                                             .size(12.5)
                                             .strong()
                                             .color(Color32::from_rgb(20, 20, 22)),
@@ -822,6 +936,7 @@ impl Network {
                                     client_key: pending.client_key.clone(),
                                     client_id: pending.client_id,
                                     display_name: pending.display_name.clone(),
+                                    shared_name_with_host: pending.shared_name_with_host.clone(),
                                     live: pending.live.clone(),
                                 });
                                 close_confirm = true;
@@ -841,6 +956,91 @@ impl Network {
             && p.dish_id.as_deref() == Some(dish_id)
         {
             self.trigger_pause_write(account, dish_id, router_id, &p.live, true);
+        }
+
+        // One-time prompt per router when `clientConfigs` is empty and nothing is expected.
+        let mut proceed_empty: Option<EmptyConfirm> = None;
+        let mut close_empty = false;
+        if let Some(ec) = &self.confirm_empty {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_empty_configs"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new("No saved device settings")
+                            .size(18.0)
+                            .strong()
+                            .color(AMBER),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&ec.message).color(TEXT).size(13.0));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Your router returned an empty saved-settings list. If you say no, Uplook will remember that for this router and won't ask again unless it starts returning saved settings.",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("No, nothing customized")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(20, 20, 22)),
+                                    )
+                                    .fill(AMBER)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                proceed_empty = Some(EmptyConfirm {
+                                    dish_id: ec.dish_id.clone(),
+                                    message: ec.message.clone(),
+                                    paused: ec.paused,
+                                    new_name: ec.new_name.clone(),
+                                    live: ec.live.clone(),
+                                });
+                                close_empty = true;
+                            }
+                            if outlined_button(ui, "Yes, wait").clicked() {
+                                close_empty = true;
+                            }
+                        });
+                    });
+                });
+            if close_empty || modal.should_close() {
+                self.confirm_empty = None;
+            }
+        }
+        if let (Some(ec), Some(account), Some(dish_id), Some(router_id)) =
+            (proceed_empty, nctx.account, nctx.dish_id, nctx.router_id)
+            && ec.dish_id.as_deref() == Some(dish_id)
+        {
+            let mut saved = SavedRouterConfigs::load(self.prefs_folder.clone());
+            saved.confirm_empty(router_id);
+            if let Some(paused) = ec.paused {
+                self.trigger_pause_write_inner(
+                    account, dish_id, router_id, &ec.live, paused, false,
+                );
+            } else if let Some(name) = ec.new_name {
+                self.trigger_rename_write_inner(
+                    account, dish_id, router_id, &ec.live, &name, false,
+                );
+            }
         }
 
         // Confirmation modal when the router's saved device list is missing expected entries.
@@ -965,6 +1165,12 @@ impl Network {
                 .then_with(|| busy(b).total_cmp(&busy(a)))
                 .then_with(|| name(a).to_lowercase().cmp(&name(b).to_lowercase()))
         });
+        let display_names = disambiguated_names(&devices);
+        let host_shared_names: HashSet<String> = devices
+            .iter()
+            .filter(|c| host_keys.contains(&key(c)))
+            .map(|c| name(c).to_lowercase())
+            .collect();
         let compact = ui.available_width() < 760.0;
         cells(ui, 26.0, false, false, |at, ui| {
             let title = if compact {
@@ -983,6 +1189,10 @@ impl Network {
         });
         for client in devices {
             let ck = key(client);
+            let shown_name = display_names
+                .get(&ck)
+                .map(String::as_str)
+                .unwrap_or_else(|| name(client));
             let (down, up) = rates(client);
             let month_bytes = router.combined_bytes(&ck, joined);
             let has_joined = joined
@@ -1010,7 +1220,7 @@ impl Network {
                     0 => {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            words(ui, name(client).into(), Color32::WHITE);
+                            words(ui, shown_name.into(), Color32::WHITE);
                             if paused {
                                 chip(ui, AMBER, "Paused");
                             } else if is_host {
@@ -1110,11 +1320,16 @@ impl Network {
                                 if resp.clicked()
                                     && let Some(cid) = client["clientId"].as_u64()
                                 {
+                                    let raw = name(client);
+                                    let shared_name_with_host = host_shared_names
+                                        .contains(&raw.to_lowercase())
+                                        .then(|| raw.to_owned());
                                     *pending_pause = Some(PendingPause {
                                         dish_id: None,
                                         client_key: ck.clone(),
                                         client_id: cid,
-                                        display_name: name(client).to_owned(),
+                                        display_name: shown_name.to_owned(),
+                                        shared_name_with_host,
                                         live: client.clone(),
                                     });
                                     action_clicked = true;
@@ -1134,7 +1349,7 @@ impl Network {
                 .interact(row_click_rect, id, Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name(client)));
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, shown_name));
             if response.has_focus() {
                 let edge = Stroke::new(1.5, DOWN);
                 ui.painter()
@@ -1409,6 +1624,7 @@ impl Network {
         client: &Value,
         joined: &[(String, String)],
         is_host: bool,
+        host_keys: &HashSet<String>,
         host_unknown: bool,
         can_write: bool,
         pending_pause: &mut Option<PendingPause>,
@@ -1476,11 +1692,28 @@ impl Network {
                         .clicked()
                         && let Some(cid) = client["clientId"].as_u64()
                     {
+                        let live_devices: Vec<&Value> =
+                            router.clients.iter().filter(|c| is_device(c)).collect();
+                        let display_names = disambiguated_names(&live_devices);
+                        let shown_name = display_names
+                            .get(&ck)
+                            .map(String::as_str)
+                            .unwrap_or_else(|| name(client));
+                        let raw = name(client);
+                        let shared_name_with_host = live_devices
+                            .iter()
+                            .any(|c| {
+                                host_keys.contains(&key(c))
+                                    && name(c).eq_ignore_ascii_case(raw)
+                                    && key(c) != ck
+                            })
+                            .then(|| raw.to_owned());
                         *pending_pause = Some(PendingPause {
                             dish_id: None,
                             client_key: ck.clone(),
                             client_id: cid,
-                            display_name: name(client).to_owned(),
+                            display_name: shown_name.to_owned(),
+                            shared_name_with_host,
                             live: client.clone(),
                         });
                     }

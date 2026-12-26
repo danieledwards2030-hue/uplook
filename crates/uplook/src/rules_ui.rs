@@ -21,10 +21,11 @@ use uplook_core::device_group::{DeviceGroup, GroupAllowance};
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
 use uplook_recorder::autostart;
 use uplook_recorder::rules::{
-    DishRules, PAUSE_STOPPED_MESSAGE, ReleaseBatchResult, RulePausedDevice, countdown_explanation,
-    delete_group, delete_rule, format_next_apply, format_schedule_summary, load_rules,
-    paused_by_rules, restart_group, restart_rule, retry_rule_pause, set_group_enabled,
-    set_rule_enabled, upsert_device_rule, upsert_group_rule, would_pause_immediately,
+    DishRules, PAUSE_STOPPED_MESSAGE, ReleaseBatchResult, RulePausedDevice,
+    confirm_router_empty_ok, countdown_explanation, decline_router_empty_ok, delete_group,
+    delete_rule, format_next_apply, format_schedule_summary, load_rules, paused_by_rules,
+    restart_group, restart_rule, retry_rule_pause, set_group_enabled, set_rule_enabled,
+    upsert_device_rule, upsert_group_rule, would_pause_immediately,
 };
 
 const WEEKDAYS: [&str; 7] = [
@@ -659,6 +660,78 @@ impl RulesPanel {
                     });
                 ui.add_space(8.0);
             }
+        }
+
+        // Part 1: If a rule was blocked because the router returned no saved device settings
+        // and nothing is expected, show the question right here on the Rules page.
+        if dish_rules.needs_empty_confirm {
+            let target_router = dish_rules.empty_confirm_router_id.as_deref().or(router_id);
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No saved device settings")
+                            .color(AMBER)
+                            .strong()
+                            .size(13.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Has any device on this router been renamed, paused or given a schedule?",
+                        )
+                        .color(TEXT)
+                        .size(12.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Your router returned an empty saved-settings list, so rules are waiting for your answer. If you say no, Uplook remembers that for this router until it starts returning saved settings.",
+                        )
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(rid) = target_router
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("No, let rules run")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(20, 20, 22)),
+                                    )
+                                    .fill(AMBER)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            match confirm_router_empty_ok(dir, dish, rid) {
+                                Ok(()) => {
+                                    self.banner = Some((
+                                        false,
+                                        "Saved for this router. Waiting rules will try again shortly."
+                                            .into(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.banner = Some((true, err));
+                                }
+                            }
+                        }
+                        if outlined_button(ui, "Yes, keep waiting").clicked() {
+                            let _ = decline_router_empty_ok(dir, dish);
+                        }
+                    });
+                });
+            ui.add_space(8.0);
         }
 
         // Item 15: Empty state — one short sentence and "New rule".

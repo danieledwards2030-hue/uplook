@@ -308,6 +308,12 @@ pub struct DishRules {
     /// Last known live clients (for "Will apply when it reconnects" / labels / offline unpause).
     #[serde(default)]
     pub last_clients: Vec<Value>,
+    /// True when a rule write was paused waiting for the user to confirm whether any
+    /// device on this router has been renamed, paused, or given a schedule.
+    #[serde(default)]
+    pub needs_empty_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_confirm_router_id: Option<String>,
 }
 
 /// Top-level `rules.json` file shared between the app and background recorder.
@@ -944,6 +950,45 @@ pub fn retry_rule_pause(folder: &Path, dish_id: &str, client_key: &str) -> Resul
             own.last_error = None;
             own.next_retry_ms = None;
         }
+    })
+}
+
+/// Record that the user confirmed no device on `router_id` has been renamed, paused,
+/// or given a schedule, and let blocked rules try again immediately.
+pub fn confirm_router_empty_ok(
+    folder: &Path,
+    dish_id: &str,
+    router_id: &str,
+) -> Result<(), String> {
+    let mut saved = SavedRouterConfigs::load(Some(folder.to_path_buf()));
+    saved.confirm_empty(router_id);
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        dish.needs_empty_confirm = false;
+        dish.empty_confirm_router_id = None;
+        for own in dish.ownership.values_mut() {
+            if own
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Waiting for your answer"))
+            {
+                own.last_error = None;
+                own.next_retry_ms = None;
+            }
+        }
+    })
+}
+
+/// Dismiss the empty-device-settings prompt without allowing rules to write.
+pub fn decline_router_empty_ok(folder: &Path, dish_id: &str) -> Result<(), String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        dish.needs_empty_confirm = false;
+        dish.empty_confirm_router_id = None;
     })
 }
 
@@ -1690,6 +1735,8 @@ pub fn evaluate_and_apply_dish(
             | DeviceWriteOutcome::ConfirmedWithWarning { .. } => {
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(dish_id) {
+                        d.needs_empty_confirm = false;
+                        d.empty_confirm_router_id = None;
                         if let Some(own) = d.ownership.get_mut(&ck) {
                             own.in_doubt = false;
                             own.rule_paused = true;
@@ -1721,6 +1768,24 @@ pub fn evaluate_and_apply_dish(
                     &format!("{label} paused"),
                     "A network rule paused this device.",
                 );
+            }
+            DeviceWriteOutcome::NeedsConfirmEmpty { .. } => {
+                // Ask the user once per router on the Rules page instead of burning attempts.
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        d.needs_empty_confirm = true;
+                        d.empty_confirm_router_id = Some(router_id.to_owned());
+                        if let Some(own) = d.ownership.get_mut(&ck) {
+                            own.in_doubt = false;
+                            own.last_attempt_ms = Some(now_ms);
+                            own.next_retry_ms = Some(now_ms + PAUSE_RETRY_MS);
+                            own.last_error = Some(
+                                "Waiting for your answer about this router's saved device settings."
+                                    .into(),
+                            );
+                        }
+                    }
+                });
             }
             ref other if is_unreachable_outcome(other) => {
                 // Item 2: unreachable dish does NOT count as a failed try!
@@ -2009,6 +2074,7 @@ pub fn evaluate_and_apply_dish(
                 let err_msg = match other {
                     DeviceWriteOutcome::Failed { message, .. }
                     | DeviceWriteOutcome::NoEffect { message }
+                    | DeviceWriteOutcome::NeedsConfirmEmpty { message, .. }
                     | DeviceWriteOutcome::NeedsConfirmMissing { message, .. } => message,
                     DeviceWriteOutcome::SignedOut => "Your Starlink login expired.".into(),
                     _ => "Couldn't unpause device.".into(),
@@ -2130,6 +2196,7 @@ pub fn release_devices_now(
                 let why = match other {
                     DeviceWriteOutcome::Failed { message, .. }
                     | DeviceWriteOutcome::NoEffect { message }
+                    | DeviceWriteOutcome::NeedsConfirmEmpty { message, .. }
                     | DeviceWriteOutcome::NeedsConfirmMissing { message, .. } => message,
                     DeviceWriteOutcome::SignedOut => "Your Starlink login expired.".into(),
                     _ => "Couldn't release device.".into(),
