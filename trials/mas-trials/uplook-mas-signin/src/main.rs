@@ -12,7 +12,6 @@ use wry::WebViewBuilder;
 
 const DEFAULT_URL: &str = "https://www.starlink.com/account";
 const SESSION_COOKIE: &str = "Starlink.Com.Sso";
-const LOCAL_TEST_COOKIE: &str = "Uplook.Trial.HttpOnly";
 const CHECK_EVERY: Duration = Duration::from_millis(600);
 
 fn site_of(url: &str) -> String {
@@ -41,11 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_URL.to_owned());
     let site = site_of(&url);
-    let target_cookie = if site == "127.0.0.1" || site == "localhost" {
-        LOCAL_TEST_COOKIE
-    } else {
-        SESSION_COOKIE
-    };
+    let target_cookie = SESSION_COOKIE;
 
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
     let ticker = event_loop.create_proxy();
