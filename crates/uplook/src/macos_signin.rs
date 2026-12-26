@@ -135,6 +135,8 @@ mod imp {
         }
     );
 
+    type PendingCookies = Arc<Mutex<Option<Vec<(String, String)>>>>;
+
     pub struct SignInWindow {
         window: Retained<NSWindow>,
         _delegate: Retained<CloseDelegate>,
@@ -143,7 +145,7 @@ mod imp {
         site: String,
         last_check: Instant,
         in_flight: bool,
-        pending_cookies: Arc<Mutex<Option<Vec<(String, String)>>>>,
+        pending_cookies: PendingCookies,
         seen: Vec<(String, String)>,
         unchanged: usize,
         checks: usize,
