@@ -70,7 +70,7 @@ pub fn percentile(bins: &[f64], p: f64) -> Option<f64> {
 }
 
 fn metrics(stats: &LatencyStats, drop_sum: f64, drop_count: f64) -> LatencyMetrics {
-    let drop_pct = (drop_count > 0.0).then(|| drop_sum / drop_count * 100.0);
+    let drop_pct = (drop_count > 0.0).then_some(drop_sum / drop_count * 100.0);
     if stats.count == 0.0 {
         return LatencyMetrics {
             drop_pct,

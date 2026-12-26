@@ -237,8 +237,8 @@ fn before_drop(input: &OutageReportInput, start_ms: f64, heater_active: bool) ->
     }
     BeforeDrop {
         coverage_seconds: seconds,
-        downlink_avg_bps: (seconds > 0.0).then(|| down / seconds),
-        uplink_avg_bps: (seconds > 0.0).then(|| up / seconds),
+        downlink_avg_bps: (seconds > 0.0).then_some(down / seconds),
+        uplink_avg_bps: (seconds > 0.0).then_some(up / seconds),
         source: BeforeDropSource::MinuteBuckets,
         ..blank
     }

@@ -152,7 +152,7 @@ pub fn build_uptime_summary(
     let per_outage = |ms: f64| (outage_count > 0).then(|| ms / f64::from(outage_count));
     UptimeSummary {
         stats_from_ms: Some(span.0),
-        uptime_fraction: (recorded_ms > 0.0).then(|| up_ms / recorded_ms),
+        uptime_fraction: (recorded_ms > 0.0).then_some(up_ms / recorded_ms),
         outage_count,
         outage_ms,
         mtbf_ms: per_outage(up_ms),
