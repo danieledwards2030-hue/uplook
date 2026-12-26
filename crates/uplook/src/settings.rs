@@ -20,6 +20,8 @@ pub enum SettingsAction {
     OpenDishSettings,
     OpenRouterSettings,
     SignOutConfirmed,
+    EnterDemo,
+    ExitDemo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ impl Settings {
         ui: &mut egui::Ui,
         signed_in: bool,
         login_expired: bool,
+        demo_mode: bool,
         dish_name: Option<&str>,
         plan: Option<&ServiceLine>,
         alerts: &mut Alerts,
@@ -91,7 +94,22 @@ impl Settings {
 
             // Account & plan
             card(ui, "Account & plan", |ui| {
-                if signed_in {
+                if demo_mode {
+                    if let Some(name) = dish_name {
+                        fact(ui, "Demo dish", name, TEXT);
+                    }
+                    fact(ui, "Plan", "Residential Unlimited (Demo)", TEXT);
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if primary_button(ui, "Open plan").clicked() {
+                            action = SettingsAction::OpenPlan;
+                        }
+                        if outlined_button(ui, "Exit demo mode").clicked() {
+                            action = SettingsAction::ExitDemo;
+                        }
+                    });
+                } else if signed_in {
                     if let Some(name) = dish_name {
                         fact(ui, "Active dish", name, TEXT);
                     }
@@ -131,6 +149,10 @@ impl Settings {
                         .color(MUTED)
                         .size(13.0),
                     );
+                    ui.add_space(8.0);
+                    if outlined_button(ui, "Try demo mode").clicked() {
+                        action = SettingsAction::EnterDemo;
+                    }
                 }
             });
 
@@ -389,6 +411,21 @@ impl Settings {
                     )
                     .color(MUTED)
                     .size(12.5),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Only your Starlink login is encrypted on this device. History, rules, \
+                         device names, and settings are stored unencrypted inside Uplook's \
+                         private app folder.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                ui.add_space(6.0);
+                ui.hyperlink_to(
+                    RichText::new("Privacy Policy (etherealpulse.net/uplook/privacy)").size(12.5),
+                    "https://etherealpulse.net/uplook/privacy",
                 );
             });
         });

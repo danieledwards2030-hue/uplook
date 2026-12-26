@@ -117,6 +117,7 @@ pub struct NetworkContext<'a> {
     pub dish_reachable: bool,
     pub login_expired: bool,
     pub fake_mode: bool,
+    pub demo_mode: bool,
 }
 
 pub fn key(client: &Value) -> String {
@@ -573,6 +574,7 @@ impl Network {
                     &owned_clients,
                     &host_keys,
                     nctx.dish_reachable,
+                    nctx.demo_mode,
                 ) {
                     crate::rules_ui::RulesAction::None => {}
                     crate::rules_ui::RulesAction::PickHost => {

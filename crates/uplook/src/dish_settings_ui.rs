@@ -94,6 +94,7 @@ pub struct DishSettingsPage {
     draft_sleep_error: Option<String>,
     draft_update_hour: Option<u32>,
     draft_defer_updates: bool,
+    demo_mode: bool,
 }
 
 impl DishSettingsPage {
@@ -117,7 +118,22 @@ impl DishSettingsPage {
             return;
         }
         self.reset_for_dish(dish_id, dish_name);
+        self.demo_mode = false;
         self.needs_initial_read = true;
+    }
+
+    pub fn seed_demo(
+        &mut self,
+        dish_id: &str,
+        dish_name: &str,
+        config: DishConfigState,
+        read_ms: f64,
+    ) {
+        self.reset_for_dish(Some(dish_id), dish_name);
+        self.sync_drafts(&config, read_ms);
+        self.loaded = Some((config, read_ms));
+        self.demo_mode = true;
+        self.needs_initial_read = false;
     }
 
     fn reset_for_dish(&mut self, dish_id: Option<&str>, dish_name: &str) {
@@ -429,6 +445,13 @@ impl DishSettingsPage {
                     ui,
                     AMBER,
                     "Your Starlink login expired. Sign in again to change dish settings.",
+                );
+                ui.add_space(10.0);
+            } else if self.demo_mode {
+                status_text(
+                    ui,
+                    AMBER,
+                    "Demo mode — showing sample dish settings. Changes are disabled because demo mode contacts nothing on the network.",
                 );
                 ui.add_space(10.0);
             } else if !signed_in {

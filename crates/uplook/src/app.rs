@@ -112,6 +112,7 @@ pub struct App {
     import_screen: crate::import_ui::ImportScreen,
     needs_setup: bool,
     persist_prefs: bool,
+    demo: Option<crate::demo::DemoData>,
 }
 
 impl App {
@@ -172,7 +173,51 @@ impl App {
             import_screen: crate::import_ui::ImportScreen::default(),
             needs_setup,
             persist_prefs,
+            demo: None,
         })
+    }
+
+    fn enter_demo(&mut self) {
+        let now = feed::now_ms();
+        let data = crate::demo::DemoData::build(now);
+        self.network
+            .use_temp_prefs_folder(Some(data.folder.clone()));
+        self.dish_settings.seed_demo(
+            &data.dish_id,
+            &data.dish_name,
+            data.dish_config.clone(),
+            now,
+        );
+        self.router_settings.seed_demo(
+            &data.dish_id,
+            &data.dish_name,
+            &data.router_id,
+            data.router_config.clone(),
+        );
+        self.alerts = Alerts::new(false);
+        self.alerts.seed_demo(now);
+        self.demo = Some(data);
+        self.page = Page::Home;
+        self.subview = None;
+    }
+
+    fn exit_demo(&mut self) {
+        self.demo = None;
+        self.alerts = Alerts::new(self.persist_prefs);
+        self.settings = Settings::new();
+        self.dish_settings = DishSettingsPage::default();
+        self.router_settings = RouterSettingsPage::default();
+        self.network = Network::default();
+        if !self.persist_prefs {
+            self.network.use_temp_prefs_folder(None);
+        }
+        if cfg!(all(target_os = "macos", feature = "app-store")) {
+            self.needs_setup = uplook_recorder::folder()
+                .ok()
+                .is_some_and(|f| !uplook_recorder::migrate::is_setup_complete(&f));
+        }
+        self.page = Page::Home;
+        self.subview = None;
     }
 
     pub fn sky_ready(&self) -> bool {
@@ -185,14 +230,16 @@ impl App {
     }
 
     pub fn open_subview(&mut self, view: Subview, return_to: Page) {
-        if view == Subview::DishSettings {
-            let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
-            let dish_name = self.active_dish_name();
-            self.dish_settings.on_open(dish_id.as_deref(), &dish_name);
-        } else if view == Subview::RouterSettings {
-            let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
-            let dish_name = self.active_dish_name();
-            self.router_settings.on_open(dish_id.as_deref(), &dish_name);
+        if self.demo.is_none() {
+            if view == Subview::DishSettings {
+                let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
+                let dish_name = self.active_dish_name();
+                self.dish_settings.on_open(dish_id.as_deref(), &dish_name);
+            } else if view == Subview::RouterSettings {
+                let dish_id = self.account.as_ref().and_then(AccountFeed::dish);
+                let dish_name = self.active_dish_name();
+                self.router_settings.on_open(dish_id.as_deref(), &dish_name);
+            }
         }
         self.subview = Some((view, return_to));
     }
@@ -251,6 +298,9 @@ impl App {
     }
 
     fn active_dish_name(&self) -> String {
+        if let Some(demo) = &self.demo {
+            return demo.dish_name.clone();
+        }
         self.account
             .as_ref()
             .map(Self::current_dish_name)
@@ -258,7 +308,7 @@ impl App {
     }
 
     fn dish_configs_folder(&self) -> Option<PathBuf> {
-        if self.fake_mode {
+        if self.fake_mode || self.demo.is_some() {
             None
         } else {
             uplook_recorder::folder().ok()
@@ -274,6 +324,13 @@ impl App {
     }
 
     fn status_summary(&self) -> (egui::Color32, String, String) {
+        if self.demo.is_some() {
+            return (
+                AMBER,
+                "Demo mode".into(),
+                "Showing offline demo data. Nothing on the network is contacted.".into(),
+            );
+        }
         let error = self.shared.read().error.clone();
         let through_starlink = self.account_shown().is_some();
         if self.login_expired {
@@ -484,7 +541,11 @@ impl App {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            if self.signing_in.is_some() {
+                            if self.demo.is_some() {
+                                if outlined_button(ui, "Exit demo").clicked() {
+                                    self.exit_demo();
+                                }
+                            } else if self.is_signing_in() {
                                 ui.spinner();
                             } else if self.login_expired {
                                 if primary_button(ui, "Sign in again").clicked() {
@@ -533,7 +594,11 @@ impl App {
                         self.dish_area(ui);
                         status_text(ui, dot_color, &status_label).on_hover_text(&status_hover);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.is_signing_in() {
+                            if self.demo.is_some() {
+                                if outlined_button(ui, "Exit demo").clicked() {
+                                    self.exit_demo();
+                                }
+                            } else if self.is_signing_in() {
                                 ui.spinner();
                             } else if self.login_expired {
                                 if primary_button(ui, "Sign in again").clicked() {
@@ -597,6 +662,25 @@ impl App {
     }
 
     fn network_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(demo) = &self.demo {
+            let main_router = Ok(demo.router_id.clone());
+            let router = demo.router.clone();
+            let dish_id = demo.dish_id.clone();
+            let router_id = demo.router_id.clone();
+            let nctx = NetworkContext {
+                account: None,
+                dish_id: Some(&dish_id),
+                router_id: Some(&router_id),
+                dish_reachable: true,
+                login_expired: false,
+                fake_mode: false,
+                demo_mode: true,
+            };
+            if self.network.show(ui, &router, &main_router, &nctx) {
+                self.open_subview(Subview::RouterSettings, Page::Network);
+            }
+            return;
+        }
         if self.login_expired {
             self.expired_banner_inline(ui);
             ui.add_space(10.0);
@@ -610,6 +694,7 @@ impl App {
                     dish_reachable: false,
                     login_expired: true,
                     fake_mode: self.fake_mode,
+                    demo_mode: false,
                 };
                 ui.scope(|ui| {
                     ui.set_opacity(0.6);
@@ -653,6 +738,7 @@ impl App {
             dish_reachable,
             login_expired: false,
             fake_mode: self.fake_mode,
+            demo_mode: false,
         };
         if self.network.show(ui, &router, &main_router, &nctx) {
             self.open_subview(Subview::RouterSettings, Page::Network);
@@ -660,6 +746,10 @@ impl App {
     }
 
     fn plan_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(demo) = &self.demo {
+            self.plan.show(ui, &demo.plan);
+            return;
+        }
         if self.login_expired {
             self.expired_banner_inline(ui);
             ui.add_space(10.0);
@@ -703,6 +793,11 @@ impl App {
     }
 
     fn speedtest_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(demo) = &self.demo {
+            let summary = demo.speedtest_summary.clone();
+            self.speedtest.show_demo(ui, &summary);
+            return;
+        }
         if self.login_expired {
             self.expired_banner_inline(ui);
             ui.add_space(10.0);
@@ -756,35 +851,42 @@ impl App {
                 }
             }
             Subview::DishSettings => {
-                let (dish_id, dish_name, dish_off_reason, dish_not_answering) =
-                    if let Some(account) = &self.account {
-                        let ov = account.overview();
-                        let off = if ov.internet_unreachable {
-                            Some("this computer cannot reach Starlink right now.")
-                        } else if ov.dish_quiet {
-                            Some("this dish is off or has not reported in over an hour.")
-                        } else if ov.dish_unreachable {
-                            Some("this dish is offline right now.")
-                        } else {
-                            None
-                        };
-                        let not_answering =
-                            ov.dish_quiet || ov.dish_unreachable || ov.error.is_some();
-                        let dish_name = ov
-                            .dish_names
-                            .get(ov.chosen)
-                            .and_then(|n| n.as_deref())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
-                        (ov.dish.clone(), dish_name, off, not_answering)
+                let (dish_id, dish_name, dish_off_reason, dish_not_answering) = if let Some(demo) =
+                    &self.demo
+                {
+                    (
+                        Some(demo.dish_id.clone()),
+                        demo.dish_name.clone(),
+                        None,
+                        false,
+                    )
+                } else if let Some(account) = &self.account {
+                    let ov = account.overview();
+                    let off = if ov.internet_unreachable {
+                        Some("this computer cannot reach Starlink right now.")
+                    } else if ov.dish_quiet {
+                        Some("this dish is off or has not reported in over an hour.")
+                    } else if ov.dish_unreachable {
+                        Some("this dish is offline right now.")
                     } else {
-                        (
-                            None,
-                            "Dish".into(),
-                            Some("not signed in to Starlink."),
-                            false,
-                        )
+                        None
                     };
+                    let not_answering = ov.dish_quiet || ov.dish_unreachable || ov.error.is_some();
+                    let dish_name = ov
+                        .dish_names
+                        .get(ov.chosen)
+                        .and_then(|n| n.as_deref())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                    (ov.dish.clone(), dish_name, off, not_answering)
+                } else {
+                    (
+                        None,
+                        "Dish".into(),
+                        Some("not signed in to Starlink."),
+                        false,
+                    )
+                };
                 let asleep_owned = if self.account.is_some()
                     && !self.login_expired
                     && dish_not_answering
@@ -858,7 +960,25 @@ impl App {
                     waiting_lock,
                     router_status,
                     client_count,
-                ) = if let Some(account) = &self.account {
+                ) = if let Some(demo) = &self.demo {
+                    (
+                        Some(demo.dish_id.clone()),
+                        demo.dish_name.clone(),
+                        Some(demo.router_id.clone()),
+                        false,
+                        None,
+                        false,
+                        false,
+                        Some(demo.router.status.clone()),
+                        Some(
+                            demo.router
+                                .clients
+                                .iter()
+                                .filter(|c| uplook_recorder::is_device(c))
+                                .count(),
+                        ),
+                    )
+                } else if let Some(account) = &self.account {
                     let ov = account.overview();
                     let off = if ov.internet_unreachable {
                         Some("this computer cannot reach Starlink right now.")
@@ -1095,8 +1215,8 @@ impl eframe::App for App {
                     }
                 }
                 crate::import_ui::SetupAction::EnterDemo => {
-                    // Demo mode is wired in Stage D.
                     self.needs_setup = false;
+                    self.enter_demo();
                 }
             }
             return;
@@ -1211,18 +1331,20 @@ impl eframe::App for App {
         } else {
             None
         };
-        self.alerts.observe(
-            &feed_key,
-            &shown.status,
-            router_id.as_deref(),
-            router_status.as_ref(),
-            router_status_read_ms,
-            &shown.events,
-            dish_unreachable,
-            acct_dish_quiet,
-            acct_inet_off,
-            now,
-        );
+        if self.demo.is_none() {
+            self.alerts.observe(
+                &feed_key,
+                &shown.status,
+                router_id.as_deref(),
+                router_status.as_ref(),
+                router_status_read_ms,
+                &shown.events,
+                dish_unreachable,
+                acct_dish_quiet,
+                acct_inet_off,
+                now,
+            );
+        }
 
         let mut pending_sign_out = false;
         let mut pending_refresh = None;
@@ -1332,9 +1454,12 @@ impl eframe::App for App {
                                     signal_quality,
                                     account_error: account_error.as_deref(),
                                     account_error_detail: account_error_detail.as_deref(),
-                                    plan: plan.as_deref(),
+                                    plan: self.demo.as_ref().map(|d| &d.plan).or(plan.as_deref()),
                                     router_bypass,
-                                    speedtest: self.speedtest.summary(),
+                                    speedtest: self.demo.as_ref().map_or_else(
+                                        || self.speedtest.summary(),
+                                        |d| d.speedtest_summary.clone(),
+                                    ),
                                 };
                                 match self.overview.show(ui, &shown, &mut self.sky, &ctx_info) {
                                     HomeAction::None => {}
@@ -1365,17 +1490,24 @@ impl eframe::App for App {
                             }
                             Page::Network => self.network_page(ui),
                             Page::Settings => {
-                                let dish_name = self.account.as_ref().map(Self::current_dish_name);
-                                let plan = self
-                                    .account
-                                    .as_ref()
-                                    .and_then(|a| a.overview().plan.clone());
+                                let dish_name =
+                                    self.demo.as_ref().map(|d| d.dish_name.clone()).or_else(|| {
+                                        self.account.as_ref().map(Self::current_dish_name)
+                                    });
+                                let plan =
+                                    self.demo.as_ref().map(|d| d.plan.clone()).or_else(|| {
+                                        self.account
+                                            .as_ref()
+                                            .and_then(|a| a.overview().plan.clone())
+                                            .map(|p| (*p).clone())
+                                    });
                                 match self.settings.show(
                                     ui,
                                     self.account.is_some(),
                                     self.login_expired,
+                                    self.demo.is_some(),
                                     dish_name.as_deref(),
-                                    plan.as_deref(),
+                                    plan.as_ref(),
                                     &mut self.alerts,
                                     self.account.as_ref(),
                                 ) {
@@ -1392,6 +1524,8 @@ impl eframe::App for App {
                                             Some((Subview::RouterSettings, Page::Settings));
                                     }
                                     SettingsAction::SignOutConfirmed => pending_sign_out = true,
+                                    SettingsAction::EnterDemo => self.enter_demo(),
+                                    SettingsAction::ExitDemo => self.exit_demo(),
                                 }
                             }
                         }

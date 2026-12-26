@@ -515,6 +515,7 @@ impl RulesPanel {
         live_devices: &[Value],
         host_keys: &HashSet<String>,
         dish_reachable: bool,
+        demo_mode: bool,
     ) -> RulesAction {
         let mut action = RulesAction::None;
         self.poll_release(folder);
@@ -531,8 +532,23 @@ impl RulesPanel {
             return action;
         };
 
-        // Item 14: warn clearly if background recording is off, because then no rule runs!
-        if autostart::is_off(dir) {
+        if demo_mode {
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.12))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(
+                            "Demo mode — showing sample rules. Changes here do not affect any real Starlink equipment.",
+                        )
+                        .color(AMBER)
+                        .size(12.5),
+                    );
+                });
+            ui.add_space(8.0);
+        } else if autostart::is_off(dir) {
             egui::Frame::new()
                 .fill(AMBER.gamma_multiply(0.14))
                 .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))

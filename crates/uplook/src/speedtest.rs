@@ -646,6 +646,38 @@ impl SpeedTest {
         };
     }
 
+    /// Render an offline demo speed test result with no network activity.
+    pub fn show_demo(&mut self, ui: &mut egui::Ui, summary: &SpeedTestSummary) {
+        let (down_val, up_val) = match summary {
+            SpeedTestSummary::Done {
+                down_typical,
+                up_typical,
+                ..
+            } => (down_typical.unwrap_or(218.4), up_typical.unwrap_or(24.6)),
+            _ => (218.4, 24.6),
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card(ui, "Speed test (Demo)", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Sample router speed test result. Demo mode contacts nothing on the network.",
+                    )
+                    .color(MUTED)
+                    .size(13.0),
+                );
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(12.0);
+                    kpi_box(ui, "Download", &format!("{down_val:.1} Mbps"), DOWN);
+                    kpi_box(ui, "Upload", &format!("{up_val:.1} Mbps"), UP);
+                    kpi_box(ui, "Latency", "26 ms", GOOD);
+                });
+                ui.add_space(10.0);
+                ui.add_enabled(false, egui::Button::new("Run speed test (disabled in demo)"));
+            });
+        });
+    }
+
     /// Render the Speed test page.
     pub fn show(&mut self, ui: &mut egui::Ui, account: &AccountFeed) {
         let (dish_id, dish_label, main_router, loading) = {

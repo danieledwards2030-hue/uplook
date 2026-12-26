@@ -184,10 +184,17 @@ impl ImportScreen {
                     ui.add_space(14.0);
                     ui.label(
                         RichText::new(
-                            "Not affiliated with SpaceX or Starlink. Only your Starlink login is encrypted on this device.",
+                            "Not affiliated with SpaceX or Starlink. Only your Starlink login is \
+                             encrypted on this device; history, rules, and settings are stored \
+                             unencrypted inside Uplook's private app folder.",
                         )
                         .color(MUTED)
                         .size(11.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.hyperlink_to(
+                        RichText::new("Privacy Policy").size(11.5),
+                        "https://etherealpulse.net/uplook/privacy",
                     );
                 });
             });

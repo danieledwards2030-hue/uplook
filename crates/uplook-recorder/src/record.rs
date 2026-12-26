@@ -38,13 +38,17 @@ const PROBLEM: &str = "problem";
 const SILENT_AFTER: u32 = 3;
 
 /// Points the app at a stand-in for Starlink on this machine.
+#[cfg(not(feature = "app-store"))]
 const STAND_IN_PORT: &str = "UPLOOK_ACCOUNT_PORT";
 
 pub fn account(session: Session, vault: Option<Vault>) -> Account {
+    #[cfg(not(feature = "app-store"))]
     let account = match std::env::var(STAND_IN_PORT).map(|port| port.parse()) {
         Ok(Ok(port)) => Account::against_local(session, port),
         _ => Account::new(session),
     };
+    #[cfg(feature = "app-store")]
+    let account = Account::new(session);
     account.sharing(vault)
 }
 

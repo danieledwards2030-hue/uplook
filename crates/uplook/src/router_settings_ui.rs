@@ -94,6 +94,7 @@ pub struct RouterSettingsPage {
     banner_seen: bool,
     debug_preview: Option<String>,
     copied_note: bool,
+    demo_mode: bool,
 }
 
 fn draw_banner(ui: &mut egui::Ui, banner: &Banner) {
@@ -133,6 +134,26 @@ impl RouterSettingsPage {
         if self.read_rx.is_none() && self.write_rx.is_none() {
             self.needs_initial_read = true;
         }
+        self.demo_mode = false;
+    }
+
+    pub fn seed_demo(
+        &mut self,
+        dish_id: &str,
+        dish_name: &str,
+        router_id: &str,
+        config: RouterConfigState,
+    ) {
+        self.dish_id = Some(dish_id.to_owned());
+        self.dish_name = dish_name.to_owned();
+        self.router_id = Some(router_id.to_owned());
+        self.clear_dish_drafts();
+        self.sync_dns_drafts(&config);
+        self.loaded = Some(config);
+        self.read_error = None;
+        self.read_rx = None;
+        self.demo_mode = true;
+        self.needs_initial_read = false;
     }
 
     fn clear_dish_drafts(&mut self) {
@@ -424,6 +445,13 @@ impl RouterSettingsPage {
                         ui,
                         AMBER,
                         "Your Starlink login expired. Sign in again to manage router settings.",
+                    );
+                    ui.add_space(10.0);
+                } else if self.demo_mode {
+                    status_text(
+                        ui,
+                        AMBER,
+                        "Demo mode — showing sample router settings. Changes are disabled because demo mode contacts nothing on the network.",
                     );
                     ui.add_space(10.0);
                 } else if !signed_in {

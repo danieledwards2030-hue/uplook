@@ -113,6 +113,33 @@ impl Alerts {
             .collect()
     }
 
+    pub fn seed_demo(&mut self, now_ms: f64) {
+        self.feed_key = Some("demo-mode".into());
+        self.history = vec![
+            TransitionEntry {
+                at_ms: now_ms - 18.0 * 60_000.0,
+                kind: TransitionKind::Fired,
+                source: AlertSource::Dish,
+                severity: Severity::Advisory,
+                message: "Demo: Game Console paused by Kids' Devices daily limit (15.0 GB).".into(),
+            },
+            TransitionEntry {
+                at_ms: now_ms - 2.0 * 3_600_000.0,
+                kind: TransitionKind::Cleared,
+                source: AlertSource::Dish,
+                severity: Severity::Warning,
+                message: "Demo: Brief obstruction cleared after 4 seconds.".into(),
+            },
+            TransitionEntry {
+                at_ms: now_ms - 6.0 * 3_600_000.0,
+                kind: TransitionKind::Cleared,
+                source: AlertSource::Router,
+                severity: Severity::Advisory,
+                message: "Demo: Router restarted and returned online.".into(),
+            },
+        ];
+    }
+
     /// Feed already-fetched dish, router, event, and system state into `AlertEngine`.
     /// Never triggers any network poll.
     #[allow(clippy::too_many_arguments)]

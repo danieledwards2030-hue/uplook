@@ -7,6 +7,7 @@ mod alerts;
 mod app;
 mod charts;
 mod debug_data;
+mod demo;
 mod device_prefs;
 mod devices;
 mod dish;
@@ -30,8 +31,10 @@ mod text;
 
 use eframe::egui;
 use std::process::ExitCode;
+#[cfg(not(feature = "app-store"))]
 use uplook_recorder::autostart;
 
+#[cfg(not(feature = "app-store"))]
 const USAGE: &str = "uplook [--dish] [--record] [--self-test <folder>] [--fake-starlink <port>]
 
   --dish                   poll your dish; without it, samples show until you sign in
@@ -40,29 +43,43 @@ const USAGE: &str = "uplook [--dish] [--record] [--self-test <folder>] [--fake-s
   --self-test <folder>     check the riskiest parts, save a screenshot, exit
   --fake-starlink <port>   connect only to a local fake Starlink on 127.0.0.1:<port>";
 
+#[cfg(feature = "app-store")]
+const USAGE: &str = "uplook (no command-line options are accepted in the App Store build)";
+
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    #[allow(unused_mut)]
     let mut source = feed::Source::Demo;
+    #[allow(unused_mut)]
     let mut test_folder = None;
+    #[allow(unused_mut)]
     let mut fake_port: Option<u16> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--dish" => source = feed::Source::Dish,
-            autostart::ARGUMENT => return Ok(uplook_recorder::run()?.into()),
-            "--self-test" => test_folder = Some(args.next().ok_or(USAGE)?.into()),
-            "--fake-starlink" => {
-                let raw = args.next().ok_or(USAGE)?;
-                let port: u16 = raw
-                    .parse()
-                    .map_err(|_| "--fake-starlink expects a numeric localhost port")?;
-                fake_port = Some(port);
+    #[cfg(not(feature = "app-store"))]
+    {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--dish" => source = feed::Source::Dish,
+                autostart::ARGUMENT => return Ok(uplook_recorder::run()?.into()),
+                "--self-test" => test_folder = Some(args.next().ok_or(USAGE)?.into()),
+                "--fake-starlink" => {
+                    let raw = args.next().ok_or(USAGE)?;
+                    let port: u16 = raw
+                        .parse()
+                        .map_err(|_| "--fake-starlink expects a numeric localhost port")?;
+                    fake_port = Some(port);
+                }
+                _ => return Err(USAGE.into()),
             }
-            _ => return Err(USAGE.into()),
+        }
+        if test_folder.is_none() && fake_port.is_none() {
+            uplook_recorder::carry_over()?;
         }
     }
-
-    if test_folder.is_none() && fake_port.is_none() {
-        uplook_recorder::carry_over()?;
+    #[cfg(feature = "app-store")]
+    {
+        if std::env::args().nth(1).is_some() {
+            return Err(USAGE.into());
+        }
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))?;
     let options = eframe::NativeOptions {
