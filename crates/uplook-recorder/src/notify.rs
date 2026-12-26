@@ -168,8 +168,12 @@ fn save_auth_status(folder: &std::path::Path, status: &str, error: Option<String
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const STATUS_REFRESH_MS: f64 = 30_000.0;
+
 /// Called by the recorder on its wake loop to process any user-initiated permission request
-/// (only asks macOS when the user explicitly turned notifications on).
+/// (only asks macOS when the user explicitly turned notifications on) and regularly refresh
+/// the persisted permission status so changes in System Settings are reflected.
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 pub fn process_pending_auth_request(folder: &std::path::Path) {
     use block2::RcBlock;
@@ -183,9 +187,11 @@ pub fn process_pending_auth_request(folder: &std::path::Path) {
     let ask_user = req_path.exists();
     if ask_user {
         let _ = std::fs::remove_file(&req_path);
-    } else if folder.join(NOTIFY_STATUS_FILE).exists() {
-        // Already checked; refresh only when requested or on first run.
-        return;
+    } else if let Some(prev) = load_auth_status(folder) {
+        let age = crate::now_ms() - prev.checked_ms;
+        if (0.0..STATUS_REFRESH_MS).contains(&age) {
+            return;
+        }
     }
 
     let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {

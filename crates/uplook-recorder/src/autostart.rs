@@ -3,6 +3,7 @@
 //!   `UplookRecorder.app` inside `Contents/Library/LoginItems/`, OFF until the user turns it on.
 //! - Standard builds: uses a LaunchAgent plist on macOS or a desktop entry on Linux.
 
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use crate::record::is_running;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::Duration;
 
 /// The argument that makes the app record instead of opening a window.
 pub const ARGUMENT: &str = "--record";
+#[cfg(not(all(target_os = "macos", feature = "app-store")))]
 const LABEL: &str = "uplook.recorder";
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
@@ -20,6 +22,18 @@ const AGENT_PLIST: &str = "net.etherealpulse.uplook.recorder.plist";
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 const ON_FILE: &str = "recording-on";
 const STOP_FLAG: &str = "stop-flag";
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const SM_STATUS_ENABLED: isize = 1;
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const SM_STATUS_REQUIRES_APPROVAL: isize = 2;
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const SM_ERROR_LAUNCH_DENIED_BY_USER: isize = 11;
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const SM_ERROR_ALREADY_REGISTERED: isize = 12;
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+const SYSTEM_SETTINGS_DISABLED_MSG: &str = "Background recording is turned off in System Settings (General → Login Items). Turn it back on there to resume.";
 
 /// macOS keeps it running. Linux starts it at login. Elsewhere it is not set up yet.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
@@ -42,6 +56,12 @@ pub fn stop_flag_path(folder: &Path) -> PathBuf {
 unsafe extern "C" {}
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
+enum RegisterErr {
+    NeedsApproval(String),
+    Other(String),
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
 fn sm_agent_status() -> Option<isize> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -59,26 +79,54 @@ fn sm_agent_status() -> Option<isize> {
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
-fn sm_agent_register() -> Result<(), String> {
+fn sm_agent_register() -> Result<(), RegisterErr> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSError, NSString};
 
-    let cls = AnyClass::get(c"SMAppService").ok_or("ServiceManagement is not available.")?;
+    // Check status first so already-enabled agents succeed without calling register()
+    // and System Settings switch-offs are never overridden.
+    match sm_agent_status() {
+        Some(SM_STATUS_ENABLED) => return Ok(()),
+        Some(SM_STATUS_REQUIRES_APPROVAL) => {
+            return Err(RegisterErr::NeedsApproval(
+                SYSTEM_SETTINGS_DISABLED_MSG.into(),
+            ));
+        }
+        _ => {}
+    }
+
+    let cls = AnyClass::get(c"SMAppService")
+        .ok_or_else(|| RegisterErr::Other("ServiceManagement is not available.".into()))?;
     unsafe {
         let name = NSString::from_str(AGENT_PLIST);
         let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
         if svc.is_null() {
-            return Err("macOS could not find the background recorder service.".into());
+            return Err(RegisterErr::Other(
+                "macOS could not find the background recorder service.".into(),
+            ));
         }
         let mut err: *mut NSError = std::ptr::null_mut();
         let ok: bool = msg_send![svc, registerAndReturnError: &mut err];
         if ok {
             Ok(())
         } else if !err.is_null() {
-            Err((*err).localizedDescription().to_string())
+            let code = (*err).code();
+            if code == SM_ERROR_ALREADY_REGISTERED {
+                Ok(())
+            } else if code == SM_ERROR_LAUNCH_DENIED_BY_USER {
+                Err(RegisterErr::NeedsApproval(
+                    SYSTEM_SETTINGS_DISABLED_MSG.into(),
+                ))
+            } else {
+                Err(RegisterErr::Other(
+                    (*err).localizedDescription().to_string(),
+                ))
+            }
         } else {
-            Err("macOS could not enable the background recorder.".into())
+            Err(RegisterErr::Other(
+                "macOS could not enable the background recorder.".into(),
+            ))
         }
     }
 }
@@ -108,17 +156,50 @@ fn sm_agent_unregister() -> Result<(), String> {
     }
 }
 
-/// The user's own choice.
-/// - Mac App Store builds: OFF until the user explicitly turns it on (and stays off if disabled in System Settings).
+/// File-only check for the user's choice inside Uplook.
+/// The background recorder MUST use this instead of `is_off` because `SMAppService`
+/// looks up the LaunchAgent plist inside the calling bundle, not `UplookRecorder.app`.
+pub fn is_off_by_files(folder: &Path) -> bool {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        !on_file(folder).exists() || off_file(folder).exists()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        off_file(folder).exists()
+    }
+}
+
+/// True in the main app when the user turned recording on in Uplook,
+/// but macOS System Settings (Login Items) currently requires approval / has it switched off.
+pub fn disabled_in_system_settings(folder: &Path) -> bool {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        on_file(folder).exists()
+            && !off_file(folder).exists()
+            && sm_agent_status() == Some(SM_STATUS_REQUIRES_APPROVAL)
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        let _ = folder;
+        false
+    }
+}
+
+/// The user's own choice (for the main app only).
+/// - Mac App Store builds: OFF until the user explicitly turns it on, and off if unregistered
+///   or switched off in System Settings.
 /// - Standard builds: ON until the user turns it off.
 pub fn is_off(folder: &Path) -> bool {
     #[cfg(all(target_os = "macos", feature = "app-store"))]
     {
-        if !on_file(folder).exists() || off_file(folder).exists() {
+        if is_off_by_files(folder) {
             return true;
         }
-        // Status 2 = Requires approval / disabled in System Settings; 0 = not registered.
-        matches!(sm_agent_status(), Some(0) | Some(2))
+        matches!(
+            sm_agent_status(),
+            Some(0) | Some(SM_STATUS_REQUIRES_APPROVAL)
+        )
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
@@ -138,12 +219,20 @@ pub fn turn_on(folder: &Path) -> Result<(), String> {
     let _ = fs::remove_file(stop_flag_path(folder));
     #[cfg(all(target_os = "macos", feature = "app-store"))]
     {
-        fs::write(on_file(folder), "").map_err(|error| error.to_string())?;
-        if let Err(err) = sm_agent_register() {
-            let _ = fs::remove_file(on_file(folder));
-            return Err(err);
+        let had_on = on_file(folder).exists();
+        if !had_on {
+            fs::write(on_file(folder), "").map_err(|error| error.to_string())?;
         }
-        Ok(())
+        match sm_agent_register() {
+            Ok(()) => Ok(()),
+            Err(RegisterErr::NeedsApproval(msg)) => Err(msg),
+            Err(RegisterErr::Other(err)) => {
+                if !had_on {
+                    let _ = fs::remove_file(on_file(folder));
+                }
+                Err(err)
+            }
+        }
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
@@ -329,10 +418,4 @@ fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
 #[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn start_with_desktop(_app: &Path, _folder: &Path) -> Result<(), String> {
     unreachable!("desktop entries are Linux-only")
-}
-
-/// Silence unused import warning when building with app-store.
-#[allow(dead_code)]
-fn _check_is_running_ref(folder: &Path) -> bool {
-    is_running(folder)
 }

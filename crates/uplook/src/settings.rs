@@ -224,6 +224,7 @@ impl Settings {
                 #[cfg(all(target_os = "macos", feature = "app-store"))]
                 if let Some(folder) = &self.folder {
                     let rec_off = autostart::is_off(folder);
+                    let mut show_allow = false;
                     if rec_off {
                         ui.add_space(4.0);
                         status_text(
@@ -243,16 +244,25 @@ impl Settings {
                             None => format!("Uplook Recorder: {}", st.status),
                         };
                         status_text(ui, color, &text);
+                        if enabled && st.status == "Not determined" {
+                            show_allow = true;
+                        }
                     } else if enabled {
                         ui.add_space(4.0);
                         status_text(ui, MUTED, "Checking permission with Uplook Recorder…");
                     }
                     ui.add_space(6.0);
-                    if outlined_button(ui, "Open System Settings").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
-                        ));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if show_allow && primary_button(ui, "Allow notifications").clicked() {
+                            uplook_recorder::notify::request_auth_via_recorder(folder);
+                        }
+                        if outlined_button(ui, "Open System Settings").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+                            ));
+                        }
+                    });
                 }
             });
 
@@ -274,6 +284,7 @@ impl Settings {
                     );
                     return;
                 }
+                let sys_disabled = autostart::disabled_in_system_settings(&folder);
                 let mut on = !autostart::is_off(&folder);
                 let setup_done = uplook_recorder::migrate::is_setup_complete(&folder);
                 ui.add_enabled_ui(setup_done, |ui| {
@@ -308,7 +319,26 @@ impl Settings {
                         "Finish setup (Import or Start fresh) before turning on background recording.",
                     );
                 }
-                if let Some(problem) = &self.recorder_problem {
+                if sys_disabled {
+                    ui.add_space(4.0);
+                    status_text(
+                        ui,
+                        AMBER,
+                        "Turned off in System Settings (General → Login Items). Turn it back on there to resume.",
+                    );
+                    #[cfg(all(target_os = "macos", feature = "app-store"))]
+                    {
+                        ui.add_space(4.0);
+                        if outlined_button(ui, "Open Login Items").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+                            ));
+                        }
+                    }
+                }
+                if let Some(problem) = &self.recorder_problem
+                    && !sys_disabled
+                {
                     ui.label(RichText::new(problem).color(CRITICAL).size(12.5));
                 }
                 let read = self

@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["file-vault"]
-file-vault = ["uplook-cloud/file-vault"]
+file-vault = ["uplook-cloud/file-vault", "dep:dirs"]
 app-store = ["uplook-cloud/app-store"]
 
 [[bin]]
@@ -21,7 +21,7 @@ uplook-cloud = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-dirs = "6"
+dirs = { version = "6", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]

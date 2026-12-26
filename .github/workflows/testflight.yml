@@ -49,6 +49,7 @@ jobs:
         with:
           toolchain: "1.101.0"
           targets: aarch64-apple-darwin
+          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -64,6 +65,12 @@ jobs:
             fi
           done
           echo "Dependency graph OK: no chacha20poly1305, keyring, wry, tao, uplook-signin, or uplook-probe."
+
+      - name: Run clippy on App Store build (aarch64-apple-darwin)
+        run: |
+          cargo clippy --target aarch64-apple-darwin \
+            --no-default-features --features app-store \
+            -p uplook -p uplook-recorder -- -D warnings
 
       - name: Build Uplook and UplookRecorder (aarch64-apple-darwin release, app-store)
         run: |

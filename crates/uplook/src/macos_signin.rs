@@ -92,18 +92,16 @@ mod imp {
             // and allow Escape or Command-W to cancel sign-in cleanly.
             #[unsafe(method(performKeyEquivalent:))]
             unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> objc2::runtime::Bool {
-                let flags = unsafe { event.modifierFlags() };
+                let flags = event.modifierFlags();
                 let cmd = flags.contains(NSEventModifierFlags::Command);
                 let shift = flags.contains(NSEventModifierFlags::Shift);
-                let key_code = unsafe { event.keyCode() };
+                let key_code = event.keyCode();
                 if !cmd && key_code == 53 {
                     // Escape cancels sign-in.
                     self.ivars().closed.store(true, Ordering::SeqCst);
                     return objc2::runtime::Bool::YES;
                 }
-                if cmd
-                    && let Some(chars) = unsafe { event.charactersIgnoringModifiers() }
-                {
+                if cmd && let Some(chars) = event.charactersIgnoringModifiers() {
                     let key = chars.to_string().to_lowercase();
                     let action: Option<Sel> = match key.as_str() {
                         "v" => Some(sel!(paste:)),

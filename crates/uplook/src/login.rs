@@ -103,14 +103,22 @@ pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
     in_background(work, wake)
 }
 
-/// Makes sure the recorder runs, unless the user has turned it off.
+/// Makes sure the recorder runs, unless the user has turned it off in Uplook
+/// or disabled it in System Settings (which Uplook never overrides).
 fn record() -> Option<String> {
     let folder = uplook_recorder::folder().ok()?;
     if !autostart::SUPPORTED
         || !uplook_recorder::migrate::is_setup_complete(&folder)
-        || autostart::is_off(&folder)
+        || autostart::is_off_by_files(&folder)
     {
         return None;
+    }
+    if autostart::disabled_in_system_settings(&folder) {
+        return Some(
+            "Background recording is turned off in System Settings (General → Login Items). \
+             Turn it back on there to resume."
+                .into(),
+        );
     }
     autostart::turn_on(&folder)
         .err()

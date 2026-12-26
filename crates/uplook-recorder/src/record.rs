@@ -160,10 +160,7 @@ pub fn run() -> Result<u8, String> {
             let _ = fs::remove_file(autostart::stop_flag_path(&folder));
             return Ok(0);
         }
-        if !crate::migrate::is_setup_complete(&folder)
-            || autostart::is_off(&folder)
-            || !vault::holds_login(&folder)
-        {
+        if !crate::migrate::is_setup_complete(&folder) || autostart::is_off_by_files(&folder) {
             return Ok(0);
         }
         notify::process_pending_auth_request(&folder);
@@ -174,6 +171,14 @@ pub fn run() -> Result<u8, String> {
         if built != started_as && settled {
             return Ok(RESTART);
         }
+        if !vault::holds_login(&folder) {
+            recorder = None;
+            let _ = store.note(PROBLEM, "Waiting for you to sign in");
+            next_ms = 0.0;
+            last_tick_ms = now_ms();
+            std::thread::sleep(LOOK_EVERY);
+            continue;
+        }
         let now = now_ms();
         let sleep_jumped = now - last_tick_ms > (LOOK_EVERY.as_millis() as f64) * 3.0;
         last_tick_ms = now;
@@ -182,7 +187,7 @@ pub fn run() -> Result<u8, String> {
             let account = match &mut recorder {
                 Some(account) => account,
                 None => {
-                    // Refused or not there: asking again would nag. The app will.
+                    // Stay idle (no requests) until a readable login is available.
                     let opened = Vault::open(&folder).and_then(|vault| {
                         let session = vault.load().ok_or("the saved login could not be read")?;
                         Ok((session, vault))
@@ -191,7 +196,9 @@ pub fn run() -> Result<u8, String> {
                         Ok((session, vault)) => recorder.insert(account(session, Some(vault))),
                         Err(error) => {
                             let _ = store.note(PROBLEM, &error);
-                            return Ok(0);
+                            next_ms = now + RETRY_AFTER_MS;
+                            std::thread::sleep(LOOK_EVERY);
+                            continue;
                         }
                     }
                 }

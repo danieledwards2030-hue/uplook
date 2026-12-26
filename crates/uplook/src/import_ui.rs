@@ -25,6 +25,23 @@ pub struct ImportScreen {
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
+fn real_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let raw = CStr::from_ptr((*pw).pw_dir).to_bytes();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
 fn pick_folder() -> Option<PathBuf> {
     use objc2::rc::Retained;
     use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
@@ -39,11 +56,11 @@ fn pick_folder() -> Option<PathBuf> {
     panel.setTitle(Some(&title));
     let prompt = NSString::from_str("Import");
     panel.setPrompt(Some(&prompt));
-    if let Some(home) = std::env::var_os("HOME") {
-        let default = PathBuf::from(home).join("Library/Application Support/uplook");
-        if default.is_dir()
-            && let Some(path_str) = default.to_str()
-        {
+    // Inside the sandbox, HOME points to the container and is_dir() fails before the user
+    // picks the folder. Point the picker at the real home directory directly.
+    if let Some(home) = real_home_dir() {
+        let default = home.join("Library/Application Support/uplook");
+        if let Some(path_str) = default.to_str() {
             let ns_path = NSString::from_str(path_str);
             let url: Retained<NSURL> = NSURL::fileURLWithPath_isDirectory(&ns_path, true);
             panel.setDirectoryURL(Some(&url));
@@ -97,7 +114,9 @@ impl ImportScreen {
                             RichText::new(
                                 "1. In the old Uplook app, open Settings and click \"Prepare to move\" \
                                  so its background recorder stops.\n\
-                                 2. Choose your old data folder (usually ~/Library/Application Support/uplook).\n\
+                                 2. Click \"Choose folder & import…\". If the folder isn't visible because \
+                                 Library is hidden in Finder, press Command-Shift-G (⌘⇧G) and paste:\n\
+                                 ~/Library/Application Support/uplook\n\
                                  3. Uplook copies and checks history, rules, device names, alert settings, \
                                  and saved dish/router settings. Your old folder is never changed, and \
                                  lock files are skipped.",
@@ -115,24 +134,31 @@ impl ImportScreen {
                             .size(12.5),
                         );
                         ui.add_space(12.0);
-                        if primary_button(ui, "Choose folder & import…").clicked()
-                            && let (Some(src), Some(dst_dir)) = (pick_folder(), dst.as_deref())
-                        {
-                            match migrate::import_from_folder(&src, dst_dir) {
-                                Ok(report) => {
-                                    self.status_err = None;
-                                    self.status_ok = Some(format!(
-                                        "Imported {} file(s). Your old folder was not changed. Sign in again to reconnect your Starlink account.",
-                                        report.imported_files.len()
-                                    ));
-                                    self.last_report = Some(report);
-                                }
-                                Err(err) => {
-                                    self.status_ok = None;
-                                    self.status_err = Some(err);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if primary_button(ui, "Choose folder & import…").clicked()
+                                && let (Some(src), Some(dst_dir)) = (pick_folder(), dst.as_deref())
+                            {
+                                match migrate::import_from_folder(&src, dst_dir) {
+                                    Ok(report) => {
+                                        self.status_err = None;
+                                        self.status_ok = Some(format!(
+                                            "Imported {} file(s). Your old folder was not changed. Sign in again to reconnect your Starlink account.",
+                                            report.imported_files.len()
+                                        ));
+                                        self.last_report = Some(report);
+                                    }
+                                    Err(err) => {
+                                        self.status_ok = None;
+                                        self.status_err = Some(err);
+                                    }
                                 }
                             }
-                        }
+                            if outlined_button(ui, "Copy folder path").clicked() {
+                                ui.ctx()
+                                    .copy_text("~/Library/Application Support/uplook".into());
+                            }
+                        });
                         if let Some(err) = &self.status_err {
                             ui.add_space(8.0);
                             status_text(ui, CRITICAL, err);
