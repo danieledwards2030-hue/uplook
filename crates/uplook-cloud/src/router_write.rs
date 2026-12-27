@@ -194,21 +194,48 @@ pub struct SavedRouterConfigs {
     /// Router IDs where the user confirmed no external device settings exist, plus
     /// client IDs paused solely by Uplook so releasing them doesn't re-ask.
     empty_ok: EmptyOkState,
+    /// The file is there but can't be read, so a shortened list could not be noticed.
+    unreadable: bool,
+}
+
+pub const LIST_UNREADABLE: &str = "Uplook can't read its saved copy of this router's device list, so it can't tell whether any names or schedules are missing. Nothing was changed.";
+pub const MESH_LIST_UNREADABLE: &str = "Uplook can't read its saved copy of your mesh node list, so it can't tell whether any are missing. Sending anyway may remove them from the mesh.";
+
+/// `None` when the file is there but can't be read or understood.
+fn read_saved<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> Option<T> {
+    match fs::read_to_string(dir.join(name)) {
+        Ok(text) => serde_json::from_str(&text).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(T::default()),
+        Err(_) => None,
+    }
+}
+
+/// Moves a damaged file out of the way without deleting it.
+pub fn set_aside(dir: &Path, name: &str) -> std::io::Result<()> {
+    fs::rename(dir.join(name), dir.join(format!("{name}.unreadable")))
 }
 
 impl SavedRouterConfigs {
     pub fn load(folder: Option<PathBuf>) -> Self {
-        let routers = folder
-            .as_deref()
-            .and_then(|dir| fs::read_to_string(dir.join(SAVED_CONFIGS_FILE)).ok())
-            .and_then(|text| serde_json::from_str::<HashMap<String, Vec<Value>>>(&text).ok())
-            .unwrap_or_default();
-        let empty_ok = load_empty_ok_state(folder.as_deref());
-        Self {
+        let mut saved = Self {
             folder,
-            routers,
-            empty_ok,
+            ..Self::default()
+        };
+        saved.reload();
+        saved
+    }
+
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// The user chose to go on without it.
+    fn start_over(&mut self) -> std::io::Result<()> {
+        if let Some(dir) = self.folder.as_deref() {
+            set_aside(dir, SAVED_CONFIGS_FILE)?;
         }
+        self.unreadable = false;
+        Ok(())
     }
 
     pub fn folder(&self) -> Option<&Path> {
@@ -221,9 +248,9 @@ impl SavedRouterConfigs {
         let Some(dir) = self.folder.as_deref() else {
             return;
         };
-        if let Ok(text) = fs::read_to_string(dir.join(SAVED_CONFIGS_FILE))
-            && let Ok(routers) = serde_json::from_str::<HashMap<String, Vec<Value>>>(&text)
-        {
+        let read = read_saved(dir, SAVED_CONFIGS_FILE);
+        self.unreadable = read.is_none();
+        if let Some(routers) = read {
             self.routers = routers;
         }
         self.empty_ok = load_empty_ok_state(Some(dir));
@@ -390,7 +417,9 @@ impl SavedRouterConfigs {
         let Some(dir) = self.folder.as_deref() else {
             return;
         };
-        let _ = write_private_json(dir, SAVED_CONFIGS_FILE, &self.routers);
+        if !self.unreadable {
+            let _ = write_private_json(dir, SAVED_CONFIGS_FILE, &self.routers);
+        }
     }
 
     fn save_empty_confirmed(&self) {
@@ -726,6 +755,25 @@ pub fn execute_device_write(
             return DeviceWriteOutcome::Failed {
                 message,
                 detail: None,
+            };
+        }
+    }
+
+    if saved_configs.is_unreadable() {
+        if !req.allow_missing {
+            return DeviceWriteOutcome::NeedsConfirmMissing {
+                message: LIST_UNREADABLE.into(),
+                missing: Vec::new(),
+                client_id: req.client_id,
+                paused: req.paused,
+                new_name: trimmed_name.map(str::to_owned),
+                live: req.live.clone(),
+            };
+        }
+        if let Err(error) = saved_configs.start_over() {
+            return DeviceWriteOutcome::Failed {
+                message: "Couldn't set the damaged list aside, so nothing was changed.".into(),
+                detail: Some(error.to_string()),
             };
         }
     }
@@ -1071,28 +1119,39 @@ pub const SAVED_MESH_CONFIGS_FILE: &str = "router-mesh-configs.json";
 pub struct SavedMeshConfigs {
     folder: Option<PathBuf>,
     routers: HashMap<String, serde_json::Map<String, Value>>,
+    unreadable: bool,
 }
 
 impl SavedMeshConfigs {
     pub fn load(folder: Option<PathBuf>) -> Self {
-        let routers = folder
-            .as_deref()
-            .and_then(|dir| fs::read_to_string(dir.join(SAVED_MESH_CONFIGS_FILE)).ok())
-            .and_then(|text| {
-                serde_json::from_str::<HashMap<String, serde_json::Map<String, Value>>>(&text).ok()
-            })
-            .unwrap_or_default();
-        Self { folder, routers }
+        let mut saved = Self {
+            folder,
+            ..Self::default()
+        };
+        saved.reload();
+        saved
+    }
+
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// The user chose to go on without it.
+    pub fn start_over(&mut self) -> std::io::Result<()> {
+        if let Some(dir) = self.folder.as_deref() {
+            set_aside(dir, SAVED_MESH_CONFIGS_FILE)?;
+        }
+        self.unreadable = false;
+        Ok(())
     }
 
     pub fn reload(&mut self) {
         let Some(dir) = self.folder.as_deref() else {
             return;
         };
-        if let Ok(text) = fs::read_to_string(dir.join(SAVED_MESH_CONFIGS_FILE))
-            && let Ok(routers) =
-                serde_json::from_str::<HashMap<String, serde_json::Map<String, Value>>>(&text)
-        {
+        let read = read_saved(dir, SAVED_MESH_CONFIGS_FILE);
+        self.unreadable = read.is_none();
+        if let Some(routers) = read {
             self.routers = routers;
         }
     }
@@ -1135,7 +1194,7 @@ impl SavedMeshConfigs {
         } else {
             self.routers.insert(router_id.to_owned(), entries.clone());
         }
-        if let Some(dir) = self.folder.as_deref() {
+        if let Some(dir) = self.folder.as_deref().filter(|_| !self.unreadable) {
             let _ = write_private_json(dir, SAVED_MESH_CONFIGS_FILE, &self.routers);
         }
         true

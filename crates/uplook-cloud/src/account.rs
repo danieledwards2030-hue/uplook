@@ -195,6 +195,8 @@ pub struct Account {
     session: Session,
     /// Where the login is kept, for every process that uses it.
     vault: Option<Vault>,
+    /// The old login the vault still holds because a newer one could not be saved there.
+    outdated: Option<Session>,
     minted: Option<Instant>,
     schema: Schema,
     http: ureq::Agent,
@@ -237,6 +239,7 @@ impl Account {
         Self {
             session,
             vault: None,
+            outdated: None,
             minted: None,
             schema: Schema::bundled(),
             http,
@@ -252,6 +255,10 @@ impl Account {
         self
     }
 
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
     fn mint(&mut self, force: bool) -> Result<(), CloudError> {
         if !force && self.minted.is_some_and(|at| at.elapsed() < TOKEN_FOR) {
             return Ok(());
@@ -265,7 +272,12 @@ impl Account {
                 // Unreadable is not gone: the keychain can be locked for a moment.
                 let kept = vault.load().map_err(CloudError::Unreachable)?;
                 let kept = kept.ok_or(CloudError::SignedOut)?;
-                if kept != self.session {
+                if self.outdated.as_ref() == Some(&kept) {
+                    if vault.save(&self.session).is_ok() {
+                        self.outdated = None;
+                    }
+                } else if kept != self.session {
+                    self.outdated = None;
                     self.session = kept;
                     if vault.age().is_some_and(|age| age < TOKEN_FOR) {
                         self.minted = Some(Instant::now());
@@ -290,12 +302,17 @@ impl Account {
         let lines: Vec<_> = lines
             .filter_map(|v| v.to_str().ok().map(str::to_owned))
             .collect();
+        let before = self.session.clone();
         self.session
             .merge(lines.iter().map(String::as_str), chrono::Utc::now());
         self.minted = Some(Instant::now());
-        // Not kept is not lost: this process still holds it.
+        // Not kept is not lost: this process still holds it, and saves it next time.
         if let Some(vault) = &self.vault {
-            let _ = vault.save(&self.session);
+            if vault.save(&self.session).is_ok() {
+                self.outdated = None;
+            } else if self.outdated.is_none() && before != self.session {
+                self.outdated = Some(before);
+            }
         }
         Ok(())
     }

@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 pub use uplook_cloud::DeviceWriteOutcome;
 use uplook_cloud::{
-    Account, CloudError, Device, DeviceKind, DeviceWriteRequest, LOCK_TIMEOUT, Read,
-    SavedMeshConfigs, SavedRouterConfigs, ServiceLine, Session, SnowMeltMode, WriteHooks,
-    execute_device_write, main_router, number,
+    Account, CloudError, Device, DeviceKind, DeviceWriteRequest, LOCK_TIMEOUT,
+    MESH_LIST_UNREADABLE, Read, SavedMeshConfigs, SavedRouterConfigs, ServiceLine, Session,
+    SnowMeltMode, WriteHooks, execute_device_write, main_router, number,
 };
 use uplook_core::client_rates::usage_key;
 use uplook_core::telemetry::{
@@ -86,6 +86,8 @@ pub struct Overview {
     pub reported_ms: Vec<f64>,
     /// User-given Starlink nickname for each dish (matching `reported_ms`), if any.
     pub dish_names: Vec<Option<String>>,
+    /// Each dish's ID (matching `reported_ms`).
+    pub dish_ids: Vec<String>,
     pub chosen: usize,
     pub dish: Option<String>,
     /// What the recorder kept of its log.
@@ -146,6 +148,7 @@ impl Default for Overview {
             failures: 0,
             reported_ms: Vec::new(),
             dish_names: Vec::new(),
+            dish_ids: Vec::new(),
             chosen: 0,
             dish: None,
             past_events: Arc::default(),
@@ -410,7 +413,8 @@ pub enum MaintenanceOutcome {
 }
 
 struct Load {
-    dish: usize,
+    /// Its ID. A place in the list can change while the message waits.
+    dish: Option<String>,
     timed: bool,
     /// The router's page is showing.
     network: bool,
@@ -479,7 +483,7 @@ impl AccountFeed {
             store,
         };
         std::thread::spawn(move || worker.run(&asked, &wake));
-        feed.load(0);
+        feed.load(None);
         feed
     }
 
@@ -492,8 +496,8 @@ impl AccountFeed {
         lock(&self.overview)
     }
 
-    /// Load a dish by its place in the list. Ignored while one is loading.
-    pub fn load(&self, dish: usize) {
+    /// Load a dish by its ID. Ignored while one is loading.
+    pub fn load(&self, dish: Option<String>) {
         let mut overview = self.overview();
         if !overview.loading {
             overview.loading = self
@@ -734,7 +738,7 @@ impl AccountFeed {
         {
             return left;
         }
-        let dish = overview.chosen;
+        let dish = overview.dish.clone();
         overview.busy = self
             .load
             .send(WorkerMsg::Load(Load {
@@ -1700,6 +1704,25 @@ impl Worker {
                 can_send_anyway: false,
             };
         }
+        if self.saved_mesh_configs.is_unreadable() {
+            if !allow_missing {
+                return RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    node_id,
+                    display_name: trimmed,
+                    message: MESH_LIST_UNREADABLE.into(),
+                    can_send_anyway: true,
+                };
+            }
+            if self.saved_mesh_configs.start_over().is_err() {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_name,
+                    message: "Couldn't set the damaged list aside. Nothing was sent.".into(),
+                };
+            }
+        }
         let missing = self
             .saved_mesh_configs
             .missing_nodes(&router_id, &current_map);
@@ -2293,7 +2316,7 @@ impl Worker {
             return self.read_history(&id);
         }
         // The list can come back in another order, so hold on to the dish itself.
-        let wanted = self.dishes.get(asked.dish).map(|dish| dish.id.clone());
+        let wanted = asked.dish.as_ref();
         let mut dishes = self.account.devices()?;
         dishes.retain(|device| device.kind == DeviceKind::Dish);
         dishes.sort_by(|a, b| b.reported_ms.total_cmp(&a.reported_ms));
@@ -2301,7 +2324,7 @@ impl Worker {
         let chosen = self
             .dishes
             .iter()
-            .position(|dish| Some(&dish.id) == wanted.as_ref())
+            .position(|dish| Some(&dish.id) == wanted)
             .unwrap_or(0);
         let Some(dish) = self.dishes.get(chosen).cloned() else {
             return Err(CloudError::Unreadable("your account lists no dish"));
@@ -2338,6 +2361,7 @@ impl Worker {
             let of = |column: &str| dish.get(column).and_then(number);
             let mut overview = lock(&self.overview);
             overview.reported_ms = self.dishes.iter().map(|dish| dish.reported_ms).collect();
+            overview.dish_ids = self.dishes.iter().map(|dish| dish.id.clone()).collect();
             overview.dish_names = self
                 .dishes
                 .iter()
@@ -2483,6 +2507,9 @@ impl Worker {
             if self.router.radios_problem.is_none() {
                 match self.account.read(id, Read::RouterRadios) {
                     Ok(radios) => self.router.radios = radios,
+                    // 7 is refused and 12 is unsupported. Any other trouble may pass.
+                    Err(CloudError::Device(error))
+                        if error.grpc_status != 7.0 && error.grpc_status != 12.0 => {}
                     Err(CloudError::Device(error)) => {
                         let why = format!("code {}, {}", error.grpc_status, error.message);
                         self.router.radios_problem = Some(why.replace(id, "the router"));

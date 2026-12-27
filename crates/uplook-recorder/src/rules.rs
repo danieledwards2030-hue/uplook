@@ -2,7 +2,9 @@
 //! ownership records, retry policy, and shared evaluation/execution used by both
 //! the desktop app and the background recorder.
 
-use crate::host::{DevicePrefs, client_matches_host, detect_host_identity, joined_component};
+use crate::host::{
+    DevicePrefs, PREFS_UNREADABLE, client_matches_host, detect_host_identity, joined_component,
+};
 use crate::store::Store;
 use crate::{notify, usage};
 use serde::{Deserialize, Serialize};
@@ -310,9 +312,76 @@ pub struct DishRules {
     /// When the user said that this router should have saved settings. Rules wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_declined_ms: Option<f64>,
+    /// Running totals of the devices with rules, by device key.
+    #[serde(default)]
+    pub counters: BTreeMap<String, SteadyCounter>,
+}
+
+/// The router's byte counters start again at zero when it restarts or a device rejoins.
+/// Data limits count against these totals, which only ever go up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteadyCounter {
+    pub last_rx: f64,
+    pub last_tx: f64,
+    pub total_rx: f64,
+    pub total_tx: f64,
+}
+
+/// A small step back is the app and the recorder reading moments apart, not a restart.
+const STALE_READ_BYTES: f64 = 200e6;
+
+impl SteadyCounter {
+    fn advance(&mut self, rx: f64, tx: f64) {
+        let stale = |now: f64, last: f64| now > last / 2.0 && last - now < STALE_READ_BYTES;
+        if rx >= self.last_rx && tx >= self.last_tx {
+            self.total_rx += rx - self.last_rx;
+            self.total_tx += tx - self.last_tx;
+        } else if stale(rx, self.last_rx) && stale(tx, self.last_tx) {
+            return;
+        } else {
+            self.total_rx += rx;
+            self.total_tx += tx;
+        }
+        self.last_rx = rx;
+        self.last_tx = tx;
+    }
 }
 
 impl DishRules {
+    /// The running total for a device, started from its rules or from what the router says.
+    /// Rules move onto it with their usage so far.
+    fn steady_counter(&mut self, client_key: &str, rx: f64, tx: f64) -> &mut SteadyCounter {
+        let rules = &mut self.rules;
+        self.counters
+            .entry(client_key.to_owned())
+            .or_insert_with(|| {
+                let theirs = || rules.iter().filter(|r| r.client_key == client_key);
+                let seen_rx = theirs().map(|r| r.observed_rx).fold(0.0, f64::max);
+                let seen_tx = theirs().map(|r| r.observed_tx).fold(0.0, f64::max);
+                // Nothing seen yet: what the counters already hold is not this rule's.
+                let (start_rx, start_tx) = if seen_rx + seen_tx > 0.0 {
+                    (seen_rx, seen_tx)
+                } else {
+                    (rx, tx)
+                };
+                for rule in rules.iter_mut().filter(|r| r.client_key == client_key) {
+                    let used_rx = (rule.observed_rx - rule.anchor_rx).max(0.0);
+                    let used_tx = (rule.observed_tx - rule.anchor_tx).max(0.0);
+                    rule.observed_rx = start_rx;
+                    rule.observed_tx = start_tx;
+                    rule.anchor_rx = start_rx - used_rx;
+                    rule.anchor_tx = start_tx - used_tx;
+                }
+                SteadyCounter {
+                    last_rx: start_rx,
+                    last_tx: start_tx,
+                    total_rx: start_rx,
+                    total_tx: start_tx,
+                }
+            })
+    }
+
     /// The router's empty settings list has not been explained, so asking it again would
     /// only read the same thing. Lets one try through a day after a "yes, keep waiting".
     fn awaits_empty_answer(&self, saved: &SavedRouterConfigs, router: &str, now_ms: f64) -> bool {
@@ -414,14 +483,21 @@ pub fn update_rules<R>(folder: &Path, f: impl FnOnce(&mut RulesFile) -> R) -> Re
     Ok(out)
 }
 
+/// The device marked as this computer, and the manual joins.
+type HostContext = (Option<String>, Vec<(String, String)>);
+
 /// Resolve the effective This Mac pick and manual joins for a dish, always reading
 /// `device-prefs.json` directly so existing picks and joins work with zero extra action (item 2).
 pub fn effective_host_context(
     folder: &Path,
     dish_id: &str,
     dish: &DishRules,
-) -> (Option<String>, Vec<(String, String)>) {
-    let prefs = DevicePrefs::load_from(folder).dish(dish_id);
+) -> Result<HostContext, String> {
+    let prefs = DevicePrefs::load_from(folder);
+    if prefs.is_unreadable() {
+        return Err(PREFS_UNREADABLE.to_owned());
+    }
+    let prefs = prefs.dish(dish_id);
     let chosen_host = prefs
         .host_client_key
         .or_else(|| dish.chosen_host_key.clone());
@@ -431,7 +507,7 @@ pub fn effective_host_context(
             joined.push(pair.clone());
         }
     }
-    (chosen_host, joined)
+    Ok((chosen_host, joined))
 }
 
 /// Sync the user's "This Mac" pick, manual joins, and main router id into `rules.json`.
@@ -625,6 +701,21 @@ pub fn paused_by_rules(
     out
 }
 
+/// Each device's raw counters, once. The router sometimes leaves them out, which is no
+/// reading, not zero.
+fn client_counters(clients: &[Value]) -> BTreeMap<String, (f64, f64)> {
+    clients
+        .iter()
+        .filter(|c| usage::is_device(c))
+        .filter_map(|c| {
+            let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
+            let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
+            let key = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+            Some((key, (rx, tx)))
+        })
+        .collect()
+}
+
 /// Add or replace a single device rule in `rules.json`.
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_device_rule(
@@ -641,8 +732,7 @@ pub fn upsert_device_rule(
     countdown_ms: Option<f64>,
     schedule: Option<Schedule>,
     enabled: bool,
-    lifetime_rx: f64,
-    lifetime_tx: f64,
+    counters: Option<(f64, f64)>,
     now_ms: f64,
 ) -> Result<MeterRule, String> {
     update_rules(folder, |file| {
@@ -650,6 +740,13 @@ pub fn upsert_device_rule(
         if let Some(rid) = router_id {
             dish.router_id = Some(rid.to_owned());
         }
+        if let Some((rx, tx)) = counters {
+            dish.steady_counter(client_key, rx, tx);
+        }
+        let (lifetime_rx, lifetime_tx) = dish
+            .counters
+            .get(client_key)
+            .map_or((0.0, 0.0), |c| (c.total_rx, c.total_tx));
         let rk = uplook_core::data_meter::rule_key(client_key, None);
         let existing = dish.rules.iter().find(|r| r.key() == rk);
         let terms = MeterRuleTerms {
@@ -754,12 +851,18 @@ pub fn upsert_group_rule(
         } else {
             dish.groups.push(group);
         }
-        let counters: Vec<MeterReading> = live_clients
+        for (key, (rx, tx)) in client_counters(live_clients) {
+            if member_keys.contains(&key) {
+                dish.steady_counter(&key, rx, tx);
+            }
+        }
+        let counters: Vec<MeterReading> = dish
+            .counters
             .iter()
-            .map(|c| MeterReading {
-                client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
-                lifetime_rx: uplook_cloud::number(&c["rxStats"]["bytes"]).unwrap_or(0.0),
-                lifetime_tx: uplook_cloud::number(&c["txStats"]["bytes"]).unwrap_or(0.0),
+            .map(|(key, counter)| MeterReading {
+                client_key: key.clone(),
+                lifetime_rx: counter.total_rx,
+                lifetime_tx: counter.total_tx,
             })
             .collect();
         dish.rules = project_group_rules(&dish.groups, &dish.rules, &counters, now_ms);
@@ -1138,7 +1241,7 @@ fn list_is_complete_for_release(
         return false;
     }
     let raw_present = matches!(before.get("clientConfigs"), Some(Value::Array(_)));
-    if !raw_present {
+    if !raw_present || saved_configs.is_unreadable() {
         return false;
     }
     let previous = saved_configs.get(router_id);
@@ -1232,20 +1335,20 @@ pub fn evaluate_and_apply_dish(
         let mut unpaused_by_hand_cids: Vec<u64> = Vec::new();
         let dish = file.dishes.entry(dish_id.to_owned()).or_default();
         dish.router_id = Some(router_id.to_owned());
-        let readings: Vec<MeterReading> = fresh_clients
-            .into_iter()
-            .flatten()
-            .filter(|c| usage::is_device(c))
-            .filter_map(|c| {
-                let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
-                let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
-                Some(MeterReading {
-                    client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
-                    lifetime_rx: rx,
-                    lifetime_tx: tx,
-                })
-            })
-            .collect();
+        let metered: HashSet<String> = dish.rules.iter().map(|r| r.client_key.clone()).collect();
+        dish.counters.retain(|key, _| metered.contains(key));
+        let mut readings: Vec<MeterReading> = Vec::new();
+        for (key, (rx, tx)) in client_counters(fresh_clients.unwrap_or_default()) {
+            if metered.contains(&key) {
+                let counter = dish.steady_counter(&key, rx, tx);
+                counter.advance(rx, tx);
+                readings.push(MeterReading {
+                    client_key: key,
+                    lifetime_rx: counter.total_rx,
+                    lifetime_tx: counter.total_tx,
+                });
+            }
+        }
 
         if let Some(clients) = fresh_clients {
             dish.last_clients = clients.to_vec();
@@ -1790,7 +1893,7 @@ pub fn evaluate_and_apply_dish(
                     .cloned()
                     .unwrap_or_default();
                 let (chosen_host, joined) =
-                    effective_host_context(self.folder, self.dish_id, &dish_rules);
+                    effective_host_context(self.folder, self.dish_id, &dish_rules)?;
                 check_host_for_pause(
                     self.live_clients,
                     self.target,

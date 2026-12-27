@@ -70,6 +70,7 @@ pub struct DishSettingsPage {
     write_rx: Option<Receiver<DishConfigWriteOutcome>>,
     write_dish_id: Option<String>,
     write_dish_name: Option<String>,
+    write_change: Option<DishConfigChange>,
     write_target: Option<DishWriteTarget>,
     banner: Option<Banner>,
     banner_target: Option<DishWriteTarget>,
@@ -196,6 +197,7 @@ impl DishSettingsPage {
             let sent_name = self.write_dish_name.take();
             self.banner_dish_id = sent_id;
             self.banner_target = self.write_target.take();
+            let sent = self.write_change.take();
             self.banner_seen = false;
             let label = |id: &str| {
                 sent_name
@@ -211,7 +213,7 @@ impl DishSettingsPage {
                     read_ms,
                 } => {
                     if self.dish_id.as_deref() == Some(id.as_str()) {
-                        self.sync_drafts(&config, read_ms);
+                        self.sync_saved(&config, read_ms, sent.as_ref());
                         self.loaded = Some((config, read_ms));
                     }
                     self.banner = Some(Banner::Saved(format!("{}: Saved", label(&id))));
@@ -223,7 +225,7 @@ impl DishSettingsPage {
                     message,
                 } => {
                     if self.dish_id.as_deref() == Some(id.as_str()) {
-                        self.sync_drafts(&config, read_ms);
+                        self.sync_saved(&config, read_ms, sent.as_ref());
                         self.loaded = Some((config, read_ms));
                     }
                     self.banner = Some(Banner::Warning(format!("{}: {message}", label(&id))));
@@ -237,7 +239,7 @@ impl DishSettingsPage {
                     if self.dish_id.as_deref() == Some(id.as_str())
                         && let (Some(cfg), Some(ms)) = (read_back, read_ms)
                     {
-                        self.sync_drafts(&cfg, ms);
+                        self.sync_saved(&cfg, ms, sent.as_ref());
                         self.loaded = Some((cfg, ms));
                     }
                     self.banner = Some(Banner::Warning(format!("{}: {message}", label(&id))));
@@ -276,7 +278,30 @@ impl DishSettingsPage {
         }
     }
 
+    /// Show what the dish now has for the setting that was sent. Edits to the others stay.
+    fn sync_saved(&mut self, cfg: &DishConfigState, at_ms: f64, sent: Option<&DishConfigChange>) {
+        match sent {
+            Some(DishConfigChange::SnowMelt(_)) => self.draft_snow_melt = Some(cfg.snow_melt()),
+            Some(DishConfigChange::SleepSchedule { .. }) => self.sync_sleep(cfg, at_ms),
+            Some(DishConfigChange::UpdateWindow(_)) => {
+                self.draft_update_hour =
+                    Some(canonical_update_window_hour(cfg.swupdate_reboot_hour));
+            }
+            Some(DishConfigChange::UpdateDeferral(_)) => {
+                self.draft_defer_updates = cfg.swupdate_three_day_deferral_enabled;
+            }
+            None => self.sync_drafts(cfg, at_ms),
+        }
+    }
+
     fn sync_drafts(&mut self, cfg: &DishConfigState, at_ms: f64) {
+        self.sync_sleep(cfg, at_ms);
+        self.draft_snow_melt = Some(cfg.snow_melt());
+        self.draft_update_hour = Some(canonical_update_window_hour(cfg.swupdate_reboot_hour));
+        self.draft_defer_updates = cfg.swupdate_three_day_deferral_enabled;
+    }
+
+    fn sync_sleep(&mut self, cfg: &DishConfigState, at_ms: f64) {
         let offset = utc_offset_minutes_at(at_ms.floor() as i64);
         let local_start = utc_to_local_minutes(cfg.power_save_start_minutes, offset);
         let dur = if cfg.power_save_duration_minutes > 0 {
@@ -285,13 +310,10 @@ impl DishSettingsPage {
             360
         };
         let local_wake = (local_start + dur) % 1440;
-        self.draft_snow_melt = Some(cfg.snow_melt());
         self.draft_sleep_enabled = cfg.power_save_mode;
         self.draft_sleep_start_local = format_minutes_24h(local_start);
         self.draft_sleep_wake_local = format_minutes_24h(local_wake);
         self.draft_sleep_error = None;
-        self.draft_update_hour = Some(canonical_update_window_hour(cfg.swupdate_reboot_hour));
-        self.draft_defer_updates = cfg.swupdate_three_day_deferral_enabled;
     }
 
     fn queue_sleep_confirm(&mut self, current: &DishConfigState) {
@@ -977,6 +999,7 @@ impl DishSettingsPage {
                                         DishWriteTarget::Updates
                                     }
                                 });
+                                self.write_change = Some(pending.change.clone());
                                 self.write_rx = Some(rx);
                                 feed.write_dish_config(
                                     pending.dish_id.clone(),

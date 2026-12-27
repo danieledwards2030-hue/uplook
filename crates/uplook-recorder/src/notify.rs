@@ -127,11 +127,8 @@ pub fn save_pref(enabled: bool) {
     let Ok(folder) = crate::folder() else {
         return;
     };
-    let path = folder.join(PREFS_FILE);
     let payload = json!({ "systemNotifications": enabled });
-    if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let _ = std::fs::write(path, text);
-    }
+    let _ = uplook_cloud::write_private_json(&folder, PREFS_FILE, &payload);
     if enabled {
         request_auth_via_recorder(&folder);
     }

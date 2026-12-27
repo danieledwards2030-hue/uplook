@@ -48,7 +48,7 @@ pub fn show(
         (
             GOOD,
             "Aligned",
-            "Your dish is pointed well. The last few degrees are optional.",
+            "Your dish is pointed well, so you don't need to move it.",
         )
     } else {
         (
@@ -143,9 +143,12 @@ fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdi
         } else {
             "clockwise"
         };
-        let turn = format!("{:.1}° {side}", aim.azimuth_error_deg.abs());
-        fact(ui, "Turn to be exact", &turn, TEXT);
-        if let Some(ideal) = aim.desired_elevation_deg {
+        // Measured against one exact angle, when any in the good range will do.
+        if !aim.is_aligned {
+            let turn = format!("{:.1}° {side}", aim.azimuth_error_deg.abs());
+            fact(ui, "Turn to be exact", &turn, TEXT);
+        }
+        if let Some(ideal) = aim.desired_elevation_deg.filter(|_| !aim.is_aligned) {
             let error = aim.elevation_deg - ideal;
             let way = if error > 0.0 { "down" } else { "up" };
             fact(
@@ -160,12 +163,20 @@ fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdi
             aim.lowest_good_elevation_deg, aim.highest_good_elevation_deg
         );
         fact(ui, "Good elevation", &band, TEXT);
-        fact(
-            ui,
-            "Off target by",
-            &format!("{:.1}°", aim.pointing_error_deg),
-            TEXT,
-        );
+        if aim.is_aligned {
+            ui.label(
+                RichText::new("Any tilt in this range is fine.")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        } else {
+            fact(
+                ui,
+                "Off target by",
+                &format!("{:.1}°", aim.pointing_error_deg),
+                TEXT,
+            );
+        }
         fact(
             ui,
             "Dish tilt from flat",

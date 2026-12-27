@@ -50,19 +50,20 @@ const STEP_LABELS: [&str; STEP_COUNT] = [
 pub enum SetupAction {
     None,
     Close,
-    SelectDish(usize),
+    SelectDish(String),
     OpenRouterSettings,
     OpenSpeedTest,
     OpenSettings,
     SetNotifications(bool),
+    /// Settings does it, so that devices paused by rules are let go first.
+    TurnOffRecording,
 }
 
 pub struct SetupHelperContext<'a> {
     pub account: Option<&'a AccountFeed>,
     pub dish_id: Option<&'a str>,
     pub dish_name: &'a str,
-    pub dish_choices: &'a [(usize, String)],
-    pub chosen_dish: usize,
+    pub dish_choices: &'a [(String, String)],
     pub shown: &'a Shown,
     pub sky: &'a mut Result<Sky, String>,
     pub router_bypass: bool,
@@ -88,6 +89,8 @@ pub struct SetupHelper {
     aim_paused: bool,
     sky_read_for: Option<String>,
     status_note: Option<(Color32, String)>,
+    /// Why Settings could not turn recording off.
+    recorder_problem: Option<String>,
 }
 
 impl Default for SetupHelper {
@@ -104,6 +107,7 @@ impl Default for SetupHelper {
             aim_paused: false,
             sky_read_for: None,
             status_note: None,
+            recorder_problem: None,
         }
     }
 }
@@ -308,6 +312,10 @@ impl SetupHelper {
             .map_or(0, |p| p.step.min(STEP_COUNT - 1))
     }
 
+    pub fn set_recorder_problem(&mut self, problem: Option<&str>) {
+        self.recorder_problem = problem.map(str::to_owned);
+    }
+
     /// The Setup Helper is no longer the open page.
     pub fn on_leave(&mut self) {
         self.aim_session_start = None;
@@ -339,7 +347,6 @@ impl SetupHelper {
             dish_id,
             dish_name,
             dish_choices,
-            chosen_dish,
             shown,
             sky,
             router_bypass,
@@ -471,15 +478,15 @@ impl SetupHelper {
                                 ui.label(RichText::new("Dish").color(MUTED).size(12.5));
                                 let current_label = dish_choices
                                     .iter()
-                                    .find(|(i, _)| *i == chosen_dish)
+                                    .find(|(id, _)| Some(id.as_str()) == dish_id)
                                     .map_or(dish_name, |(_, l)| l.as_str());
                                 egui::ComboBox::from_id_salt("setup_dish_pick")
                                     .selected_text(current_label)
                                     .show_ui(ui, |ui| {
-                                        for (idx, lbl) in dish_choices {
-                                            if ui.selectable_label(*idx == chosen_dish, lbl).clicked()
-                                            {
-                                                action = SetupAction::SelectDish(*idx);
+                                        for (id, lbl) in dish_choices {
+                                            let shown = Some(id.as_str()) == dish_id;
+                                            if ui.selectable_label(shown, lbl).clicked() {
+                                                action = SetupAction::SelectDish(id.clone());
                                             }
                                         }
                                     });
@@ -811,23 +818,20 @@ impl SetupHelper {
                                 .changed()
                                 && let Some(dir) = self.folder.as_deref()
                             {
-                                let res = if rec_on {
-                                    autostart::turn_on(dir)
+                                self.status_note = None;
+                                if !rec_on {
+                                    action = SetupAction::TurnOffRecording;
                                 } else {
-                                    autostart::turn_off(dir)
-                                };
-                                if let Err(err) = res {
-                                    self.status_note = Some((CRITICAL, err));
-                                } else {
-                                    self.status_note = Some((
-                                        GOOD,
-                                        if rec_on {
-                                            "Background recording turned on.".to_owned()
-                                        } else {
-                                            "Background recording turned off.".to_owned()
-                                        },
-                                    ));
+                                    self.status_note = Some(match autostart::turn_on(dir) {
+                                        Ok(()) => {
+                                            (GOOD, "Background recording turned on.".to_owned())
+                                        }
+                                        Err(err) => (CRITICAL, err),
+                                    });
                                 }
+                            }
+                            if let Some(problem) = &self.recorder_problem {
+                                ui.label(RichText::new(problem).color(CRITICAL).size(12.0));
                             }
                             let mut want_notif = notif_on;
                             if ui

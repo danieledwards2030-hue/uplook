@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
-use uplook_cloud::{MAX_DEVICE_NAME_CHARS, SavedRouterConfigs, number};
+use uplook_cloud::{LIST_UNREADABLE, MAX_DEVICE_NAME_CHARS, SavedRouterConfigs, number};
 use uplook_core::alert_definitions::AlertSource;
 use uplook_core::client_rates::{throughput_mbps, usage_key};
 use uplook_core::client_totals::ClientTotal;
@@ -272,6 +272,16 @@ impl Network {
         self.prefs = DevicePrefs::load(self.prefs_folder.as_ref());
     }
 
+    fn save_prefs(&mut self) {
+        if let Err(error) = self.prefs.save(self.prefs_folder.as_ref()) {
+            self.write_banner = Some(WriteBanner {
+                is_warning: true,
+                message: "Couldn't save your choice. Check that this computer has free space, then try again.".into(),
+                detail: Some(error),
+            });
+        }
+    }
+
     pub fn trigger_pause_write(
         &mut self,
         account: &AccountFeed,
@@ -301,6 +311,15 @@ impl Network {
             return;
         };
         if self.in_flight.is_some() {
+            return;
+        }
+        if paused && self.prefs.is_unreadable() {
+            self.confirm_pause = None;
+            self.write_banner = Some(WriteBanner {
+                is_warning: true,
+                message: uplook_recorder::host::PREFS_UNREADABLE.into(),
+                detail: None,
+            });
             return;
         }
         // Refresh this computer's network identity immediately before sending a pause.
@@ -736,6 +755,26 @@ impl Network {
                 ui.add_space(8.0);
             }
 
+            if self.prefs.is_unreadable() {
+                status_text(
+                    ui,
+                    AMBER,
+                    "Uplook can't read your saved device choices, so nothing can be paused.",
+                );
+                ui.label(
+                    RichText::new(
+                        "Start over keeps the damaged file and clears your choices. Then check that this computer is marked below, and redo any joined devices.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                ui.add_space(4.0);
+                if outlined_button(ui, "Start over").clicked() {
+                    self.save_prefs();
+                }
+                ui.add_space(8.0);
+            }
+
             if self.show_rules {
                 let owned_clients: Vec<Value> = live_devices.iter().map(|c| (*c).clone()).collect();
                 match self.rules_panel.show(
@@ -989,14 +1028,14 @@ impl Network {
             if let Some(host_choice) = pending_set_host {
                 self.prefs.set_host(dish_id, host_choice);
                 if !nctx.fake_mode || self.prefs_folder.is_some() {
-                    self.prefs.save(self.prefs_folder.as_ref());
+                    self.save_prefs();
                 }
             }
             if let Some((from_k, to_k)) = pending_join {
                 if self.prefs.add_join(dish_id, from_k, to_k)
                     && (!nctx.fake_mode || self.prefs_folder.is_some())
                 {
-                    self.prefs.save(self.prefs_folder.as_ref());
+                    self.save_prefs();
                 }
                 self.join_pick = None;
             }
@@ -1004,7 +1043,7 @@ impl Network {
                 && self.prefs.undo_join(dish_id, &from_k)
                 && (!nctx.fake_mode || self.prefs_folder.is_some())
             {
-                self.prefs.save(self.prefs_folder.as_ref());
+                self.save_prefs();
             }
         }
         if let (Some(account), Some(dish_id), Some(router_id)) =
@@ -1225,7 +1264,10 @@ impl Network {
                 )
                 .show(ui.ctx(), |ui| {
                     ui.set_width(440.0);
-                    let title = if mc.missing.is_empty() {
+                    let damaged = mc.message == LIST_UNREADABLE;
+                    let title = if damaged {
+                        "Uplook's saved list is damaged"
+                    } else if mc.missing.is_empty() {
                         "No saved device settings"
                     } else {
                         "Some saved devices are missing"
@@ -1239,7 +1281,9 @@ impl Network {
                     ui.add_space(8.0);
                     ui.label(RichText::new(&mc.message).color(TEXT).size(13.0));
                     ui.add_space(8.0);
-                    let advice = if mc.missing.is_empty() {
+                    let advice = if damaged {
+                        "Check that your device names and schedules look right in the Starlink app first. If you continue, Uplook starts a new list and keeps the damaged one."
+                    } else if mc.missing.is_empty() {
                         "If you have never saved device names or schedules on this router, it is safe to continue. Otherwise cancel and refresh Network first."
                     } else {
                         "If you removed those devices elsewhere, it is safe to continue. Otherwise cancel and refresh Network first."

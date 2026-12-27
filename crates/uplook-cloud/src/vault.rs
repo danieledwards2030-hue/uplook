@@ -104,7 +104,7 @@ mod mac_dp_vault {
         static kSecAttrAccount: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
         static kSecAttrAccessible: CFStringRef;
-        static kSecAttrAccessibleAfterFirstUnlock: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
         static kSecValueData: CFStringRef;
         static kSecReturnData: CFStringRef;
@@ -368,7 +368,10 @@ mod mac_dp_vault {
                     (kSecClass, kSecClassGenericPassword),
                     (kSecUseDataProtectionKeychain, kCFBooleanTrue),
                     (kSecAttrAccessGroup, group.0),
-                    (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock),
+                    (
+                        kSecAttrAccessible,
+                        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                    ),
                     (kSecAttrService, service.0),
                     (kSecAttrAccount, account.0),
                     (kSecValueData, data.0),
@@ -381,7 +384,10 @@ mod mac_dp_vault {
             if status == ERR_SEC_DUPLICATE_ITEM {
                 let update = unsafe {
                     cf_dict(&[
-                        (kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlock),
+                        (
+                            kSecAttrAccessible,
+                            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                        ),
                         (kSecValueData, data.0),
                     ])?
                 };

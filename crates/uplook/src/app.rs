@@ -220,8 +220,10 @@ impl App {
         self.dish_settings = DishSettingsPage::default();
         self.router_settings = RouterSettingsPage::default();
         self.network = Network::default();
+        self.dish_location = crate::location::LocationPanel::default();
         if !self.persist_prefs {
             self.network.use_temp_prefs_folder(None);
+            self.dish_location.use_temp_folder(None);
         }
         if cfg!(all(target_os = "macos", feature = "app-store")) {
             self.needs_setup = uplook_recorder::folder()
@@ -447,7 +449,7 @@ impl App {
     }
 
     fn dish_area(&mut self, ui: &mut egui::Ui) {
-        let mut switch_dish: Option<usize> = None;
+        let mut switch_dish: Option<String> = None;
         let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
         // Draw icon on the left of the name even inside the wide top bar's right-to-left row.
         ui.horizontal(|ui| {
@@ -481,7 +483,7 @@ impl App {
                                             .map(str::to_owned)
                                             .unwrap_or_else(|| format!("Dish {}", at + 1));
                                         if ui.selectable_label(at == chosen, item).clicked() {
-                                            switch_dish = Some(at);
+                                            switch_dish = ov.dish_ids.get(at).cloned();
                                         }
                                     }
                                 });
@@ -496,8 +498,8 @@ impl App {
                     draw_name(ui);
                 }
                 drop(ov);
-                if let Some(dish) = switch_dish {
-                    account.load(dish);
+                if switch_dish.is_some() {
+                    account.load(switch_dish);
                 }
             } else if self.login_expired
                 && let Some(label) = self.expired.as_ref().and_then(|e| e.dish_label.as_deref())
@@ -1209,7 +1211,6 @@ impl App {
                     dish_id,
                     dish_name,
                     dish_choices,
-                    chosen_dish,
                     router_bypass,
                     router,
                     dish_reachable,
@@ -1218,8 +1219,7 @@ impl App {
                     (
                         Some(demo.dish_id.clone()),
                         demo.dish_name.clone(),
-                        vec![(0, demo.dish_name.clone())],
-                        0,
+                        vec![(demo.dish_id.clone(), demo.dish_name.clone())],
                         false,
                         Some(std::sync::Arc::new(demo.router.clone())),
                         true,
@@ -1228,11 +1228,12 @@ impl App {
                 } else if let Some(account) = &self.account {
                     let ov = account.overview();
                     aim_read = (ov.status_ms, ov.status_failed, ov.map_read);
-                    let choices: Vec<(usize, String)> = ov
-                        .dish_names
+                    let choices: Vec<(String, String)> = ov
+                        .dish_ids
                         .iter()
+                        .zip(&ov.dish_names)
                         .enumerate()
-                        .map(|(i, n)| (i, format_dish_label(n.as_deref(), i)))
+                        .map(|(i, (id, n))| (id.clone(), format_dish_label(n.as_deref(), i)))
                         .collect();
                     let raw = ov
                         .dish_names
@@ -1249,7 +1250,6 @@ impl App {
                         ov.dish.clone(),
                         name,
                         choices,
-                        ov.chosen,
                         bypass,
                         Some(ov.router.clone()).filter(|router| router.read_ms.is_some()),
                         !ov.dish_unreachable && !ov.dish_quiet && !ov.internet_unreachable,
@@ -1260,7 +1260,6 @@ impl App {
                         None,
                         "Sample dish".to_owned(),
                         Vec::new(),
-                        0,
                         false,
                         None,
                         true,
@@ -1272,7 +1271,6 @@ impl App {
                     dish_id: dish_id.as_deref(),
                     dish_name: &dish_name,
                     dish_choices: &dish_choices,
-                    chosen_dish,
                     shown,
                     sky: &mut self.sky,
                     router_bypass,
@@ -1288,21 +1286,28 @@ impl App {
                     dish_reachable,
                     demo_mode,
                 };
-                match self.setup_helper.show(ui, ctx) {
+                let setup_action = self.setup_helper.show(ui, ctx);
+                self.settings.release_step(ui, self.account.as_ref());
+                self.setup_helper
+                    .set_recorder_problem(self.settings.recorder_problem());
+                match setup_action {
                     crate::setup_helper::SetupAction::None => {}
                     crate::setup_helper::SetupAction::Close => {
                         self.setup_helper.on_leave();
                         self.subview = None;
                         self.page = Page::Home;
                     }
-                    crate::setup_helper::SetupAction::SelectDish(idx) => {
+                    crate::setup_helper::SetupAction::SelectDish(id) => {
                         if let Some(account) = &self.account {
-                            account.load(idx);
+                            account.load(Some(id));
                         }
                     }
                     crate::setup_helper::SetupAction::OpenRouterSettings => {
                         self.setup_helper.on_leave();
                         self.open_subview(Subview::RouterSettings, Page::Network);
+                    }
+                    crate::setup_helper::SetupAction::TurnOffRecording => {
+                        self.settings.ask_recording_off();
                     }
                     crate::setup_helper::SetupAction::SetNotifications(on) => {
                         self.alerts.set_notifications_enabled(on);
@@ -1604,7 +1609,7 @@ impl eframe::App for App {
         }
 
         let mut pending_sign_out = false;
-        let mut pending_refresh = None;
+        let mut pending_refresh = false;
         let mut pending_subview = None;
 
         egui::CentralPanel::default()
@@ -1632,7 +1637,6 @@ impl eframe::App for App {
                                     account_error_detail,
                                     plan,
                                     router_bypass,
-                                    chosen,
                                 ) = if self.login_expired {
                                     if let Some(snap) = &self.expired {
                                         (
@@ -1644,10 +1648,9 @@ impl eframe::App for App {
                                             None,
                                             snap.plan.clone(),
                                             snap.router_bypass,
-                                            0,
                                         )
                                     } else {
-                                        (None, false, None, None, None, None, None, false, 0)
+                                        (None, false, None, None, None, None, None, false)
                                     }
                                 } else if let Some(a) = &self.account {
                                     let ov = a.overview();
@@ -1664,10 +1667,9 @@ impl eframe::App for App {
                                         ov.error_detail.clone(),
                                         ov.plan.clone(),
                                         bypass,
-                                        ov.chosen,
                                     )
                                 } else {
-                                    (None, false, None, None, None, None, None, false, 0)
+                                    (None, false, None, None, None, None, None, false)
                                 };
                                 let local_err = self.shared.read().error.clone();
                                 let home_asleep = if self.account.is_some()
@@ -1777,7 +1779,7 @@ impl eframe::App for App {
                                 }
                                 match self.overview.show(ui, &shown, &mut self.sky, &ctx_info) {
                                     HomeAction::None => {}
-                                    HomeAction::Refresh => pending_refresh = Some(chosen),
+                                    HomeAction::Refresh => pending_refresh = true,
                                     HomeAction::OpenDish => {
                                         pending_subview = Some((Subview::Dish, Page::Home));
                                     }
@@ -1852,10 +1854,8 @@ impl eframe::App for App {
         if pending_sign_out {
             self.sign_out();
         }
-        if let Some(dish) = pending_refresh
-            && let Some(account) = &self.account
-        {
-            account.load(dish);
+        if pending_refresh && let Some(account) = &self.account {
+            account.load(account.dish());
         }
         if let Some((view, ret)) = pending_subview {
             self.open_subview(view, ret);

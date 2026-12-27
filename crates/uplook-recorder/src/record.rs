@@ -229,10 +229,8 @@ pub fn run() -> Result<u8, String> {
             if outcome.is_ok() {
                 let _ = store.note(LAST_READ, &now.to_string());
             }
-            refused = match &outcome {
-                Err(Problem::SignedOut) => saved_login(&folder),
-                _ => None,
-            };
+            // From memory, because the saved login can be out of reach just now.
+            refused = matches!(outcome, Err(Problem::SignedOut)).then(|| account.session().clone());
             next_ms = now
                 + match outcome {
                     Ok(()) | Err(Problem::Quiet(_)) => READ_EVERY_MS,

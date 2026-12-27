@@ -166,16 +166,20 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
             fs::copy(&src_file, &staged).map_err(|e| format!("Could not copy {name}: {e}"))?;
 
             if *name == "history.db" {
-                // Copy WAL/SHM only into staging so source stays completely untouched.
-                for suffix in ["-wal", "-shm"] {
-                    let side = src.join(format!("{name}{suffix}"));
-                    if side.is_file() {
-                        let _ = fs::copy(&side, staging.join(format!("{name}{suffix}")));
-                    }
+                // The newest history can still be in the -wal file. SQLite rebuilds -shm itself.
+                let side = src.join(format!("{name}-wal"));
+                if side.is_file() {
+                    fs::copy(&side, staging.join(format!("{name}-wal")))
+                        .map_err(|e| format!("Could not copy your newest history: {e}"))?;
                 }
                 let conn = rusqlite::Connection::open(&staged)
                     .map_err(|e| format!("history.db could not be opened: {e}"))?;
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let unmerged: i64 = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .map_err(|e| format!("Could not add your newest history: {e}"))?;
+                if unmerged != 0 {
+                    return Err("Could not add your newest history. Try the import again.".into());
+                }
                 let check: String = conn
                     .query_row("PRAGMA integrity_check", [], |r| r.get(0))
                     .map_err(|e| format!("history.db check failed: {e}"))?;

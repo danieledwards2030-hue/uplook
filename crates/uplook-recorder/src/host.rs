@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use uplook_cloud::write_private_json;
 use uplook_core::client_rates::usage_key;
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use uplook_core::host_identity::identity_from_env;
@@ -72,7 +73,12 @@ pub struct DishDevicePrefs {
 pub struct DevicePrefs {
     #[serde(default)]
     dishes: HashMap<String, DishDevicePrefs>,
+    /// The file is there but can't be read, so which device is this computer is not known.
+    #[serde(skip)]
+    unreadable: bool,
 }
+
+pub const PREFS_UNREADABLE: &str = "Refused to pause — Uplook can't read which device is this computer. Open Network to start over.";
 
 impl DevicePrefs {
     pub fn load(folder: Option<&PathBuf>) -> Self {
@@ -83,19 +89,32 @@ impl DevicePrefs {
     }
 
     pub fn load_from(folder: &Path) -> Self {
-        std::fs::read_to_string(folder.join(PREFS_FILE))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let damaged = || Self {
+            unreadable: true,
+            ..Self::default()
+        };
+        match std::fs::read_to_string(folder.join(PREFS_FILE)) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| damaged()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => damaged(),
+        }
     }
 
-    pub fn save(&self, folder: Option<&PathBuf>) {
-        let Some(path) = folder.map(|f| f.join(PREFS_FILE)) else {
-            return;
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Only when the user asked for it. A damaged file is kept beside the new one.
+    pub fn save(&mut self, folder: Option<&PathBuf>) -> Result<(), String> {
+        let Some(folder) = folder else {
+            return Ok(());
         };
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+        if self.unreadable {
+            uplook_cloud::set_aside(folder, PREFS_FILE).map_err(|e| e.to_string())?;
         }
+        write_private_json(folder, PREFS_FILE, self).map_err(|e| e.to_string())?;
+        self.unreadable = false;
+        Ok(())
     }
 
     pub fn dish(&self, dish_id: &str) -> DishDevicePrefs {

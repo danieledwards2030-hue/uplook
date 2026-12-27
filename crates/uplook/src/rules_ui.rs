@@ -74,6 +74,8 @@ pub struct RuleForm {
     pub is_group: bool,
     pub editing_group_id: Option<String>,
     pub editing_existing_rule: bool,
+    /// Kept as it was, so that editing a rule that is off leaves it off.
+    enabled: bool,
     pub group_name: String,
     pub group_mode: GroupAllowance,
     pub selected_members: HashSet<String>,
@@ -117,6 +119,7 @@ impl RuleForm {
             label: String::new(),
             mac_address: None,
             auto_pause: true,
+            enabled: true,
             data_enabled: false,
             data_gb: "10".into(),
             cycle: CycleChoice::Daily,
@@ -155,9 +158,11 @@ impl RuleForm {
         label: &str,
         client_id: Option<u64>,
         mac: Option<String>,
+        enabled: bool,
     ) -> Self {
         let mut form = Self::base();
         form.editing_existing_rule = true;
+        form.enabled = enabled;
         form.client_key = rule.client_key.clone();
         form.client_id = client_id;
         form.label = label.to_owned();
@@ -386,8 +391,11 @@ impl RuleForm {
         } else {
             self.label.clone()
         };
+        if !self.enabled {
+            lines.push("This rule is off, and stays off when you save.".into());
+        }
         let immediate = would_pause_immediately(
-            self.auto_pause,
+            self.auto_pause && self.enabled,
             sched.as_ref(),
             self.build_countdown_ms(),
             now_ms,
@@ -1094,6 +1102,7 @@ impl RulesPanel {
                                 label,
                                 meta.and_then(|m| m.client_id),
                                 meta.and_then(|m| m.mac_address.clone()),
+                                enabled,
                             ));
                             self.form_error = None;
                         }
@@ -1336,6 +1345,7 @@ impl RulesPanel {
                                                 nm,
                                                 form.client_id,
                                                 form.mac_address.clone(),
+                                                dish_rules.meta.get(&rk).is_none_or(|m| m.enabled),
                                             );
                                         }
                                     }
@@ -1676,12 +1686,10 @@ impl RulesPanel {
                         let live = live_devices
                             .iter()
                             .find(|c| network::key(c) == form.client_key);
-                        let rx = live
-                            .and_then(|c| uplook_cloud::number(&c["rxStats"]["bytes"]))
-                            .unwrap_or(0.0);
-                        let tx = live
-                            .and_then(|c| uplook_cloud::number(&c["txStats"]["bytes"]))
-                            .unwrap_or(0.0);
+                        let counters = live.and_then(|c| {
+                            let bytes = |stats: &str| uplook_cloud::number(&c[stats]["bytes"]);
+                            Some((bytes("rxStats")?, bytes("txStats")?))
+                        });
                         match upsert_device_rule(
                             dir,
                             dish,
@@ -1695,9 +1703,8 @@ impl RulesPanel {
                             form.build_cycle(),
                             cd,
                             sched,
-                            true,
-                            rx,
-                            tx,
+                            form.enabled,
+                            counters,
                             now_ms,
                         ) {
                             Ok(_) => {
