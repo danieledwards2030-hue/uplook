@@ -37,7 +37,9 @@ pub fn resume(wake: impl Fn() + Send + 'static) -> Option<Receiver<Outcome>> {
     }
     let work = move || {
         let vault = Vault::open(&folder)?;
-        let session = vault.load().ok_or("Your saved login could not be read.")?;
+        let Some(session) = vault.load()? else {
+            return Ok(None);
+        };
         Ok(Some(Login {
             session,
             vault: Some(vault),
@@ -53,7 +55,7 @@ pub fn finish_sign_in(session: Session, wake: impl Fn() + Send + 'static) -> Rec
     let work = move || {
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
-            vault.save(&session)?;
+            vault.keep(&session)?;
             Ok(vault)
         });
         Ok(Some(match kept {
@@ -82,7 +84,7 @@ pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
         };
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
-            vault.save(&session)?;
+            vault.keep(&session)?;
             Ok(vault)
         });
         Ok(Some(match kept {

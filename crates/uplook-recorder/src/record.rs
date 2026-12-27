@@ -21,6 +21,8 @@ const READ_EVERY_MS: f64 = 5.0 * 60_000.0;
 const RETRY_AFTER_MS: f64 = 60_000.0;
 /// Usually final, but one stray refusal must not end the recording for good.
 const SIGNED_OUT_RETRY_MS: f64 = 30.0 * 60_000.0;
+/// More than the clock is ever nudged by.
+const CLOCK_SET_BACK_MS: f64 = 60_000.0;
 const SKY_EVERY_MS: f64 = 3_600_000.0;
 /// Which router is a dish's own hardly ever changes.
 const ROUTER_KNOWN_MS: f64 = 3_600_000.0;
@@ -71,6 +73,9 @@ impl Report {
 
 enum Problem {
     SignedOut,
+    /// A dish was asked and did not answer, or has long been quiet. Asking it sooner than
+    /// usual would be another poll.
+    Quiet(&'static str),
     Other(String),
 }
 
@@ -78,6 +83,7 @@ impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SignedOut => CloudError::SignedOut.fmt(f),
+            Self::Quiet(what) => f.write_str(what),
             Self::Other(what) => f.write_str(what),
         }
     }
@@ -88,7 +94,7 @@ impl From<CloudError> for Problem {
         match error {
             CloudError::SignedOut => Self::SignedOut,
             // A device's refusal can quote its id.
-            CloudError::Device(_) => Self::Other("Your dish did not answer".into()),
+            CloudError::Device(_) => Self::Quiet("Your dish did not answer"),
             other => Self::Other(other.to_string()),
         }
     }
@@ -153,7 +159,9 @@ pub fn run() -> Result<u8, String> {
     let mut recorder = None;
     let mut next_ms = Report::read(&store)
         .last_read_ms
-        .map_or(0.0, |last| last + READ_EVERY_MS);
+        .map_or(0.0, |last| last.min(now_ms()) + READ_EVERY_MS);
+    // The login Starlink last refused. Nothing is asked with it until the next try.
+    let mut refused: Option<Session> = None;
     let mut last_tick_ms = now_ms();
     loop {
         if autostart::stop_flag_path(&folder).exists() {
@@ -173,6 +181,7 @@ pub fn run() -> Result<u8, String> {
         }
         if !vault::holds_login(&folder) {
             recorder = None;
+            refused = None;
             let _ = store.note(PROBLEM, "Waiting for you to sign in");
             next_ms = 0.0;
             last_tick_ms = now_ms();
@@ -181,15 +190,23 @@ pub fn run() -> Result<u8, String> {
         }
         let now = now_ms();
         let sleep_jumped = now - last_tick_ms > (LOOK_EVERY.as_millis() as f64) * 3.0;
-        last_tick_ms = now;
         // A clock set back must not stop recording.
-        if now >= next_ms || next_ms - now > READ_EVERY_MS {
+        if now < last_tick_ms - CLOCK_SET_BACK_MS {
+            next_ms = now;
+        }
+        last_tick_ms = now;
+        if refused.is_some() && signed_in_again(&folder, refused.as_ref()) {
+            refused = None;
+            recorder = None;
+            next_ms = now;
+        }
+        if now >= next_ms {
             let account = match &mut recorder {
                 Some(account) => account,
                 None => {
                     // Stay idle (no requests) until a readable login is available.
                     let opened = Vault::open(&folder).and_then(|vault| {
-                        let session = vault.load().ok_or("the saved login could not be read")?;
+                        let session = vault.load()?.ok_or("Waiting for you to sign in")?;
                         Ok((session, vault))
                     });
                     match opened {
@@ -212,13 +229,18 @@ pub fn run() -> Result<u8, String> {
             if outcome.is_ok() {
                 let _ = store.note(LAST_READ, &now.to_string());
             }
+            refused = match &outcome {
+                Err(Problem::SignedOut) => saved_login(&folder),
+                _ => None,
+            };
             next_ms = now
                 + match outcome {
-                    Ok(()) => READ_EVERY_MS,
+                    Ok(()) | Err(Problem::Quiet(_)) => READ_EVERY_MS,
                     Err(Problem::SignedOut) => SIGNED_OUT_RETRY_MS,
                     Err(Problem::Other(_)) => RETRY_AFTER_MS,
                 };
-        } else if (sleep_jumped || rules::any_rule_due(&folder, now))
+        } else if refused.is_none()
+            && (sleep_jumped || rules::any_rule_due(&folder, now))
             && let Some(account) = &mut recorder
         {
             // Items 7 & 8: start/end schedules and countdowns within ~1 minute (and
@@ -227,6 +249,15 @@ pub fn run() -> Result<u8, String> {
         }
         std::thread::sleep(LOOK_EVERY);
     }
+}
+
+fn saved_login(folder: &Path) -> Option<Session> {
+    Vault::open(folder).ok()?.load().ok()?
+}
+
+fn signed_in_again(folder: &Path, refused: Option<&Session>) -> bool {
+    let kept = saved_login(folder);
+    kept.is_some() && kept.as_ref() != refused
 }
 
 fn read(
@@ -249,8 +280,8 @@ fn read(
     dishes.retain(|device| {
         device.kind == DeviceKind::Dish && now - device.reported_ms < REPORTED_WITHIN_MS
     });
-    let mut outcome = Err(Problem::Other(
-        "No dish on your account has reported in the last hour".into(),
+    let mut outcome = Err(Problem::Quiet(
+        "No dish on your account has reported in the last hour",
     ));
     for dish in &dishes {
         let read = read_dish(account, store, folder, held, &dish.id);
@@ -260,7 +291,31 @@ fn read(
         }
     }
     check_sky_reminders(folder, now);
+    tell_unreadable_rules(folder, store);
     outcome
+}
+
+/// Once, until they can be read again.
+fn tell_unreadable_rules(folder: &Path, store: &Store) {
+    const TOLD: &str = "rules unreadable";
+    let told = store
+        .noted(TOLD)
+        .ok()
+        .flatten()
+        .is_some_and(|t| !t.is_empty());
+    match rules::read_rules(folder) {
+        Err(_) if !told => {
+            let _ = store.note(TOLD, "1");
+            notify::rule_notice(
+                "Network rules have stopped",
+                "Your saved rules could not be read. Open Network in Uplook to see what to do.",
+            );
+        }
+        Ok(_) if told => {
+            let _ = store.note(TOLD, "");
+        }
+        _ => {}
+    }
 }
 
 fn check_sky_reminders(folder: &Path, now_ms: f64) {
@@ -339,6 +394,10 @@ fn read_dish(
     let energy = energy_buckets::fold_samples_to_minutes(touched);
     let latency = latency_buckets::fold_samples_to_minutes(touched);
     store.record(dish, &fresh, &energy, &latency, &events)?;
+
+    if let Err(error) = store.summarize_old_minutes(dish, now) {
+        let _ = store.note("history upkeep problem", &error.to_string());
+    }
 
     let newest = store.newest_sky_ms(dish)?;
     if newest.is_none_or(|taken| now - taken >= SKY_EVERY_MS)

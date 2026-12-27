@@ -63,6 +63,7 @@ confirmation where it interrupts service.
 | Bypass mode | Logic ported (Part 5E; waits until after first Mac App Store release) |
 | Router address | Left out (Uplook reaches the router through the account) |
 | Copy debug data | Done (Part 5B approved: strict explicit allowlist JSON of in-memory status, config, and alerts — omits `wifi.config`, IPv4/IPv6 prefixes, ports, DHCP/HTTP domains, TLS certs, and embedded IDs; preview modal before copying, zero network requests) |
+| Audit fixes 1–8 | Done: a pause that could not be confirmed stays owned by its rule and is released; an expired login waits 30 minutes and is kept until replaced or signed out; an unreadable `rules.json` stops rules and is never overwritten; one settings read per release and none while a question is unanswered; minutes older than 90 days are added up by the hour; files and system status are cached while drawing; SQLite updated (checked against a stand-in on Linux, not on a Mac or real equipment) |
 
 ## Mac App Store (Apple silicon, macOS 13+)
 

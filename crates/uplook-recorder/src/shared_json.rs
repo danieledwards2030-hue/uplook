@@ -5,6 +5,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 use uplook_cloud::write_private_json;
 
@@ -28,7 +29,15 @@ where
 {
     let lock = File::create(folder.join(lock_name)).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut data: T = load(folder, name);
+    // Damaged is put aside, not lost. One that cannot be read just now is left alone.
+    let mut data = match fs::read_to_string(folder.join(name)) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
+            let _ = fs::rename(folder.join(name), folder.join(format!("{name}.unreadable")));
+            T::default()
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => T::default(),
+        Err(e) => return Err(e.to_string()),
+    };
     let out = change(&mut data);
     let saved = write_private_json(folder, name, &data).map_err(|e| e.to_string());
     let _ = lock.unlock();

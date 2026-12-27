@@ -1417,10 +1417,9 @@ impl eframe::App for App {
                     router_bypass: bypass,
                 });
             }
+            // The login and the recorder stay: one stray refusal must not end the recording,
+            // and signing in again replaces the login for both.
             self.login_expired = true;
-            if !self.fake_mode {
-                login::sign_out();
-            }
             self.account_error = Some("Starlink did not accept the login. Sign in again.".into());
         }
         // Keep any running speed test ticking even when on Home / Activity / Settings!

@@ -79,6 +79,22 @@ impl std::fmt::Display for CloudError {
 }
 impl std::error::Error for CloudError {}
 
+impl CloudError {
+    /// Nothing is wrong with what was asked. Asking later may work.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Unreachable(_) | Self::Unreadable(_) => true,
+            Self::Http { status, .. } => (500..=599).contains(status),
+            Self::Device(device) => {
+                device.grpc_status == 14.0
+                    || device.grpc_status == 4.0
+                    || matches!(device.http_status, Some(500..=599))
+            }
+            Self::SignedOut => false,
+        }
+    }
+}
+
 /// What may be asked of a device through the account. Reads only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
@@ -246,7 +262,9 @@ impl Account {
             Some(vault) => {
                 let turn = vault.take_turn().map_err(CloudError::Unreachable)?;
                 // Gone means signed out, here or by another process.
-                let kept = vault.load().ok_or(CloudError::SignedOut)?;
+                // Unreadable is not gone: the keychain can be locked for a moment.
+                let kept = vault.load().map_err(CloudError::Unreachable)?;
+                let kept = kept.ok_or(CloudError::SignedOut)?;
                 if kept != self.session {
                     self.session = kept;
                     if vault.age().is_some_and(|age| age < TOKEN_FOR) {
@@ -263,6 +281,10 @@ impl Account {
                 .header("cookie", self.session.header())
         };
         let reply = retrying(|| request().call())?;
+        // This is where Starlink says so with a 403.
+        if reply.status().as_u16() == 403 {
+            return Err(CloudError::SignedOut);
+        }
         accepted("refreshing the login", &reply)?;
         let lines = reply.headers().get_all("set-cookie").iter();
         let lines: Vec<_> = lines
@@ -285,7 +307,12 @@ impl Account {
         run: impl Fn(&Self) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
         let first = self.mint(false).and_then(|()| run(self));
-        if !matches!(first, Err(CloudError::SignedOut)) {
+        // Elsewhere a 403 may be an old token, or only that page being refused. If it stays
+        // after a refresh that worked, the login is fine.
+        if !matches!(
+            first,
+            Err(CloudError::SignedOut | CloudError::Http { status: 403, .. })
+        ) {
             return first;
         }
         std::thread::sleep(RETRY_AFTER);
@@ -733,7 +760,7 @@ fn retrying(call: impl Fn() -> Result<Reply, ureq::Error>) -> Result<Reply, Clou
 fn accepted(step: &'static str, reply: &Reply) -> Result<(), CloudError> {
     match reply.status().as_u16() {
         200..=299 => Ok(()),
-        401 | 403 => Err(CloudError::SignedOut),
+        401 => Err(CloudError::SignedOut),
         status => Err(CloudError::Http { step, status }),
     }
 }

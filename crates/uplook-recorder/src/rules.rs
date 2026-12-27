@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 use uplook_cloud::{
     Account, CloudError, DeviceWriteOutcome, DeviceWriteRequest, LOCK_TIMEOUT, Read,
-    SavedRouterConfigs, WriteHooks, execute_device_write, find_missing_configs,
+    SavedRouterConfigs, Settled, WriteHooks, execute_device_write, find_missing_configs,
     is_permanently_blocked, router_config_is_complete, write_private_json,
 };
 use uplook_core::client_rates::usage_key;
@@ -31,6 +32,7 @@ use uplook_core::schedule::{Schedule, ScheduleMode};
 
 pub const RULES_FILE: &str = "rules.json";
 const RULES_LOCK_FILE: &str = "rules.lock";
+pub const RULES_UNREADABLE: &str = "Your saved rules could not be read, so no rule is running.";
 
 /// Stop trying to pause after this many failed attempts (does NOT apply to releasing).
 pub const MAX_PAUSE_ATTEMPTS: u32 = 3;
@@ -51,6 +53,8 @@ pub fn countdown_explanation(duration_ms: f64) -> String {
 pub const RELEASE_FAST_RETRY_MS: f64 = 5.0 * 60_000.0;
 /// After 3 release failures, keep retrying hourly forever until released.
 pub const RELEASE_SLOW_RETRY_MS: f64 = 60.0 * 60_000.0;
+/// How long an unexplained empty settings list is left alone.
+const EMPTY_RECHECK_MS: f64 = 24.0 * 3_600_000.0;
 /// Retry delay for failed pause attempts and in-doubt reconciles (5 minutes).
 pub const PAUSE_RETRY_MS: f64 = 5.0 * 60_000.0;
 
@@ -165,45 +169,6 @@ pub fn next_release_retry_ms(now_ms: f64, attempts: u32) -> f64 {
     }
 }
 
-/// Returns true if an error means the dish/router could not be reached (does NOT count as a failed try).
-pub fn is_unreachable_error(err: &CloudError) -> bool {
-    match err {
-        CloudError::Unreachable(_) => true,
-        CloudError::Http {
-            status: 502..=504, ..
-        } => true,
-        CloudError::Device(dev) => {
-            dev.grpc_status == 14.0
-                || dev.grpc_status == 4.0
-                || matches!(dev.http_status, Some(502..=504))
-        }
-        _ => false,
-    }
-}
-
-/// Returns true if a write outcome indicates the dish/router was unreachable
-/// (does NOT count against pause or release attempt counters).
-pub fn is_unreachable_outcome(outcome: &DeviceWriteOutcome) -> bool {
-    match outcome {
-        DeviceWriteOutcome::Failed { message, detail } => {
-            let m = message.to_lowercase();
-            let d = detail.as_deref().unwrap_or("").to_lowercase();
-            m.contains("not reachable")
-                || m.contains("isn't reachable")
-                || m.contains("couldn't read current router settings")
-                || m.contains("could not reach")
-                || m.contains("timed out")
-                || m.contains("waiting for a rule to finish")
-                || d.contains("status 14")
-                || d.contains("status 4")
-                || d.contains("http 502")
-                || d.contains("http 503")
-                || d.contains("http 504")
-        }
-        _ => false,
-    }
-}
-
 /// Metadata tracking who paused a device and how retries are progressing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,12 +223,38 @@ pub struct PauseOwnership {
 }
 
 impl PauseOwnership {
+    fn pause_took_effect(&mut self) {
+        self.in_doubt = false;
+        self.rule_paused = true;
+        self.still_paused = false;
+        self.list_confirmed = false;
+        self.waiting_reconnect = false;
+        self.pause_attempts = 0;
+        self.release_attempts = 0;
+        self.next_retry_ms = None;
+        self.last_error = None;
+        self.notified_pause_stopped = false;
+        self.notified_release_stuck = false;
+    }
+
     pub fn pause_stopped(&self) -> bool {
         self.pause_attempts >= MAX_PAUSE_ATTEMPTS
     }
 
     pub fn is_owned_by_rules(&self) -> bool {
         !self.by_hand && (self.rule_paused || self.in_doubt || self.still_paused)
+    }
+}
+
+fn applied(client_key: &str, now_ms: f64, confirmed_ms: Option<f64>) -> DevicePause {
+    DevicePause {
+        client_key: client_key.to_owned(),
+        state: PauseState::Applied,
+        checked_ms: Some(now_ms),
+        attempted: Some(PauseAction::Pause),
+        error: None,
+        confirmed_ms,
+        overridden: None,
     }
 }
 
@@ -316,6 +307,22 @@ pub struct DishRules {
     pub empty_confirm_router_id: Option<String>,
     #[serde(default)]
     pub notified_empty_confirm: bool,
+    /// When the user said that this router should have saved settings. Rules wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_declined_ms: Option<f64>,
+}
+
+impl DishRules {
+    /// The router's empty settings list has not been explained, so asking it again would
+    /// only read the same thing. Lets one try through a day after a "yes, keep waiting".
+    fn awaits_empty_answer(&self, saved: &SavedRouterConfigs, router: &str, now_ms: f64) -> bool {
+        let asked =
+            self.needs_empty_confirm && self.empty_confirm_router_id.as_deref() == Some(router);
+        let declined = self
+            .empty_declined_ms
+            .is_some_and(|at| (0.0..EMPTY_RECHECK_MS).contains(&(now_ms - at)));
+        (asked || declined) && !saved.is_empty_confirmed(router) && saved.get(router).is_empty()
+    }
 }
 
 /// Top-level `rules.json` file shared between the app and background recorder.
@@ -346,27 +353,48 @@ pub struct ReleaseBatchResult {
 
 struct StateLock(#[allow(dead_code)] File);
 
-fn lock_state(folder: &Path) -> Option<StateLock> {
+fn lock_state(folder: &Path) -> Result<StateLock, String> {
     let _ = fs::create_dir_all(folder);
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(folder.join(RULES_LOCK_FILE)).ok()?;
-    file.lock().ok().map(|()| StateLock(file))
+    let lock = || {
+        let file = options.open(folder.join(RULES_LOCK_FILE))?;
+        file.lock().map(|()| StateLock(file))
+    };
+    lock().map_err(|e: std::io::Error| format!("Your rules could not be locked: {e}"))
 }
 
-/// Load `rules.json` without modifying it.
-pub fn load_rules(folder: &Path) -> RulesFile {
-    let path = folder.join(RULES_FILE);
-    let Ok(text) = fs::read_to_string(path) else {
-        return RulesFile::default();
+/// What `rules.json` holds. Only a missing file means there are no rules: treating an
+/// unreadable one the same way would erase them on the next change.
+pub fn read_rules(folder: &Path) -> Result<RulesFile, String> {
+    let text = match fs::read_to_string(folder.join(RULES_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RulesFile::default()),
+        Err(e) => return Err(format!("{RULES_UNREADABLE} ({e})")),
     };
-    let mut parsed: RulesFile = serde_json::from_str(&text).unwrap_or_default();
+    let mut parsed: RulesFile =
+        serde_json::from_str(&text).map_err(|_| RULES_UNREADABLE.to_owned())?;
     for dish in parsed.dishes.values_mut() {
         dish.rules = dish.rules.drain(..).map(MeterRule::restored).collect();
     }
-    parsed
+    Ok(parsed)
+}
+
+/// Load `rules.json` without modifying it. For showing only: empty if it is unreadable.
+pub fn load_rules(folder: &Path) -> RulesFile {
+    read_rules(folder).unwrap_or_default()
+}
+
+/// Put an unreadable `rules.json` aside, on the user's word, and begin with no rules.
+pub fn set_unreadable_rules_aside(folder: &Path) -> Result<(), String> {
+    let _lock = lock_state(folder)?;
+    if read_rules(folder).is_ok() {
+        return Ok(());
+    }
+    let aside = format!("{RULES_FILE}.unreadable-{:.0}", crate::now_ms());
+    fs::rename(folder.join(RULES_FILE), folder.join(aside)).map_err(|e| e.to_string())
 }
 
 /// Atomically save `rules.json` with `0600` permissions.
@@ -376,10 +404,13 @@ pub fn save_rules(folder: &Path, rules: &RulesFile) -> Result<(), String> {
 
 /// Read-modify-write `rules.json` under the short state lock so app and recorder never clobber each other (item 8).
 pub fn update_rules<R>(folder: &Path, f: impl FnOnce(&mut RulesFile) -> R) -> Result<R, String> {
-    let _lock = lock_state(folder);
-    let mut file = load_rules(folder);
+    let _lock = lock_state(folder)?;
+    let mut file = read_rules(folder)?;
+    let before = file.clone();
     let out = f(&mut file);
-    save_rules(folder, &file)?;
+    if file != before {
+        save_rules(folder, &file)?;
+    }
     Ok(out)
 }
 
@@ -971,6 +1002,7 @@ pub fn confirm_router_empty_ok(
         dish.needs_empty_confirm = false;
         dish.empty_confirm_router_id = None;
         dish.notified_empty_confirm = false;
+        dish.empty_declined_ms = None;
         for own in dish.ownership.values_mut() {
             if own
                 .last_error
@@ -978,7 +1010,19 @@ pub fn confirm_router_empty_ok(
                 .is_some_and(|e| e.contains("Waiting for your answer"))
             {
                 own.last_error = None;
-                own.next_retry_ms = None;
+                own.next_retry_ms = Some(crate::now_ms());
+            }
+        }
+    })
+}
+
+/// Let waiting rules look at the router's settings again.
+pub fn recheck_router_settings(folder: &Path, dish_id: &str) -> Result<(), String> {
+    update_rules(folder, |file| {
+        if let Some(dish) = file.dishes.get_mut(dish_id) {
+            dish.empty_declined_ms = None;
+            for own in dish.ownership.values_mut() {
+                own.next_retry_ms = Some(crate::now_ms());
             }
         }
     })
@@ -993,6 +1037,7 @@ pub fn decline_router_empty_ok(folder: &Path, dish_id: &str) -> Result<(), Strin
         dish.needs_empty_confirm = false;
         dish.empty_confirm_router_id = None;
         dish.notified_empty_confirm = false;
+        dish.empty_declined_ms = Some(crate::now_ms());
     })
 }
 
@@ -1142,6 +1187,19 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
     false
 }
 
+/// There is nothing to retry until something changes.
+fn forget_retry(folder: &Path, dish_id: &str, client_key: &str) {
+    let _ = update_rules(folder, |f| {
+        if let Some(own) = f
+            .dishes
+            .get_mut(dish_id)
+            .and_then(|d| d.ownership.get_mut(client_key))
+        {
+            own.next_retry_ms = None;
+        }
+    });
+}
+
 /// Evaluate rules for one dish and execute only the router writes actually owed.
 ///
 /// - `fresh_clients`: `Some(clients)` on the 5-minute read (updates data limits, counters,
@@ -1160,6 +1218,7 @@ pub fn evaluate_and_apply_dish(
     auto_host_override: Option<&HostNetworkIdentity>,
     sleep_jumped: bool,
 ) {
+    let mut saved_configs = SavedRouterConfigs::load(Some(folder.to_path_buf()));
     // Item 8: perform evaluation and state updates under the rules state lock so concurrent
     // edits made in the app are never clobbered.
     let (
@@ -1325,6 +1384,7 @@ pub fn evaluate_and_apply_dish(
         }
 
         clear_settled_overrides(&mut dish.pauses, &dish.rules);
+        let waits_for_answer = dish.awaits_empty_answer(&saved_configs, router_id, now_ms);
 
         let mut notices: Vec<(String, String, String)> = Vec::new();
         for tr in &transitions {
@@ -1402,6 +1462,16 @@ pub fn evaluate_and_apply_dish(
 
             // Item 4 & 6: crash recovery. Only reconcile on the 5-minute read or when retry is due
             // (never every 15 seconds while the router is not answering).
+            // The client list settles it without another read, when it shows the pause.
+            let seen_blocked = fresh_clients.into_iter().flatten().any(|c| {
+                c["blocked"] == true
+                    && usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()) == ck
+            });
+            if own.in_doubt && seen_blocked {
+                own.pause_took_effect();
+                own.list_confirmed = true;
+                note_pause(&mut dish.pauses, applied(&ck, now_ms, Some(now_ms)));
+            }
             if own.in_doubt {
                 let due = fresh_clients.is_some()
                     || sleep_jumped
@@ -1412,7 +1482,9 @@ pub fn evaluate_and_apply_dish(
                 continue;
             }
 
+            // A retry left standing with nothing to retry would be due for ever.
             if own.by_hand {
+                own.next_retry_ms = None;
                 continue;
             }
 
@@ -1422,9 +1494,11 @@ pub fn evaluate_and_apply_dish(
                 if own.rule_paused {
                     own.rule_keys = holding;
                     own.waiting_reconnect = false;
+                    own.next_retry_ms = None;
                     continue;
                 }
-                if own.pause_stopped() {
+                if own.pause_stopped() || waits_for_answer {
+                    own.next_retry_ms = None;
                     continue;
                 }
                 if retry_ready {
@@ -1439,6 +1513,9 @@ pub fn evaluate_and_apply_dish(
                 own.waiting_reconnect = false;
                 own.pause_attempts = 0;
                 own.notified_pause_stopped = false;
+                own.next_retry_ms = None;
+            } else {
+                own.next_retry_ms = None;
             }
         }
 
@@ -1465,7 +1542,6 @@ pub fn evaluate_and_apply_dish(
         }
     }
 
-    let mut saved_configs = SavedRouterConfigs::load(Some(folder.to_path_buf()));
     for cid in unpaused_by_hand_cids {
         saved_configs.remove_uplook_pause(router_id, cid);
     }
@@ -1509,23 +1585,10 @@ pub fn evaluate_and_apply_dish(
                             });
                             match entry {
                                 Some(e) if is_permanently_blocked(e) => {
-                                    own.in_doubt = false;
-                                    own.rule_paused = true;
-                                    own.still_paused = false;
-                                    own.list_confirmed = false;
-                                    own.next_retry_ms = None;
-                                    note_pause(
-                                        &mut d.pauses,
-                                        DevicePause {
-                                            client_key: ck.clone(),
-                                            state: PauseState::Applied,
-                                            checked_ms: Some(now_ms),
-                                            attempted: Some(PauseAction::Pause),
-                                            error: None,
-                                            confirmed_ms: None,
-                                            overridden: None,
-                                        },
-                                    );
+                                    own.pause_took_effect();
+                                    // The rule may have ended meanwhile.
+                                    own.next_retry_ms = Some(now_ms);
+                                    note_pause(&mut d.pauses, applied(ck, now_ms, None));
                                 }
                                 Some(_) => {
                                     own.in_doubt = false;
@@ -1533,7 +1596,8 @@ pub fn evaluate_and_apply_dish(
                                     own.still_paused = false;
                                     own.list_confirmed = false;
                                     own.rule_keys.clear();
-                                    own.next_retry_ms = None;
+                                    // It did not take. Attempts still count.
+                                    own.next_retry_ms = Some(now_ms);
                                     d.pauses.shift_remove(ck);
                                 }
                                 None if complete || empty_uplook_only => {
@@ -1547,12 +1611,14 @@ pub fn evaluate_and_apply_dish(
                                         own.still_paused = false;
                                         own.list_confirmed = false;
                                         own.rule_keys.clear();
-                                        own.pause_attempts = 0;
                                         own.release_attempts = 0;
-                                        own.next_retry_ms = None;
-                                        own.last_error = None;
-                                        own.notified_pause_stopped = false;
+                                        own.next_retry_ms = Some(now_ms);
                                         own.notified_release_stuck = false;
+                                        if empty_uplook_only || held.is_empty() {
+                                            own.pause_attempts = 0;
+                                            own.last_error = None;
+                                            own.notified_pause_stopped = false;
+                                        }
                                     }
                                     if empty_uplook_only && !held.is_empty() {
                                         note_pause(
@@ -1610,7 +1676,7 @@ pub fn evaluate_and_apply_dish(
                     );
                 }
             }
-            Err(err) if is_unreachable_error(&err) => {
+            Err(err) if err.is_transient() => {
                 // Item 2 & 6: unreachable dish does NOT count as failure and waits 5m (not 15s!).
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(dish_id) {
@@ -1652,11 +1718,13 @@ pub fn evaluate_and_apply_dish(
                     .and_then(|d| d.ownership.get_mut(&ck))
                 {
                     own.waiting_reconnect = true;
+                    own.next_retry_ms = None;
                 }
             });
             continue;
         };
         let Some(client_id) = client["clientId"].as_u64() else {
+            forget_retry(folder, dish_id, &ck);
             continue;
         };
         // Already blocked by hand in the Starlink app (item 5: never claim ownership!).
@@ -1675,6 +1743,7 @@ pub fn evaluate_and_apply_dish(
                     {
                         own.by_hand = true;
                         own.waiting_reconnect = false;
+                        own.next_retry_ms = None;
                     }
                 });
             }
@@ -1803,6 +1872,7 @@ pub fn evaluate_and_apply_dish(
                         d.needs_empty_confirm = false;
                         d.empty_confirm_router_id = None;
                         d.notified_empty_confirm = false;
+                        d.empty_declined_ms = None;
                         if let Some(own) = d.ownership.get_mut(&ck) {
                             own.in_doubt = false;
                             own.rule_paused = true;
@@ -1865,8 +1935,24 @@ pub fn evaluate_and_apply_dish(
                     );
                 }
             }
-            ref other if is_unreachable_outcome(other) => {
-                // Item 2: unreachable dish does NOT count as a failed try!
+            // It may have worked. Ownership stays, so that the device is let go when the
+            // rule ends, and the next look at the router settles it.
+            DeviceWriteOutcome::Unconfirmed { message, .. } => {
+                let _ = update_rules(folder, |f| {
+                    if let Some(own) = f
+                        .dishes
+                        .get_mut(dish_id)
+                        .and_then(|d| d.ownership.get_mut(&ck))
+                    {
+                        own.last_error = Some(message);
+                        own.last_attempt_ms = Some(now_ms);
+                        own.next_retry_ms = Some(now_ms + PAUSE_RETRY_MS);
+                    }
+                });
+            }
+            // Item 2: an unreachable dish does NOT count as a failed try, nor does an
+            // expired login. Nothing was sent.
+            DeviceWriteOutcome::Unreachable { .. } | DeviceWriteOutcome::SignedOut => {
                 let _ = update_rules(folder, |f| {
                     if let Some(own) = f
                         .dishes
@@ -1879,18 +1965,20 @@ pub fn evaluate_and_apply_dish(
                 });
             }
             other => {
+                // The router can be slow to show a change it took, so a check that does not
+                // show it leaves the doubt standing until the next look.
+                let may_have_worked = matches!(other, DeviceWriteOutcome::NoEffect { .. });
                 let err_msg = match other {
                     DeviceWriteOutcome::Failed { message, .. }
                     | DeviceWriteOutcome::NoEffect { message }
                     | DeviceWriteOutcome::NeedsConfirmMissing { message, .. } => message,
-                    DeviceWriteOutcome::SignedOut => "Your Starlink login expired.".into(),
                     _ => "Couldn't pause device.".into(),
                 };
                 let mut should_notify = false;
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(dish_id) {
                         if let Some(own) = d.ownership.get_mut(&ck) {
-                            own.in_doubt = false;
+                            own.in_doubt = may_have_worked;
                             own.pause_attempts = own.pause_attempts.saturating_add(1);
                             own.last_attempt_ms = Some(now_ms);
                             if own.pause_attempts >= MAX_PAUSE_ATTEMPTS {
@@ -1936,6 +2024,7 @@ pub fn evaluate_and_apply_dish(
             .cloned();
         let Some(own) = own else { continue };
         let Some(client_id) = own.client_id else {
+            forget_retry(folder, dish_id, &ck);
             continue;
         };
         let label = if own.label.is_empty() {
@@ -1944,179 +2033,55 @@ pub fn evaluate_and_apply_dish(
             own.label.clone()
         };
 
-        let before = match account.router_config(router_id) {
-            Ok(cfg) => cfg,
-            Err(err) if is_unreachable_error(&err) => {
-                // Item 2: unreachable dish does NOT count as a failed try!
-                let _ = update_rules(folder, |f| {
-                    if let Some(o) = f
-                        .dishes
-                        .get_mut(dish_id)
-                        .and_then(|d| d.ownership.get_mut(&ck))
-                    {
-                        o.last_attempt_ms = Some(now_ms);
-                        o.next_retry_ms = Some(now_ms + RELEASE_FAST_RETRY_MS);
-                    }
-                });
-                continue;
-            }
-            Err(err) => {
-                let mut should_notify = false;
-                let _ = update_rules(folder, |f| {
-                    if let Some(o) = f
-                        .dishes
-                        .get_mut(dish_id)
-                        .and_then(|d| d.ownership.get_mut(&ck))
-                    {
-                        o.release_attempts = o.release_attempts.saturating_add(1);
-                        o.still_paused = true;
-                        o.last_attempt_ms = Some(now_ms);
-                        o.next_retry_ms = Some(next_release_retry_ms(now_ms, o.release_attempts));
-                        o.last_error = Some(err.to_string());
-                        if !o.notified_release_stuck {
-                            o.notified_release_stuck = true;
-                            should_notify = true;
-                        }
-                    }
-                });
-                if should_notify {
-                    notify::rule_notice(
-                        &format!("{label} is still paused"),
-                        "Uplook couldn't reach your router to release it and will keep trying.",
-                    );
-                }
-                continue;
-            }
-        };
-
-        saved_configs.reload();
-        let entries = before["clientConfigs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let complete = list_is_complete_for_release(
-            &before,
-            &entries,
-            &live_clients_snapshot,
-            &saved_configs,
-            router_id,
-        );
-        let empty_uplook_only = saved_configs.empty_means_only_uplook_unpaused(
-            router_id,
-            &before,
-            &entries,
-            &live_clients_snapshot,
-        );
-        let entry = entries
-            .iter()
-            .find(|e| e["clientId"].as_u64() == Some(client_id));
-
-        match entry {
-            Some(e) if !is_permanently_blocked(e) => {
-                // Router explicitly shows entry without pause -> released cleanly!
-                let _ = update_rules(folder, |f| {
-                    if let Some(d) = f.dishes.get_mut(dish_id) {
-                        if let Some(o) = d.ownership.get_mut(&ck) {
-                            o.rule_paused = false;
-                            o.still_paused = false;
-                            o.in_doubt = false;
-                            o.list_confirmed = false;
-                            o.rule_keys.clear();
-                            o.release_attempts = 0;
-                            o.next_retry_ms = None;
-                            o.last_error = None;
-                            o.notified_release_stuck = false;
-                        }
-                        d.pauses.shift_remove(&ck);
-                    }
-                });
-                continue;
-            }
-            None if complete || empty_uplook_only => {
-                // Complete list (or confirmed-empty list where only Uplook's own pause existed)
-                // without an entry for this device -> genuinely unblocked!
-                if empty_uplook_only {
-                    saved_configs.remove_uplook_pause(router_id, client_id);
-                }
-                let _ = update_rules(folder, |f| {
-                    if let Some(d) = f.dishes.get_mut(dish_id) {
-                        let held = holding_rule_keys(&d.rules, &d.meta, &ck);
-                        if let Some(o) = d.ownership.get_mut(&ck) {
-                            o.rule_paused = false;
-                            o.still_paused = false;
-                            o.in_doubt = false;
-                            o.list_confirmed = false;
-                            o.rule_keys.clear();
-                            o.pause_attempts = 0;
-                            o.release_attempts = 0;
-                            o.next_retry_ms = None;
-                            o.last_error = None;
-                            o.notified_pause_stopped = false;
-                            o.notified_release_stuck = false;
-                        }
-                        if empty_uplook_only && !held.is_empty() {
-                            note_pause(
-                                &mut d.pauses,
-                                DevicePause {
-                                    client_key: ck.clone(),
-                                    state: PauseState::None,
-                                    checked_ms: Some(now_ms),
-                                    attempted: None,
-                                    error: None,
-                                    confirmed_ms: None,
-                                    overridden: Some(true),
-                                },
-                            );
-                        } else {
-                            d.pauses.shift_remove(&ck);
-                        }
-                    }
-                });
-                continue;
-            }
-            None => {
-                // Item 3: missing/empty/shortened list -> UNKNOWN state! Keep "Still paused",
-                // retry on release schedule, notify once, send NO blind write.
-                let mut should_notify = false;
-                let _ = update_rules(folder, |f| {
-                    if let Some(o) = f
-                        .dishes
-                        .get_mut(dish_id)
-                        .and_then(|d| d.ownership.get_mut(&ck))
-                    {
-                        o.release_attempts = o.release_attempts.saturating_add(1);
-                        o.still_paused = true;
-                        o.last_attempt_ms = Some(now_ms);
-                        o.next_retry_ms = Some(next_release_retry_ms(now_ms, o.release_attempts));
-                        o.last_error = Some(
-                            "The router's device list was missing or incomplete, so Uplook couldn't confirm release."
-                                .into(),
-                        );
-                        if !o.notified_release_stuck {
-                            o.notified_release_stuck = true;
-                            should_notify = true;
-                        }
-                    }
-                });
-                if should_notify {
-                    notify::rule_notice(
-                        &format!("{label} is still paused"),
-                        "The router's device list was missing or incomplete. Uplook will keep trying — or tap Unpause in Network.",
-                    );
-                }
-                continue;
-            }
-            Some(_) => {}
-        }
-
         let live_stub = live_clients_snapshot
             .iter()
             .find(|c| c["clientId"].as_u64() == Some(client_id))
             .cloned()
-            .unwrap_or_else(|| entry.cloned().unwrap_or(Value::Null));
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "clientId": client_id,
+                    "macAddress": own.mac_address.as_deref().unwrap_or(""),
+                    "givenName": own.label,
+                })
+            });
 
-        struct ReleaseHooks;
-        impl WriteHooks for ReleaseHooks {
+        struct ReleaseHooks<'a> {
+            router_id: &'a str,
+            client_id: u64,
+            live_clients: &'a [Value],
+            /// The user unpaused it, on a router that keeps nothing else.
+            by_user: bool,
+        }
+        impl WriteHooks for ReleaseHooks<'_> {
+            fn settled(&mut self, before: &Value, saved: &mut SavedRouterConfigs) -> Settled {
+                let none = Vec::new();
+                let entries = before["clientConfigs"].as_array().unwrap_or(&none);
+                let entry = entries
+                    .iter()
+                    .find(|e| e["clientId"].as_u64() == Some(self.client_id));
+                if let Some(entry) = entry {
+                    return if is_permanently_blocked(entry) {
+                        Settled::No
+                    } else {
+                        Settled::Yes
+                    };
+                }
+                let (router, live) = (self.router_id, self.live_clients);
+                if saved.empty_means_only_uplook_unpaused(router, before, entries, live) {
+                    saved.remove_uplook_pause(router, self.client_id);
+                    self.by_user = true;
+                    return Settled::Yes;
+                }
+                // Item 3: gone from a list that was cut short is not the same as unpaused.
+                if list_is_complete_for_release(before, entries, live, saved, router) {
+                    Settled::Yes
+                } else {
+                    Settled::Unknown(
+                        "The router's device list was missing or incomplete, so Uplook couldn't confirm release."
+                            .into(),
+                    )
+                }
+            }
             fn still_valid(&self) -> Result<(), String> {
                 Ok(())
             }
@@ -2137,7 +2102,12 @@ pub fn evaluate_and_apply_dish(
             lock_folder: Some(folder),
             lock_timeout: LOCK_TIMEOUT,
         };
-        let mut hooks = ReleaseHooks;
+        let mut hooks = ReleaseHooks {
+            router_id,
+            client_id,
+            live_clients: &live_clients_snapshot,
+            by_user: false,
+        };
         let outcome = execute_device_write(account, &mut saved_configs, &req, &mut hooks);
         match outcome {
             DeviceWriteOutcome::Confirmed { .. }
@@ -2164,7 +2134,47 @@ pub fn evaluate_and_apply_dish(
                     "No rule holds this device anymore.",
                 );
             }
-            ref other if is_unreachable_outcome(other) => {
+            DeviceWriteOutcome::AlreadySet => {
+                let _ = update_rules(folder, |f| {
+                    let Some(d) = f.dishes.get_mut(dish_id) else {
+                        return;
+                    };
+                    let held = holding_rule_keys(&d.rules, &d.meta, &ck);
+                    if let Some(o) = d.ownership.get_mut(&ck) {
+                        o.rule_paused = false;
+                        o.still_paused = false;
+                        o.in_doubt = false;
+                        o.list_confirmed = false;
+                        o.rule_keys.clear();
+                        o.pause_attempts = 0;
+                        o.release_attempts = 0;
+                        o.next_retry_ms = None;
+                        o.last_error = None;
+                        o.notified_pause_stopped = false;
+                        o.notified_release_stuck = false;
+                    }
+                    if hooks.by_user && !held.is_empty() {
+                        note_pause(
+                            &mut d.pauses,
+                            DevicePause {
+                                client_key: ck.clone(),
+                                state: PauseState::None,
+                                checked_ms: Some(now_ms),
+                                attempted: None,
+                                error: None,
+                                confirmed_ms: None,
+                                overridden: Some(true),
+                            },
+                        );
+                    } else {
+                        d.pauses.shift_remove(&ck);
+                    }
+                });
+            }
+            // Item 2: none of these counts as a failed try. It is still ours to release.
+            DeviceWriteOutcome::Unreachable { .. }
+            | DeviceWriteOutcome::Unconfirmed { .. }
+            | DeviceWriteOutcome::SignedOut => {
                 let _ = update_rules(folder, |f| {
                     if let Some(o) = f
                         .dishes
@@ -2301,6 +2311,8 @@ pub fn release_devices_now(
             other => {
                 let why = match other {
                     DeviceWriteOutcome::Failed { message, .. }
+                    | DeviceWriteOutcome::Unreachable { message, .. }
+                    | DeviceWriteOutcome::Unconfirmed { message, .. }
                     | DeviceWriteOutcome::NoEffect { message }
                     | DeviceWriteOutcome::NeedsConfirmEmpty { message, .. }
                     | DeviceWriteOutcome::NeedsConfirmMissing { message, .. } => message,

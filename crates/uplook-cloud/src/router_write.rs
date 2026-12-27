@@ -431,7 +431,30 @@ pub enum DeviceWriteOutcome {
         message: String,
         detail: Option<String>,
     },
+    /// Nothing was sent: the router could not be asked just now.
+    Unreachable {
+        message: String,
+        detail: Option<String>,
+    },
+    /// It was sent, and nobody can say yet whether it took effect.
+    Unconfirmed {
+        message: String,
+        detail: Option<String>,
+    },
+    /// The router already has it this way, so nothing was sent.
+    AlreadySet,
+    /// Refused before anything was sent.
     SignedOut,
+}
+
+/// What a caller makes of the router's settings as read just before a write.
+pub enum Settled {
+    /// Send the change.
+    No,
+    /// There is nothing left to change.
+    Yes,
+    /// It cannot be told, so nothing should be sent.
+    Unknown(String),
 }
 
 pub struct DeviceWriteRequest<'a> {
@@ -455,6 +478,10 @@ pub trait WriteHooks {
     fn check_host(&self, config_entry: Option<&Value>) -> Result<(), String>;
     /// Called with `true` when waiting on another process's router write lock, `false` when done waiting.
     fn on_waiting_lock(&mut self, _waiting: bool) {}
+    /// Whether the settings just read already hold the change. Saves reading them twice.
+    fn settled(&mut self, _before: &Value, _saved: &mut SavedRouterConfigs) -> Settled {
+        Settled::No
+    }
     /// Called if Starlink rejects the session.
     fn on_signed_out(&mut self) {}
     /// Called immediately before sending the single write request (after pre-read and checks pass).
@@ -634,7 +661,7 @@ pub fn execute_device_write(
         }) {
             Ok(guard) => Some(guard),
             Err(LockError::TimedOut) => {
-                return DeviceWriteOutcome::Failed {
+                return DeviceWriteOutcome::Unreachable {
                     message: format!(
                         "Timed out after {} seconds waiting for a rule to finish. Nothing was changed — try again.",
                         req.lock_timeout.as_secs()
@@ -668,9 +695,12 @@ pub fn execute_device_write(
             return DeviceWriteOutcome::SignedOut;
         }
         Err(err) => {
-            return DeviceWriteOutcome::Failed {
-                message: "Couldn't read current router settings, so nothing was changed.".into(),
-                detail: Some(redact(err.to_string())),
+            let message = "Couldn't read current router settings, so nothing was changed.".into();
+            let detail = Some(redact(err.to_string()));
+            return if err.is_transient() {
+                DeviceWriteOutcome::Unreachable { message, detail }
+            } else {
+                DeviceWriteOutcome::Failed { message, detail }
             };
         }
     };
@@ -687,6 +717,17 @@ pub fn execute_device_write(
             message,
             detail: None,
         };
+    }
+
+    match hooks.settled(&before, saved_configs) {
+        Settled::No => {}
+        Settled::Yes => return DeviceWriteOutcome::AlreadySet,
+        Settled::Unknown(message) => {
+            return DeviceWriteOutcome::Failed {
+                message,
+                detail: None,
+            };
+        }
     }
 
     // 2. Compare `before["clientConfigs"]` against live devices and persisted saved list.
@@ -802,14 +843,14 @@ pub fn execute_device_write(
                 ambiguous_kind = Some("connection");
             }
             CloudError::Http {
-                status: 502..=504, ..
+                status: 500..=599, ..
             } => {
                 ambiguous_kind = Some("timeout");
             }
             CloudError::Unreadable(_) => {
                 ambiguous_kind = Some("unreadable");
             }
-            CloudError::Device(dev) if matches!(dev.http_status, Some(502..=504)) => {
+            CloudError::Device(dev) if matches!(dev.http_status, Some(500..=599)) => {
                 ambiguous_kind = Some("timeout");
             }
             CloudError::Device(dev) if dev.grpc_status == 14.0 || dev.grpc_status == 4.0 => {
@@ -859,7 +900,7 @@ pub fn execute_device_write(
         Ok(cfg) => cfg,
         Err(CloudError::SignedOut) => {
             hooks.on_signed_out();
-            return DeviceWriteOutcome::Failed {
+            return DeviceWriteOutcome::Unconfirmed {
                 message: "Uplook couldn't confirm whether this changed because your login expired. Sign in again and check Network.".into(),
                 detail: None,
             };
@@ -873,7 +914,7 @@ pub fn execute_device_write(
             } else {
                 "The change was sent, but Uplook couldn't confirm it with your router. Check Network before trying again."
             };
-            return DeviceWriteOutcome::Failed {
+            return DeviceWriteOutcome::Unconfirmed {
                 message: msg.into(),
                 detail: Some(redact(err.to_string())),
             };

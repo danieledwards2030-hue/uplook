@@ -14,9 +14,9 @@ pub use account::{
 pub use router_write::{
     DeviceWriteOutcome, DeviceWriteRequest, EMPTY_OK_FILE, LOCK_FILE, LOCK_TIMEOUT, LockError,
     RouterWriteGuard, SAVED_CONFIGS_FILE, SAVED_MESH_CONFIGS_FILE, SavedMeshConfigs,
-    SavedRouterConfigs, WriteHooks, acquire_router_lock, entry_has_settings, execute_device_write,
-    find_missing_configs, find_missing_mesh_nodes, is_permanently_blocked, lock_path,
-    rest_of_config_present, try_acquire_router_lock, write_private_json,
+    SavedRouterConfigs, Settled, WriteHooks, acquire_router_lock, entry_has_settings,
+    execute_device_write, find_missing_configs, find_missing_mesh_nodes, is_permanently_blocked,
+    lock_path, rest_of_config_present, try_acquire_router_lock, write_private_json,
 };
 pub use session::Session;
 pub use vault::Vault;

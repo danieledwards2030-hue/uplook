@@ -498,7 +498,10 @@ impl Network {
                         detail: None,
                     });
                 }
-                DeviceWriteOutcome::Failed { message, detail } => {
+                DeviceWriteOutcome::AlreadySet => {}
+                DeviceWriteOutcome::Failed { message, detail }
+                | DeviceWriteOutcome::Unreachable { message, detail }
+                | DeviceWriteOutcome::Unconfirmed { message, detail } => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: true,
                         message,

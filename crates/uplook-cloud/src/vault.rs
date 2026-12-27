@@ -15,6 +15,8 @@ use std::time::Duration;
 ))]
 compile_error!("The `app-store` feature is supported on macOS only.");
 
+const UNREADABLE: &str = "the saved login could not be read";
+
 fn lock_file_in(folder: &Path) -> PathBuf {
     folder.join("login.lock")
 }
@@ -27,7 +29,7 @@ fn turn(folder: &Path) -> std::io::Result<File> {
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 mod mac_dp_vault {
-    use super::turn;
+    use super::{UNREADABLE, turn};
     use crate::Session;
     use serde::{Deserialize, Serialize};
     use std::ffi::c_void;
@@ -266,7 +268,8 @@ mod mac_dp_vault {
         if !out.is_null() {
             let _ = CfOwned(out);
         }
-        status == ERR_SEC_SUCCESS
+        // Any other answer is not "no login": it may be locked, or refused for now.
+        status != ERR_SEC_ITEM_NOT_FOUND
     }
 
     pub fn forget(folder: &Path) {
@@ -298,10 +301,10 @@ mod mac_dp_vault {
             })
         }
 
-        fn load_raw(&self) -> Option<StoredLogin> {
-            let group = cf_str(&self.access_group).ok()?;
-            let service = cf_str(SERVICE).ok()?;
-            let account = cf_str(ACCOUNT).ok()?;
+        fn load_raw(&self) -> Result<Option<StoredLogin>, String> {
+            let group = cf_str(&self.access_group)?;
+            let service = cf_str(SERVICE)?;
+            let account = cf_str(ACCOUNT)?;
             let query = unsafe {
                 cf_dict(&[
                     (kSecClass, kSecClassGenericPassword),
@@ -311,28 +314,33 @@ mod mac_dp_vault {
                     (kSecAttrAccount, account.0),
                     (kSecReturnData, kCFBooleanTrue),
                     (kSecMatchLimit, kSecMatchLimitOne),
-                ])
-                .ok()?
+                ])?
             };
             let mut out: CFTypeRef = ptr::null();
             let status = unsafe { SecItemCopyMatching(query.0, &raw mut out) };
+            if status == ERR_SEC_ITEM_NOT_FOUND {
+                return Ok(None);
+            }
             if status != ERR_SEC_SUCCESS {
-                return None;
+                return Err(status_err(status));
             }
             let owned = CfOwned(out);
             let bytes = unsafe {
                 let len = CFDataGetLength(owned.0);
                 let p = CFDataGetBytePtr(owned.0);
                 if p.is_null() || len < 0 {
-                    return None;
+                    return Err("the saved login is empty".into());
                 }
                 std::slice::from_raw_parts(p, len as usize)
             };
-            serde_json::from_slice(bytes).ok()
+            serde_json::from_slice(bytes)
+                .map(Some)
+                .map_err(|_| UNREADABLE.to_owned())
         }
 
-        pub fn load(&self) -> Option<Session> {
-            self.load_raw().map(|s| Session::new(s.pairs))
+        /// None when no login is kept. An error says nothing about whether one is.
+        pub fn load(&self) -> Result<Option<Session>, String> {
+            Ok(self.load_raw()?.map(|s| Session::new(s.pairs)))
         }
 
         pub fn save(&self, session: &Session) -> Result<(), String> {
@@ -391,7 +399,7 @@ mod mac_dp_vault {
         }
 
         pub(crate) fn age(&self) -> Option<Duration> {
-            let stored = self.load_raw()?;
+            let stored = self.load_raw().ok()??;
             let elapsed_ms = now_ms().saturating_sub(stored.saved_at_ms);
             Some(Duration::from_millis(elapsed_ms))
         }
@@ -404,12 +412,12 @@ mod mac_dp_vault {
 
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
 mod file_vault {
-    use super::turn;
+    use super::{UNREADABLE, turn};
     use crate::Session;
     use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
     use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
     use std::fs::{self, File};
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
@@ -470,14 +478,20 @@ mod file_vault {
             })
         }
 
-        pub fn load(&self) -> Option<Session> {
-            let bytes = fs::read(&self.file).ok()?;
-            let (nonce, sealed) = bytes.split_at_checked(NONCE_LENGTH)?;
-            let plain = self
-                .cipher
-                .decrypt(XNonce::from_slice(nonce), sealed)
-                .ok()?;
-            serde_json::from_slice(&plain).ok().map(Session::new)
+        /// None when no login is kept. An error says nothing about whether one is.
+        pub fn load(&self) -> Result<Option<Session>, String> {
+            let bytes = match fs::read(&self.file) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("{UNREADABLE}: {error}")),
+            };
+            let opened = || {
+                let (nonce, sealed) = bytes.split_at_checked(NONCE_LENGTH)?;
+                let nonce = XNonce::from_slice(nonce);
+                let plain = self.cipher.decrypt(nonce, sealed).ok()?;
+                serde_json::from_slice(&plain).ok().map(Session::new)
+            };
+            opened().map(Some).ok_or_else(|| UNREADABLE.to_owned())
         }
 
         pub fn save(&self, session: &Session) -> Result<(), String> {
@@ -518,6 +532,14 @@ mod file_vault {
 pub use file_vault::{Vault, forget, holds_login};
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 pub use mac_dp_vault::{Vault, forget, holds_login};
+
+impl Vault {
+    /// Keep a new login, once any refresh of the old one is over and cannot replace it.
+    pub fn keep(&self, session: &crate::Session) -> Result<(), String> {
+        let _turn = self.take_turn()?;
+        self.save(session)
+    }
+}
 
 /// Keep the helper signature clean when unused in docs/checks.
 #[allow(dead_code)]

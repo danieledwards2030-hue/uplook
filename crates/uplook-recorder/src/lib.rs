@@ -4,6 +4,7 @@
 pub mod autostart;
 pub mod device_notify;
 pub mod dish_settings;
+mod file_cache;
 mod former;
 pub mod host;
 pub mod migrate;
@@ -15,12 +16,14 @@ mod shared_json;
 mod store;
 mod usage;
 
+pub use file_cache::FileCache;
 pub use former::carry_over;
 pub use record::{Report, account, is_running, run};
 pub use store::{SkySnapshot, Store};
 pub use usage::{Usage, is_device};
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// The folder's name for unsandboxed builds.
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
@@ -34,9 +37,19 @@ pub(crate) fn now_ms() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
 
-/// Where the history, rules, preferences, and locks are kept.
-#[cfg(all(target_os = "macos", feature = "app-store"))]
+/// Where the login, history, rules, preferences and locks are kept. Asked for on every frame,
+/// so it is found and made private only once.
 pub fn folder() -> Result<PathBuf, String> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(folder) = FOUND.get() {
+        return Ok(folder.clone());
+    }
+    let folder = find_folder()?;
+    Ok(FOUND.get_or_init(|| folder).clone())
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn find_folder() -> Result<PathBuf, String> {
     use objc2_foundation::{NSFileManager, NSString};
     let fm = NSFileManager::defaultManager();
     let gid = NSString::from_str(APP_GROUP);
@@ -57,9 +70,8 @@ pub fn folder() -> Result<PathBuf, String> {
     Ok(folder)
 }
 
-/// Where the login and the history are kept.
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
-pub fn folder() -> Result<PathBuf, String> {
+fn find_folder() -> Result<PathBuf, String> {
     let folder = dirs::data_local_dir()
         .ok_or("this system names no folder for app data")?
         .join(NAME);

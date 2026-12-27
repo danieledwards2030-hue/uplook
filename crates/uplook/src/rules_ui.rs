@@ -12,21 +12,23 @@ use crate::network;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use uplook_core::data_meter::{
     MeterCycle, MeterRule, format_allowance, format_duration, shared_usage_by_group,
 };
 use uplook_core::device_group::{DeviceGroup, GroupAllowance};
 use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
-use uplook_recorder::autostart;
 use uplook_recorder::rules::{
-    DishRules, PAUSE_STOPPED_MESSAGE, ReleaseBatchResult, RulePausedDevice,
+    DishRules, PAUSE_STOPPED_MESSAGE, RULES_FILE, ReleaseBatchResult, RulePausedDevice, RulesFile,
     confirm_router_empty_ok, countdown_explanation, decline_router_empty_ok, delete_group,
-    delete_rule, format_next_apply, format_schedule_summary, load_rules, paused_by_rules,
-    restart_group, restart_rule, retry_rule_pause, set_group_enabled, set_rule_enabled,
-    upsert_device_rule, upsert_group_rule, would_pause_immediately,
+    delete_rule, format_next_apply, format_schedule_summary, paused_by_rules, read_rules,
+    recheck_router_settings, restart_group, restart_rule, retry_rule_pause, set_group_enabled,
+    set_rule_enabled, set_unreadable_rules_aside, upsert_device_rule, upsert_group_rule,
+    would_pause_immediately,
 };
+use uplook_recorder::{FileCache, autostart};
 
 const WEEKDAYS: [&str; 7] = [
     "Sunday",
@@ -415,6 +417,7 @@ pub struct RulesPanel {
     pub form: Option<RuleForm>,
     pub form_error: Option<String>,
     pub banner: Option<(bool, String)>,
+    kept: FileCache<Result<Arc<RulesFile>, String>>,
     pending_delete: Option<PendingDelete>,
     release_rx: Option<Receiver<ReleaseBatchResult>>,
     manual_unpause_rx: Option<Receiver<ReleaseBatchResult>>,
@@ -505,6 +508,29 @@ impl RulesPanel {
         }
     }
 
+    /// Nothing is changed until the user says so: the file may still be saved.
+    fn unreadable(&mut self, ui: &mut egui::Ui, dir: &Path, why: &str) {
+        card(ui, "Rules", |ui| {
+            ui.label(RichText::new(why).color(CRITICAL).size(12.5));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "A device a rule paused stays paused until you unpause it under Devices. Starting over keeps the damaged file next to the new one.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+            if outlined_button(ui, "Start over with no rules").clicked() {
+                self.banner = match set_unreadable_rules_aside(dir) {
+                    Ok(()) => Some((false, "You can add your rules again.".into())),
+                    Err(err) => Some((true, err)),
+                };
+                self.kept = FileCache::default();
+            }
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -580,11 +606,17 @@ impl RulesPanel {
             ui.add_space(8.0);
         }
 
-        let dish_rules: DishRules = load_rules(dir)
-            .dishes
-            .get(dish)
-            .cloned()
-            .unwrap_or_default();
+        let kept = self
+            .kept
+            .get(&dir.join(RULES_FILE), || read_rules(dir).map(Arc::new));
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(why) => {
+                self.unreadable(ui, dir, &why);
+                return action;
+            }
+        };
+        let dish_rules: DishRules = kept.dishes.get(dish).cloned().unwrap_or_default();
 
         // Status / warning banner (every warning has a button for what to do next — item 14).
         if let Some((is_warn, msg)) = self.banner.clone() {
@@ -731,6 +763,24 @@ impl RulesPanel {
                         }
                     });
                 });
+            ui.add_space(8.0);
+        }
+
+        if dish_rules.empty_declined_ms.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "Rules are waiting for your router to return its saved device settings. Uplook looks again once a day.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                if outlined_button(ui, "Check again").clicked()
+                    && let Err(err) = recheck_router_settings(dir, dish)
+                {
+                    self.banner = Some((true, err));
+                }
+            });
             ui.add_space(8.0);
         }
 

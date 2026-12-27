@@ -2,11 +2,13 @@
 //! (used by the background recorder without adding any periodic request), and sleep-window
 //! suppression for offline alerts.
 
+use crate::FileCache;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use uplook_cloud::{SnowMeltMode, write_private_json};
 
 pub const DISH_CONFIGS_FILE: &str = "dish-configs.json";
@@ -268,8 +270,15 @@ struct SavedDishConfigsFile {
 }
 
 pub fn load_dish_config(folder: &Path, dish_id: &str) -> Option<SavedDishConfigEntry> {
-    let text = fs::read_to_string(folder.join(DISH_CONFIGS_FILE)).ok()?;
-    let file: SavedDishConfigsFile = serde_json::from_str(&text).ok()?;
+    static HELD: LazyLock<Mutex<FileCache<Option<SavedDishConfigsFile>>>> =
+        LazyLock::new(Mutex::default);
+    let path = folder.join(DISH_CONFIGS_FILE);
+    let file = HELD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&path, || {
+            serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()
+        })?;
     file.dishes.get(dish_id).cloned()
 }
 
@@ -368,10 +377,16 @@ struct PendingRebootsFile {
 }
 
 fn load_pending_reboots_file(folder: &Path) -> PendingRebootsFile {
-    fs::read_to_string(folder.join(PENDING_REBOOTS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    static HELD: LazyLock<Mutex<FileCache<PendingRebootsFile>>> = LazyLock::new(Mutex::default);
+    let path = folder.join(PENDING_REBOOTS_FILE);
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&path, || {
+            fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        })
 }
 
 pub fn record_reboot_started(

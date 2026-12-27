@@ -42,6 +42,7 @@ pub struct Settings {
     report: Report,
     running: bool,
     checked_ms: Option<f64>,
+    checking: Option<Receiver<(Option<Report>, bool)>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
@@ -56,19 +57,29 @@ impl Settings {
         }
     }
 
-    fn refresh_recorder(&mut self) {
+    fn refresh_recorder(&mut self, ctx: &egui::Context) {
+        if let Some((report, running)) = self.checking.as_ref().and_then(|c| c.try_recv().ok()) {
+            self.checking = None;
+            self.report = report.unwrap_or_else(|| self.report.clone());
+            self.running = running;
+        }
         let now = crate::feed::now_ms();
         if self.checked_ms.is_some_and(|at| now - at < 10_000.0) {
             return;
         }
         self.checked_ms = Some(now);
-        let Some(folder) = &self.folder else {
+        let Some(folder) = self.folder.clone() else {
             return;
         };
-        if let Ok(store) = Store::open(folder) {
-            self.report = Report::read(&store);
-        }
-        self.running = uplook_recorder::is_running(folder);
+        // The recorder may be writing, which can take a moment to wait out.
+        let (send, checking) = channel();
+        self.checking = Some(checking);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = Store::open(&folder).ok().map(|store| Report::read(&store));
+            let _ = send.send((report, uplook_recorder::is_running(&folder)));
+            ctx.request_repaint();
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -83,7 +94,7 @@ impl Settings {
         alerts: &mut Alerts,
         account: Option<&AccountFeed>,
     ) -> SettingsAction {
-        self.refresh_recorder();
+        self.refresh_recorder(ui.ctx());
         let mut action = SettingsAction::None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -134,12 +145,16 @@ impl Settings {
                 } else if login_expired {
                     ui.label(
                         RichText::new(
-                            "Your Starlink login has expired and background recording has stopped. \
+                            "Your Starlink login has expired, so background recording is waiting. \
                              Use Sign in again in the top bar to reconnect.",
                         )
                         .color(AMBER)
                         .size(13.0),
                     );
+                    ui.add_space(8.0);
+                    if outlined_button(ui, "Sign out").clicked() {
+                        self.confirm_signout = true;
+                    }
                 } else {
                     ui.label(
                         RichText::new(
@@ -349,7 +364,7 @@ impl Settings {
                     });
                 let (color, text) = match (&self.report.problem, self.running) {
                     _ if !on => (MUTED, format!("Off  ·  {read}")),
-                    _ if login_expired => (AMBER, format!("Stopped (login expired)  ·  {read}")),
+                    _ if login_expired => (AMBER, format!("Waiting for you to sign in  ·  {read}")),
                     (Some(problem), _) => (AMBER, format!("{problem}  ·  {read}")),
                     (None, true) => (GOOD, format!("Recording  ·  {read}")),
                     (None, false) => (AMBER, format!("Not running  ·  {read}")),

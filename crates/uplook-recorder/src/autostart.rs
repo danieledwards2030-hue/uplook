@@ -62,6 +62,34 @@ enum RegisterErr {
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
+static SM_STATUS: std::sync::Mutex<Option<(std::time::Instant, Option<isize>)>> =
+    std::sync::Mutex::new(None);
+
+/// For screens that ask on every frame: macOS answers from another process.
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn sm_agent_status_lately() -> Option<isize> {
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut held = SM_STATUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, status)) = *held
+        && at.elapsed() < FRESH
+    {
+        return status;
+    }
+    let status = sm_agent_status();
+    *held = Some((std::time::Instant::now(), status));
+    status
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+fn forget_sm_agent_status() {
+    *SM_STATUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+#[cfg(all(target_os = "macos", feature = "app-store"))]
 fn sm_agent_status() -> Option<isize> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -177,7 +205,7 @@ pub fn disabled_in_system_settings(folder: &Path) -> bool {
     {
         on_file(folder).exists()
             && !off_file(folder).exists()
-            && sm_agent_status() == Some(SM_STATUS_REQUIRES_APPROVAL)
+            && sm_agent_status_lately() == Some(SM_STATUS_REQUIRES_APPROVAL)
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
@@ -197,7 +225,7 @@ pub fn is_off(folder: &Path) -> bool {
             return true;
         }
         matches!(
-            sm_agent_status(),
+            sm_agent_status_lately(),
             Some(0) | Some(SM_STATUS_REQUIRES_APPROVAL)
         )
     }
@@ -223,7 +251,9 @@ pub fn turn_on(folder: &Path) -> Result<(), String> {
         if !had_on {
             fs::write(on_file(folder), "").map_err(|error| error.to_string())?;
         }
-        match sm_agent_register() {
+        let registered = sm_agent_register();
+        forget_sm_agent_status();
+        match registered {
             Ok(()) => Ok(()),
             Err(RegisterErr::NeedsApproval(msg)) => Err(msg),
             Err(RegisterErr::Other(err)) => {
@@ -261,7 +291,9 @@ pub fn turn_off(folder: &Path) -> Result<(), String> {
     #[cfg(all(target_os = "macos", feature = "app-store"))]
     {
         let _ = fs::remove_file(on_file(folder));
-        sm_agent_unregister()
+        let done = sm_agent_unregister();
+        forget_sm_agent_status();
+        done
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
@@ -283,6 +315,7 @@ pub fn remove() {
     #[cfg(all(target_os = "macos", feature = "app-store"))]
     {
         let _ = sm_agent_unregister();
+        forget_sm_agent_status();
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {

@@ -11,6 +11,12 @@ use uplook_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
 /// Seconds are kept for the charts' longest range, everything else for longer.
 const SAMPLES_KEPT_MS: f64 = 6.0 * 3_600_000.0;
 const SKY_KEPT_MS: f64 = 7.0 * 86_400_000.0;
+/// Minutes are kept apart for this long, more than any chart cuts finer than a day.
+/// Older ones are added up by the hour, which loses nothing the charts show.
+const MINUTES_KEPT_MS: f64 = 90.0 * 86_400_000.0;
+/// At most this much is added up at once, so that a long history does not hold up the app.
+const SUMMARIZED_AT_ONCE_SEC: i64 = 7 * 86_400;
+const SUMMARIZED_TO: &str = "minutes summarized to ";
 const EVENTS_KEPT_MS: f64 = 366.0 * 86_400_000.0;
 
 const SCHEMA: &str = "
@@ -212,6 +218,73 @@ impl Store {
         rows.collect()
     }
 
+    /// Replace each old hour's minutes with one row for the hour. All or none of a week.
+    pub(crate) fn summarize_old_minutes(&mut self, dish: &str, now_ms: f64) -> Result<()> {
+        let hour = |sec: i64| sec.div_euclid(3_600) * 3_600;
+        let keep_from = hour(((now_ms - MINUTES_KEPT_MS) / 1000.0) as i64);
+        let mark = format!("{SUMMARIZED_TO}{dish}");
+        let from: Option<i64> = match self.noted(&mark)?.and_then(|text| text.parse().ok()) {
+            Some(done) => Some(done),
+            None => self.0.query_row(
+                "SELECT MIN(minute) FROM minute WHERE dish = ?",
+                [dish],
+                |row| row.get(0),
+            )?,
+        };
+        let Some(from) = from.map(hour) else {
+            return Ok(());
+        };
+        let to = keep_from.min(from + SUMMARIZED_AT_ONCE_SEC);
+        if from >= to {
+            return Ok(());
+        }
+        let (energy, latency) = self.minutes(dish, from, to)?;
+        let change = self.0.transaction()?;
+        change.execute(
+            "DELETE FROM minute WHERE dish = ? AND minute >= ? AND minute < ?",
+            params![dish, from, to],
+        )?;
+        let rows: Vec<_> = energy.iter().zip(&latency).collect();
+        for rows in rows.chunk_by(|a, b| hour(a.0.minute) == hour(b.0.minute)) {
+            let mut sum = MinuteBucket {
+                minute: hour(rows[0].0.minute),
+                watt_seconds: 0.0,
+                samples: 0.0,
+                downlink_bits: None,
+                uplink_bits: None,
+            };
+            let mut totals = LatencyTotals::default();
+            for (energy, latency) in rows {
+                sum.watt_seconds += energy.watt_seconds;
+                sum.samples += energy.samples;
+                let both = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+                sum.downlink_bits = both(sum.downlink_bits, energy.downlink_bits);
+                sum.uplink_bits = both(sum.uplink_bits, energy.uplink_bits);
+                totals.add(&latency.totals);
+            }
+            change.execute(
+                "INSERT OR REPLACE INTO minute VALUES (?,?,?,?,?,?,?)",
+                params![
+                    dish,
+                    sum.minute,
+                    sum.watt_seconds,
+                    sum.samples,
+                    sum.downlink_bits,
+                    sum.uplink_bits,
+                    serde_json::to_string(&totals).unwrap_or_default()
+                ],
+            )?;
+        }
+        change.execute(
+            "INSERT OR REPLACE INTO note VALUES (?,?)",
+            params![mark, to.to_string()],
+        )?;
+        change.commit()
+    }
+
     /// Oldest first.
     pub fn events(&self, dish: &str) -> Result<Vec<OutageEvent>> {
         let mut find = self
@@ -233,7 +306,7 @@ impl Store {
             params![
                 dish,
                 now as i64,
-                sky.size,
+                sky.size as i64,
                 sky.max_theta,
                 sky.frame,
                 sky.cells
@@ -261,7 +334,7 @@ impl Store {
         let rows = find.query_map([dish], |row| {
             Ok(SkySnapshot {
                 taken_ms: row.get::<_, i64>(0)? as f64,
-                size: row.get(1)?,
+                size: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
                 max_theta: row.get(2)?,
                 frame: row.get(3)?,
                 cells: row.get(4)?,
