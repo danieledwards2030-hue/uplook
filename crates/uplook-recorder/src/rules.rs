@@ -1162,103 +1162,149 @@ pub fn evaluate_and_apply_dish(
 ) {
     // Item 8: perform evaluation and state updates under the rules state lock so concurrent
     // edits made in the app are never clobbered.
-    let (to_reconcile, to_pause, to_release, live_clients_snapshot, reached_notices) =
-        update_rules(folder, |file| {
-            let dish = file.dishes.entry(dish_id.to_owned()).or_default();
-            dish.router_id = Some(router_id.to_owned());
-            let readings: Vec<MeterReading> = fresh_clients
-                .into_iter()
-                .flatten()
-                .filter(|c| usage::is_device(c))
-                .filter_map(|c| {
-                    let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
-                    let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
-                    Some(MeterReading {
-                        client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
-                        lifetime_rx: rx,
-                        lifetime_tx: tx,
-                    })
+    let (
+        to_reconcile,
+        to_pause,
+        to_release,
+        live_clients_snapshot,
+        reached_notices,
+        unpaused_by_hand_cids,
+    ) = update_rules(folder, |file| {
+        let mut unpaused_by_hand_cids: Vec<u64> = Vec::new();
+        let dish = file.dishes.entry(dish_id.to_owned()).or_default();
+        dish.router_id = Some(router_id.to_owned());
+        let readings: Vec<MeterReading> = fresh_clients
+            .into_iter()
+            .flatten()
+            .filter(|c| usage::is_device(c))
+            .filter_map(|c| {
+                let rx = uplook_cloud::number(&c["rxStats"]["bytes"])?;
+                let tx = uplook_cloud::number(&c["txStats"]["bytes"])?;
+                Some(MeterReading {
+                    client_key: usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()),
+                    lifetime_rx: rx,
+                    lifetime_tx: tx,
                 })
-                .collect();
+            })
+            .collect();
 
-            if let Some(clients) = fresh_clients {
-                dish.last_clients = clients.to_vec();
+        if let Some(clients) = fresh_clients {
+            dish.last_clients = clients.to_vec();
+        }
+
+        let enabled_keys: HashSet<String> = dish
+            .rules
+            .iter()
+            .filter(|r| dish.meta.get(&r.key()).is_none_or(|m| m.enabled))
+            .map(MeterRule::key)
+            .collect();
+
+        let (updated_rules, transitions) = evaluate_meters(&dish.rules, &readings, now_ms);
+        dish.rules = updated_rules;
+        dish.last_eval_ms = Some(now_ms);
+
+        // Treat legacy `confirmed_ms` values written right after `wifiSetConfig`/
+        // `wifiGetConfig` (before `list_confirmed` existed) as not yet seen.
+        for (ck, pause) in dish.pauses.iter_mut() {
+            if pause.state == PauseState::Applied
+                && pause.confirmed_ms.is_some()
+                && !dish.ownership.get(ck).is_some_and(|o| o.list_confirmed)
+            {
+                pause.confirmed_ms = None;
+            }
+        }
+
+        // Protobuf JSON omits false booleans, so a device present in the client read
+        // without `blocked: true` is unblocked.
+        // - For a rule pause (`PauseState::Applied`), only treat it as unpaused by hand
+        //   after an earlier client read showed `blocked: true` (`blocks_landed` sets
+        //   `confirmed_ms` + `list_confirmed`, then a later read triggers `released_by_hand`).
+        //   Until then, keep `rule_paused` so a lagging client list cannot strand the device.
+        // - When no rule holds it, leave release verification to `wifiGetConfig` (item 3).
+        // - For a manual/Starlink-app pause (`by_hand`), clear `by_hand` once unblocked.
+        if let Some(clients) = fresh_clients {
+            let mut blocked_map: HashMap<String, bool> = HashMap::new();
+            for client in clients {
+                let ck = usage_key(client["clientId"].as_u64(), client["macAddress"].as_str());
+                let is_blocked = client["blocked"] == true;
+                blocked_map
+                    .entry(ck)
+                    .and_modify(|v| *v |= is_blocked)
+                    .or_insert(is_blocked);
             }
 
-            let enabled_keys: HashSet<String> = dish
-                .rules
-                .iter()
-                .filter(|r| dish.meta.get(&r.key()).is_none_or(|m| m.enabled))
-                .map(MeterRule::key)
-                .collect();
+            for ck in blocks_landed(&dish.pauses, &blocked_map) {
+                if let Some(pause) = dish.pauses.get_mut(&ck) {
+                    pause.confirmed_ms = Some(now_ms);
+                }
+                let own = dish
+                    .ownership
+                    .entry(ck.clone())
+                    .or_insert_with(|| PauseOwnership {
+                        client_key: ck.clone(),
+                        ..Default::default()
+                    });
+                own.list_confirmed = true;
+            }
 
-            let (updated_rules, transitions) = evaluate_meters(&dish.rules, &readings, now_ms);
-            dish.rules = updated_rules;
-            dish.last_eval_ms = Some(now_ms);
-
-            // Treat legacy `confirmed_ms` values written right after `wifiSetConfig`/
-            // `wifiGetConfig` (before `list_confirmed` existed) as not yet seen.
-            for (ck, pause) in dish.pauses.iter_mut() {
-                if pause.state == PauseState::Applied
-                    && pause.confirmed_ms.is_some()
-                    && !dish.ownership.get(ck).is_some_and(|o| o.list_confirmed)
+            for ck in released_by_hand(&dish.pauses, &blocked_map) {
+                let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
+                if !held.is_empty()
+                    && let Some(own) = dish.ownership.get_mut(&ck)
+                    && own.rule_paused
+                    && !own.in_doubt
                 {
-                    pause.confirmed_ms = None;
+                    if let Some(cid) = own.client_id {
+                        unpaused_by_hand_cids.push(cid);
+                    }
+                    own.by_hand = false;
+                    own.rule_paused = false;
+                    own.still_paused = false;
+                    own.in_doubt = false;
+                    own.list_confirmed = false;
+                    own.rule_keys.clear();
+                    own.pause_attempts = 0;
+                    own.release_attempts = 0;
+                    own.next_retry_ms = None;
+                    own.last_error = None;
+                    own.notified_pause_stopped = false;
+                    own.notified_release_stuck = false;
+                    note_pause(
+                        &mut dish.pauses,
+                        DevicePause {
+                            client_key: ck.clone(),
+                            state: PauseState::None,
+                            checked_ms: Some(now_ms),
+                            attempted: None,
+                            error: None,
+                            confirmed_ms: None,
+                            overridden: Some(true),
+                        },
+                    );
                 }
             }
 
-            // Protobuf JSON omits false booleans, so a device present in the client read
-            // without `blocked: true` is unblocked.
-            // - For a rule pause (`PauseState::Applied`), only treat it as unpaused by hand
-            //   after an earlier client read showed `blocked: true` (`blocks_landed` sets
-            //   `confirmed_ms` + `list_confirmed`, then a later read triggers `released_by_hand`).
-            //   Until then, keep `rule_paused` so a lagging client list cannot strand the device.
-            // - When no rule holds it, leave release verification to `wifiGetConfig` (item 3).
-            // - For a manual/Starlink-app pause (`by_hand`), clear `by_hand` once unblocked.
-            if let Some(clients) = fresh_clients {
-                let mut blocked_map: HashMap<String, bool> = HashMap::new();
-                for client in clients {
-                    let ck = usage_key(client["clientId"].as_u64(), client["macAddress"].as_str());
-                    let is_blocked = client["blocked"] == true;
-                    blocked_map
-                        .entry(ck)
-                        .and_modify(|v| *v |= is_blocked)
-                        .or_insert(is_blocked);
+            for (ck, &is_blocked) in &blocked_map {
+                if is_blocked {
+                    continue;
                 }
-
-                for ck in blocks_landed(&dish.pauses, &blocked_map) {
-                    if let Some(pause) = dish.pauses.get_mut(&ck) {
-                        pause.confirmed_ms = Some(now_ms);
-                    }
-                    let own = dish
-                        .ownership
-                        .entry(ck.clone())
-                        .or_insert_with(|| PauseOwnership {
-                            client_key: ck.clone(),
-                            ..Default::default()
-                        });
-                    own.list_confirmed = true;
-                }
-
-                for ck in released_by_hand(&dish.pauses, &blocked_map) {
-                    let held = holding_rule_keys(&dish.rules, &dish.meta, &ck);
-                    if !held.is_empty()
-                        && let Some(own) = dish.ownership.get_mut(&ck)
-                        && own.rule_paused
-                        && !own.in_doubt
-                    {
-                        own.by_hand = false;
-                        own.rule_paused = false;
-                        own.still_paused = false;
-                        own.in_doubt = false;
-                        own.list_confirmed = false;
-                        own.rule_keys.clear();
-                        own.pause_attempts = 0;
-                        own.release_attempts = 0;
-                        own.next_retry_ms = None;
-                        own.last_error = None;
-                        own.notified_pause_stopped = false;
-                        own.notified_release_stuck = false;
+                let held = holding_rule_keys(&dish.rules, &dish.meta, ck);
+                if let Some(own) = dish.ownership.get_mut(ck)
+                    && own.by_hand
+                {
+                    own.by_hand = false;
+                    own.rule_paused = false;
+                    own.still_paused = false;
+                    own.in_doubt = false;
+                    own.list_confirmed = false;
+                    own.rule_keys.clear();
+                    own.pause_attempts = 0;
+                    own.release_attempts = 0;
+                    own.next_retry_ms = None;
+                    own.last_error = None;
+                    own.notified_pause_stopped = false;
+                    own.notified_release_stuck = false;
+                    if !held.is_empty() {
                         note_pause(
                             &mut dish.pauses,
                             DevicePause {
@@ -1271,173 +1317,144 @@ pub fn evaluate_and_apply_dish(
                                 overridden: Some(true),
                             },
                         );
-                    }
-                }
-
-                for (ck, &is_blocked) in &blocked_map {
-                    if is_blocked {
-                        continue;
-                    }
-                    let held = holding_rule_keys(&dish.rules, &dish.meta, ck);
-                    if let Some(own) = dish.ownership.get_mut(ck)
-                        && own.by_hand
-                    {
-                        own.by_hand = false;
-                        own.rule_paused = false;
-                        own.still_paused = false;
-                        own.in_doubt = false;
-                        own.list_confirmed = false;
-                        own.rule_keys.clear();
-                        own.pause_attempts = 0;
-                        own.release_attempts = 0;
-                        own.next_retry_ms = None;
-                        own.last_error = None;
-                        own.notified_pause_stopped = false;
-                        own.notified_release_stuck = false;
-                        if !held.is_empty() {
-                            note_pause(
-                                &mut dish.pauses,
-                                DevicePause {
-                                    client_key: ck.clone(),
-                                    state: PauseState::None,
-                                    checked_ms: Some(now_ms),
-                                    attempted: None,
-                                    error: None,
-                                    confirmed_ms: None,
-                                    overridden: Some(true),
-                                },
-                            );
-                        } else {
-                            dish.pauses.shift_remove(ck);
-                        }
+                    } else {
+                        dish.pauses.shift_remove(ck);
                     }
                 }
             }
+        }
 
-            clear_settled_overrides(&mut dish.pauses, &dish.rules);
+        clear_settled_overrides(&mut dish.pauses, &dish.rules);
 
-            let mut notices: Vec<(String, String, String)> = Vec::new();
-            for tr in &transitions {
-                if tr.kind != MeterEvent::Reached || !enabled_keys.contains(&tr.rule.key()) {
-                    continue;
-                }
-                let label = dish
-                    .meta
-                    .get(&tr.rule.key())
-                    .map(|m| m.label.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&tr.client_key);
-                let title = if tr.rule.auto_pause {
-                    format!("{label} reached its limit")
-                } else {
-                    format!("{label} reached its limit (notify only)")
-                };
-                let body = if tr.rule.allocation_bytes > 0.0 {
-                    format!(
-                        "Used {} of {}.",
-                        format_allowance(tr.usage_bytes),
-                        format_allowance(tr.rule.allocation_bytes)
-                    )
-                } else if let Some(cd) = tr.rule.countdown_ms {
-                    countdown_explanation(cd)
-                } else {
-                    "Rule triggered.".to_owned()
-                };
-                let key = format!("rule-reached-{dish_id}-{}-{:.0}", tr.rule.key(), tr.at_ms);
-                notices.push((key, title, body));
+        let mut notices: Vec<(String, String, String)> = Vec::new();
+        for tr in &transitions {
+            if tr.kind != MeterEvent::Reached || !enabled_keys.contains(&tr.rule.key()) {
+                continue;
             }
+            let label = dish
+                .meta
+                .get(&tr.rule.key())
+                .map(|m| m.label.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&tr.client_key);
+            let title = if tr.rule.auto_pause {
+                format!("{label} reached its limit")
+            } else {
+                format!("{label} reached its limit (notify only)")
+            };
+            let body = if tr.rule.allocation_bytes > 0.0 {
+                format!(
+                    "Used {} of {}.",
+                    format_allowance(tr.usage_bytes),
+                    format_allowance(tr.rule.allocation_bytes)
+                )
+            } else if let Some(cd) = tr.rule.countdown_ms {
+                countdown_explanation(cd)
+            } else {
+                "Rule triggered.".to_owned()
+            };
+            let key = format!("rule-reached-{dish_id}-{}-{:.0}", tr.rule.key(), tr.at_ms);
+            notices.push((key, title, body));
+        }
 
-            let mut candidate_keys: HashSet<String> = dish
+        let mut candidate_keys: HashSet<String> = dish
+            .rules
+            .iter()
+            .filter(|r| enabled_keys.contains(&r.key()))
+            .map(|r| r.client_key.clone())
+            .collect();
+        candidate_keys.extend(dish.ownership.keys().cloned());
+
+        let mut to_pause: Vec<(String, Vec<String>)> = Vec::new();
+        let mut to_release: Vec<String> = Vec::new();
+        let mut to_reconcile: Vec<String> = Vec::new();
+
+        for ck in candidate_keys {
+            let holding = holding_rule_keys(&dish.rules, &dish.meta, &ck);
+            let overridden = dish
+                .pauses
+                .get(&ck)
+                .is_some_and(|p| p.overridden == Some(true));
+            let own = dish
+                .ownership
+                .entry(ck.clone())
+                .or_insert_with(|| PauseOwnership {
+                    client_key: ck.clone(),
+                    ..Default::default()
+                });
+
+            if let Some(meta) = dish
                 .rules
                 .iter()
-                .filter(|r| enabled_keys.contains(&r.key()))
-                .map(|r| r.client_key.clone())
-                .collect();
-            candidate_keys.extend(dish.ownership.keys().cloned());
-
-            let mut to_pause: Vec<(String, Vec<String>)> = Vec::new();
-            let mut to_release: Vec<String> = Vec::new();
-            let mut to_reconcile: Vec<String> = Vec::new();
-
-            for ck in candidate_keys {
-                let holding = holding_rule_keys(&dish.rules, &dish.meta, &ck);
-                let overridden = dish
-                    .pauses
-                    .get(&ck)
-                    .is_some_and(|p| p.overridden == Some(true));
-                let own = dish
-                    .ownership
-                    .entry(ck.clone())
-                    .or_insert_with(|| PauseOwnership {
-                        client_key: ck.clone(),
-                        ..Default::default()
-                    });
-
-                if let Some(meta) = dish
-                    .rules
-                    .iter()
-                    .filter(|r| r.client_key == ck)
-                    .find_map(|r| dish.meta.get(&r.key()))
-                {
-                    if own.label.is_empty() && !meta.label.is_empty() {
-                        own.label = meta.label.clone();
-                    }
-                    if own.client_id.is_none() {
-                        own.client_id = meta.client_id;
-                    }
-                    if own.mac_address.is_none() {
-                        own.mac_address = meta.mac_address.clone();
-                    }
+                .filter(|r| r.client_key == ck)
+                .find_map(|r| dish.meta.get(&r.key()))
+            {
+                if own.label.is_empty() && !meta.label.is_empty() {
+                    own.label = meta.label.clone();
                 }
-
-                // Item 4 & 6: crash recovery. Only reconcile on the 5-minute read or when retry is due
-                // (never every 15 seconds while the router is not answering).
-                if own.in_doubt {
-                    let due = fresh_clients.is_some()
-                        || sleep_jumped
-                        || own.next_retry_ms.is_some_and(|t| now_ms >= t);
-                    if due {
-                        to_reconcile.push(ck.clone());
-                    }
-                    continue;
+                if own.client_id.is_none() {
+                    own.client_id = meta.client_id;
                 }
-
-                if own.by_hand {
-                    continue;
-                }
-
-                let retry_ready = sleep_jumped || own.next_retry_ms.is_none_or(|t| now_ms >= t);
-
-                if !holding.is_empty() && !overridden {
-                    if own.rule_paused {
-                        own.rule_keys = holding;
-                        own.waiting_reconnect = false;
-                        continue;
-                    }
-                    if own.pause_stopped() {
-                        continue;
-                    }
-                    if retry_ready {
-                        to_pause.push((ck.clone(), holding));
-                    }
-                } else if holding.is_empty() && (own.rule_paused || own.still_paused) {
-                    if retry_ready {
-                        to_release.push(ck.clone());
-                    }
-                } else if holding.is_empty() {
-                    own.rule_keys.clear();
-                    own.waiting_reconnect = false;
-                    own.pause_attempts = 0;
-                    own.notified_pause_stopped = false;
+                if own.mac_address.is_none() {
+                    own.mac_address = meta.mac_address.clone();
                 }
             }
 
-            let live_snapshot = fresh_clients
-                .map(<[Value]>::to_vec)
-                .unwrap_or_else(|| dish.last_clients.clone());
-            (to_reconcile, to_pause, to_release, live_snapshot, notices)
-        })
-        .unwrap_or_default();
+            // Item 4 & 6: crash recovery. Only reconcile on the 5-minute read or when retry is due
+            // (never every 15 seconds while the router is not answering).
+            if own.in_doubt {
+                let due = fresh_clients.is_some()
+                    || sleep_jumped
+                    || own.next_retry_ms.is_some_and(|t| now_ms >= t);
+                if due {
+                    to_reconcile.push(ck.clone());
+                }
+                continue;
+            }
+
+            if own.by_hand {
+                continue;
+            }
+
+            let retry_ready = sleep_jumped || own.next_retry_ms.is_none_or(|t| now_ms >= t);
+
+            if !holding.is_empty() && !overridden {
+                if own.rule_paused {
+                    own.rule_keys = holding;
+                    own.waiting_reconnect = false;
+                    continue;
+                }
+                if own.pause_stopped() {
+                    continue;
+                }
+                if retry_ready {
+                    to_pause.push((ck.clone(), holding));
+                }
+            } else if holding.is_empty() && (own.rule_paused || own.still_paused) {
+                if retry_ready {
+                    to_release.push(ck.clone());
+                }
+            } else if holding.is_empty() {
+                own.rule_keys.clear();
+                own.waiting_reconnect = false;
+                own.pause_attempts = 0;
+                own.notified_pause_stopped = false;
+            }
+        }
+
+        let live_snapshot = fresh_clients
+            .map(<[Value]>::to_vec)
+            .unwrap_or_else(|| dish.last_clients.clone());
+        (
+            to_reconcile,
+            to_pause,
+            to_release,
+            live_snapshot,
+            notices,
+            unpaused_by_hand_cids,
+        )
+    })
+    .unwrap_or_default();
 
     for (key, title, body) in reached_notices {
         if let Some(store) = store
@@ -1449,6 +1466,9 @@ pub fn evaluate_and_apply_dish(
     }
 
     let mut saved_configs = SavedRouterConfigs::load(Some(folder.to_path_buf()));
+    for cid in unpaused_by_hand_cids {
+        saved_configs.remove_uplook_pause(router_id, cid);
+    }
 
     // 1. Crash recovery (`in_doubt` entries): read real router config first.
     // Item 3: if target entry is absent AND the list is missing/empty/shortened, treat state as UNKNOWN.
@@ -1464,6 +1484,13 @@ pub fn evaluate_and_apply_dish(
                     &saved_configs,
                     router_id,
                 );
+                let empty_uplook_only = saved_configs.empty_means_only_uplook_unpaused(
+                    router_id,
+                    &cfg,
+                    &entries,
+                    &live_clients_snapshot,
+                );
+                let mut cleared_uplook_cids: Vec<u64> = Vec::new();
                 let mut notify_stuck: Vec<String> = Vec::new();
                 let _ = update_rules(folder, |f| {
                     let Some(d) = f.dishes.get_mut(dish_id) else {
@@ -1509,39 +1536,73 @@ pub fn evaluate_and_apply_dish(
                                     own.next_retry_ms = None;
                                     d.pauses.shift_remove(ck);
                                 }
-                                None if complete => {
-                                    own.in_doubt = false;
-                                    own.rule_paused = false;
-                                    own.still_paused = false;
-                                    own.list_confirmed = false;
-                                    own.rule_keys.clear();
-                                    own.next_retry_ms = None;
-                                    d.pauses.shift_remove(ck);
+                                None if complete || empty_uplook_only => {
+                                    let held = holding_rule_keys(&d.rules, &d.meta, ck);
+                                    if empty_uplook_only && let Some(cid) = cid {
+                                        cleared_uplook_cids.push(cid);
+                                    }
+                                    if let Some(own) = d.ownership.get_mut(ck) {
+                                        own.in_doubt = false;
+                                        own.rule_paused = false;
+                                        own.still_paused = false;
+                                        own.list_confirmed = false;
+                                        own.rule_keys.clear();
+                                        own.pause_attempts = 0;
+                                        own.release_attempts = 0;
+                                        own.next_retry_ms = None;
+                                        own.last_error = None;
+                                        own.notified_pause_stopped = false;
+                                        own.notified_release_stuck = false;
+                                    }
+                                    if empty_uplook_only && !held.is_empty() {
+                                        note_pause(
+                                            &mut d.pauses,
+                                            DevicePause {
+                                                client_key: ck.clone(),
+                                                state: PauseState::None,
+                                                checked_ms: Some(now_ms),
+                                                attempted: None,
+                                                error: None,
+                                                confirmed_ms: None,
+                                                overridden: Some(true),
+                                            },
+                                        );
+                                    } else {
+                                        d.pauses.shift_remove(ck);
+                                    }
                                 }
                                 None => {
                                     // Item 3: missing/empty/shortened list -> UNKNOWN, NOT "released"!
-                                    own.still_paused = true;
-                                    own.release_attempts = own.release_attempts.saturating_add(1);
-                                    own.last_attempt_ms = Some(now_ms);
-                                    own.next_retry_ms =
-                                        Some(next_release_retry_ms(now_ms, own.release_attempts));
-                                    own.last_error = Some(
-                                        "Router's device list was incomplete, so Uplook couldn't confirm whether this device is still paused."
-                                            .into(),
-                                    );
-                                    if !own.notified_release_stuck {
-                                        own.notified_release_stuck = true;
-                                        notify_stuck.push(if own.label.is_empty() {
-                                            ck.clone()
-                                        } else {
-                                            own.label.clone()
-                                        });
+                                    if let Some(own) = d.ownership.get_mut(ck) {
+                                        own.still_paused = true;
+                                        own.release_attempts =
+                                            own.release_attempts.saturating_add(1);
+                                        own.last_attempt_ms = Some(now_ms);
+                                        own.next_retry_ms = Some(next_release_retry_ms(
+                                            now_ms,
+                                            own.release_attempts,
+                                        ));
+                                        own.last_error = Some(
+                                            "Router's device list was incomplete, so Uplook couldn't confirm whether this device is still paused."
+                                                .into(),
+                                        );
+                                        if !own.notified_release_stuck {
+                                            own.notified_release_stuck = true;
+                                            notify_stuck.push(if own.label.is_empty() {
+                                                ck.clone()
+                                            } else {
+                                                own.label.clone()
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 });
+                for cid in cleared_uplook_cids {
+                    saved_configs.remove_uplook_pause(router_id, cid);
+                }
                 for lbl in notify_stuck {
                     notify::rule_notice(
                         &format!("{lbl} may still be paused"),
@@ -1940,6 +2001,12 @@ pub fn evaluate_and_apply_dish(
             &saved_configs,
             router_id,
         );
+        let empty_uplook_only = saved_configs.empty_means_only_uplook_unpaused(
+            router_id,
+            &before,
+            &entries,
+            &live_clients_snapshot,
+        );
         let entry = entries
             .iter()
             .find(|e| e["clientId"].as_u64() == Some(client_id));
@@ -1965,22 +2032,44 @@ pub fn evaluate_and_apply_dish(
                 });
                 continue;
             }
-            None if complete => {
-                // Complete list without an entry for this device -> genuinely unblocked!
+            None if complete || empty_uplook_only => {
+                // Complete list (or confirmed-empty list where only Uplook's own pause existed)
+                // without an entry for this device -> genuinely unblocked!
+                if empty_uplook_only {
+                    saved_configs.remove_uplook_pause(router_id, client_id);
+                }
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(dish_id) {
+                        let held = holding_rule_keys(&d.rules, &d.meta, &ck);
                         if let Some(o) = d.ownership.get_mut(&ck) {
                             o.rule_paused = false;
                             o.still_paused = false;
                             o.in_doubt = false;
                             o.list_confirmed = false;
                             o.rule_keys.clear();
+                            o.pause_attempts = 0;
                             o.release_attempts = 0;
                             o.next_retry_ms = None;
                             o.last_error = None;
+                            o.notified_pause_stopped = false;
                             o.notified_release_stuck = false;
                         }
-                        d.pauses.shift_remove(&ck);
+                        if empty_uplook_only && !held.is_empty() {
+                            note_pause(
+                                &mut d.pauses,
+                                DevicePause {
+                                    client_key: ck.clone(),
+                                    state: PauseState::None,
+                                    checked_ms: Some(now_ms),
+                                    attempted: None,
+                                    error: None,
+                                    confirmed_ms: None,
+                                    overridden: Some(true),
+                                },
+                            );
+                        } else {
+                            d.pauses.shift_remove(&ck);
+                        }
                     }
                 });
                 continue;

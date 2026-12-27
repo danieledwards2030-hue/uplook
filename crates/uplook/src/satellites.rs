@@ -428,11 +428,11 @@ fn fetch_celestrak_csv() -> Result<String, (FailureKind, String)> {
         // CelesTrak policy requires stopping immediately on any non-200 response.
         let msg = if status == 403 || status == 429 {
             format!(
-                "CelesTrak isn't allowing downloads right now (HTTP {status}). Uplook stopped asking and kept the saved copy."
+                "CelesTrak isn't allowing downloads right now (HTTP {status}). Uplook stopped asking."
             )
         } else {
             format!(
-                "CelesTrak couldn't send satellite data right now (HTTP {status}). Uplook stopped asking and kept the saved copy."
+                "CelesTrak couldn't send satellite data right now (HTTP {status}). Uplook stopped asking."
             )
         };
         return Err((FailureKind::Refused, msg));
@@ -440,13 +440,13 @@ fn fetch_celestrak_csv() -> Result<String, (FailureKind, String)> {
     let body = resp.body_mut().read_to_string().map_err(|_| {
         (
             FailureKind::Connection,
-            "Couldn't read CelesTrak's reply. Kept the saved copy.".to_owned(),
+            "Couldn't read CelesTrak's reply.".to_owned(),
         )
     })?;
     if !body.contains("NORAD_CAT_ID") {
         return Err((
             FailureKind::Refused,
-            "CelesTrak's reply did not look like satellite data. Kept the saved copy.".to_owned(),
+            "CelesTrak's reply did not look like satellite data.".to_owned(),
         ));
     }
     Ok(body)
@@ -502,11 +502,12 @@ fn load_catalog(
     if let Some((fail_ms, kind, msg)) = active_fail {
         let wait_ms = failure_backoff_ms(kind);
         if (now_ms - fail_ms) < wait_ms && (now_ms - fail_ms) >= 0.0 {
-            let note = msg.unwrap_or_else(|| {
+            let base = msg.unwrap_or_else(|| {
                 "CelesTrak was unavailable recently; Uplook is waiting before trying again."
                     .to_owned()
             });
             if let Some((csv, meta)) = cached {
+                let note = format!("{base} Kept the saved copy.");
                 let sats = parse_gp_csv(&csv);
                 let epoch_ms = median_epoch_ms(&sats);
                 return LoadedCatalog {
@@ -522,7 +523,7 @@ fn load_catalog(
                 fetched_ms: None,
                 epoch_ms: None,
                 is_demo: false,
-                fetch_error: Some(note),
+                fetch_error: Some(base),
             };
         }
     }
@@ -553,6 +554,7 @@ fn load_catalog(
                 save_meta(dir, &meta);
             }
             if let Some((csv, meta)) = cached {
+                let note = format!("{err} Kept the saved copy.");
                 let sats = parse_gp_csv(&csv);
                 let epoch_ms = median_epoch_ms(&sats);
                 return LoadedCatalog {
@@ -560,7 +562,7 @@ fn load_catalog(
                     fetched_ms: meta.fetched_ms,
                     epoch_ms,
                     is_demo: false,
-                    fetch_error: Some(err),
+                    fetch_error: Some(note),
                 };
             }
             LoadedCatalog {

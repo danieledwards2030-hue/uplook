@@ -312,6 +312,48 @@ impl SavedRouterConfigs {
         }
     }
 
+    /// Returns true when the router was confirmed to have no external device settings,
+    /// `wifiGetConfig` succeeded with its non-list fields present, `clientConfigs` is
+    /// absent or empty, nothing besides Uplook's own pause(s) is expected from the saved
+    /// list, and the live client list doesn't show the device(s) as blocked or customized.
+    pub fn empty_means_only_uplook_unpaused(
+        &self,
+        router_id: &str,
+        config: &Value,
+        entries: &[Value],
+        live_clients: &[Value],
+    ) -> bool {
+        if !self.is_empty_confirmed(router_id) || !entries.is_empty() {
+            return false;
+        }
+        if !router_config_is_complete(config) || !rest_of_config_present(config) {
+            return false;
+        }
+        let Some(uplook_cids) = self.empty_ok.only_uplook_pauses.get(router_id) else {
+            return false;
+        };
+        if uplook_cids.is_empty() {
+            return false;
+        }
+        let previous = self.get(router_id);
+        if !previous
+            .iter()
+            .filter(|e| entry_has_settings(e))
+            .all(|e| is_only_uplook_pause_entry(e, uplook_cids))
+        {
+            return false;
+        }
+        !live_clients.iter().any(|c| {
+            c["blocked"] == true
+                || c["givenName"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || c["weeklyBlockSchedules"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+        })
+    }
+
     /// Update stored entries for `router_id`.
     /// Refuses empty lists and refuses replacing a stored list with one missing any
     /// previously saved device that has a custom name or schedule unless `allow_shorter`
