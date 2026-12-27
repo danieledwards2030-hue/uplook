@@ -1070,14 +1070,6 @@ impl Network {
                     );
                     ui.add_space(8.0);
                     ui.label(RichText::new(&mc.message).color(TEXT).size(13.0));
-                    if !mc.missing.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("Missing: {}", mc.missing.join(", ")))
-                                .color(MUTED)
-                                .size(12.0),
-                        );
-                    }
                     ui.add_space(8.0);
                     let advice = if mc.missing.is_empty() {
                         "If you have never saved device names or schedules on this router, it is safe to continue. Otherwise cancel and refresh Network first."

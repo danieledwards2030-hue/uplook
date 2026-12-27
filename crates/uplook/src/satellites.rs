@@ -689,7 +689,7 @@ impl Default for SatellitesView {
             blend: 0.0,
             blend_target: 0.0,
             dome_yaw: 0.4,
-            dome_pitch: 0.92,
+            dome_pitch: 0.48,
             globe_yaw: -2.14,
             globe_pitch: 0.55,
             globe_initialized_for: None,
@@ -1078,9 +1078,9 @@ impl SatellitesView {
             let x1 = east * cy - (-north) * sy;
             let z1 = east * sy + (-north) * cy;
             let y1 = up;
-            // Tilt camera (pitch)
-            let y2 = y1 * sp - z1 * cp;
-            let z2 = y1 * cp + z1 * sp;
+            // Tilt camera above the horizon by `dome_pitch`.
+            let y2 = y1 * cp - z1 * sp;
+            let z2 = y1 * sp + z1 * cp;
             let depth = z2 + 3.2;
             if depth <= 0.2 {
                 return None;
@@ -1338,8 +1338,8 @@ impl SatellitesView {
                 );
                 painter.circle_filled(pos, 3.6, AMBER.gamma_multiply(alpha));
                 painter.text(
-                    pos + vec2(0.0, -12.0),
-                    Align2::CENTER_BOTTOM,
+                    pos + vec2(0.0, 12.0),
+                    Align2::CENTER_TOP,
                     "Dish (approx.)",
                     FontId::proportional(11.0),
                     AMBER.gamma_multiply(alpha),
@@ -1428,62 +1428,64 @@ fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> b
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&sat.name).strong().color(TEXT).size(14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if text_button(ui, "Close").clicked() {
-                        close = true;
-                    }
-                });
-            });
-            ui.label(
-                RichText::new(format!("Catalog #{}", sat.norad_id))
-                    .color(MUTED)
-                    .size(11.5),
-            );
-            if sat.is_estimate {
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(GOOD.gamma_multiply(0.14))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Estimate — likely connected. Starlink doesn't report the real satellite.")
-                                .color(GOOD)
-                                .size(11.5),
-                        );
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&sat.name).strong().color(TEXT).size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if text_button(ui, "Close").clicked() {
+                            close = true;
+                        }
                     });
-            }
-            ui.add_space(10.0);
-            crate::look::fact(ui, "Height", &format!("{:.0} km", sat.alt_km), TEXT);
-            crate::look::fact(ui, "Speed", &format!("{:.2} km/s", sat.speed_kms), TEXT);
-            if has_observer {
-                crate::look::fact(
-                    ui,
-                    "Direction",
-                    &format!(
-                        "{} ({:.0}° · {:.0}° up)",
-                        compass_dir(sat.azimuth_deg),
-                        sat.azimuth_deg,
-                        sat.elevation_deg
-                    ),
-                    TEXT,
+                });
+                ui.label(
+                    RichText::new(format!("Catalog #{}", sat.norad_id))
+                        .color(MUTED)
+                        .size(11.5),
                 );
-                crate::look::fact(
-                    ui,
-                    "Distance",
-                    &format!("{:.0} km", sat.distance_km),
-                    TEXT,
-                );
-            } else {
-                crate::look::fact(
-                    ui,
-                    "Over Earth",
-                    &format!("{:.1}°, {:.1}°", sat.lat_deg, sat.lon_deg),
-                    TEXT,
-                );
-            }
+                if sat.is_estimate {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(GOOD.gamma_multiply(0.14))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Estimate — likely connected. Starlink doesn't report the real satellite.")
+                                    .color(GOOD)
+                                    .size(11.5),
+                            );
+                        });
+                }
+                ui.add_space(10.0);
+                crate::look::fact(ui, "Height", &format!("{:.0} km", sat.alt_km), TEXT);
+                crate::look::fact(ui, "Speed", &format!("{:.2} km/s", sat.speed_kms), TEXT);
+                if has_observer {
+                    crate::look::fact(
+                        ui,
+                        "Direction",
+                        &format!(
+                            "{} ({:.0}° · {:.0}° up)",
+                            compass_dir(sat.azimuth_deg),
+                            sat.azimuth_deg,
+                            sat.elevation_deg
+                        ),
+                        TEXT,
+                    );
+                    crate::look::fact(
+                        ui,
+                        "Distance",
+                        &format!("{:.0} km", sat.distance_km),
+                        TEXT,
+                    );
+                } else {
+                    crate::look::fact(
+                        ui,
+                        "Over Earth",
+                        &format!("{:.1}°, {:.1}°", sat.lat_deg, sat.lon_deg),
+                        TEXT,
+                    );
+                }
+            });
         });
     close
 }
