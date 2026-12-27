@@ -16,6 +16,8 @@ pub struct DishLocationContext<'a> {
     pub dish_name: &'a str,
     pub h3_cell_id: Option<&'a Value>,
     pub plan: Option<&'a uplook_cloud::ServiceLine>,
+    /// When the dish's own readings arrived, and whether the last try to renew them failed.
+    pub read: Option<(Option<f64>, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,7 +67,7 @@ pub fn show(
             |ui| {
                 status_text(ui, badge_color, badge_text);
             },
-            |ui| aim(ui, &aim_data, status, badge_color, verdict),
+            |ui| aim(ui, &aim_data, status, badge_color, verdict, loc_ctx.read),
         );
         ui.add_space(12.0);
         card_header(
@@ -131,8 +133,37 @@ pub fn show(
     action
 }
 
-fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdict: &str) {
+fn aim(
+    ui: &mut egui::Ui,
+    aim: &Alignment,
+    status: &Value,
+    color: Color32,
+    verdict: &str,
+    read: Option<(Option<f64>, bool)>,
+) {
     ui.label(RichText::new(verdict).color(MUTED).size(13.0));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        line_key(ui, color, false, "Your dish now");
+        ui.add_space(12.0);
+        line_key(ui, PRIMARY, true, "Starlink's ideal aim");
+    });
+    if let Some((Some(at), failed)) = read {
+        let age = crate::look::time_since(at);
+        let (text, color) = if failed {
+            (
+                format!("Couldn't get a new reading. This one is from {age}."),
+                AMBER,
+            )
+        } else {
+            (
+                format!("Your dish reported this {age}. Uplook checks every minute."),
+                MUTED,
+            )
+        };
+        ui.label(RichText::new(text).color(color).size(12.0));
+    }
     ui.add_space(10.0);
     ui.columns(3, |columns| {
         rotation_dial(&mut columns[0], aim, color);
@@ -187,6 +218,20 @@ fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdi
             fact(ui, "Sure to within", &format!("{unsure:.1}°"), TEXT);
         }
     });
+}
+
+/// What a line on the dials stands for.
+fn line_key(ui: &mut egui::Ui, color: Color32, is_dashed: bool, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 14.0), Sense::hover());
+    if is_dashed {
+        dashed(ui, rect.left_center(), rect.right_center());
+    } else {
+        ui.painter().line_segment(
+            [rect.left_center(), rect.right_center()],
+            Stroke::new(2.8, color),
+        );
+    }
+    ui.label(RichText::new(text).color(TEXT).size(12.5));
 }
 
 fn dashed(ui: &egui::Ui, from: Pos2, to: Pos2) {
@@ -270,7 +315,10 @@ fn rotation_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
     caption(
         ui,
         egui::pos2(center.x, rect.bottom() - 8.0),
-        format!("Facing {heading:.0}°"),
+        format!(
+            "Facing {heading:.0}° · ideal {:.0}°",
+            aim.desired_azimuth_deg.rem_euclid(360.0)
+        ),
     );
 }
 
@@ -348,7 +396,10 @@ fn tilt_dial(ui: &mut egui::Ui, aim: &Alignment, color: Color32) {
     caption(
         ui,
         egui::pos2(rect.center().x, rect.bottom() - 8.0),
-        format!("Aimed {:.0}° above the horizon", aim.elevation_deg),
+        match aim.desired_elevation_deg {
+            Some(ideal) => format!("Tilted {:.0}° up · ideal {ideal:.0}°", aim.elevation_deg),
+            None => format!("Tilted {:.0}° up", aim.elevation_deg),
+        },
     );
 }
 

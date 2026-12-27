@@ -878,7 +878,12 @@ impl App {
                 } else {
                     (None, "Sample dish".to_owned(), None, None)
                 };
+                let read = self.account.as_ref().map(|account| {
+                    let ov = account.overview();
+                    (ov.status_ms, ov.status_failed)
+                });
                 let loc_ctx = dish::DishLocationContext {
+                    read,
                     dish_id: dish_id.as_deref(),
                     dish_name: &dish_name,
                     h3_cell_id: h3_cell_id.as_ref(),
