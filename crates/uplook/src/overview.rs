@@ -73,6 +73,7 @@ pub enum HomeAction {
     OpenDish,
     OpenPlan,
     OpenSpeedTest,
+    OpenSatellites,
 }
 
 pub struct HomeContext<'a> {
@@ -256,7 +257,7 @@ impl Overview {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         ui.columns(2, |columns| {
                             self.show_telemetry_card(&mut columns[0], shown, panel_height, stale);
-                            self.show_sky_card(
+                            if self.show_sky_card(
                                 &mut columns[1],
                                 shown,
                                 sky,
@@ -264,13 +265,15 @@ impl Overview {
                                 stale,
                                 info.loaded_ms,
                                 info.login_expired,
-                            );
+                            ) {
+                                action = HomeAction::OpenSatellites;
+                            }
                         });
                     });
                 } else {
                     self.show_telemetry_card(ui, shown, 360.0, stale);
                     ui.add_space(12.0);
-                    self.show_sky_card(
+                    if self.show_sky_card(
                         ui,
                         shown,
                         sky,
@@ -278,7 +281,9 @@ impl Overview {
                         stale,
                         info.loaded_ms,
                         info.login_expired,
-                    );
+                    ) {
+                        action = HomeAction::OpenSatellites;
+                    }
                 }
             });
 
@@ -354,9 +359,10 @@ impl Overview {
         dimmed: bool,
         loaded_ms: Option<f64>,
         login_expired: bool,
-    ) {
+    ) -> bool {
         let can_reset = sky.as_ref().is_ok_and(Sky::is_moved);
         let mut reset = false;
+        let mut open_satellites = false;
         ui.allocate_ui(egui::vec2(ui.available_width(), panel_height), |ui| {
             card_header(
                 ui,
@@ -376,6 +382,9 @@ impl Overview {
                     }
                     if can_reset && text_button(ui, "Reset view").clicked() {
                         reset = true;
+                    }
+                    if outlined_button(ui, "Satellites").clicked() {
+                        open_satellites = true;
                     }
                 },
                 |ui| {
@@ -420,6 +429,7 @@ impl Overview {
         if reset && let Ok(sky) = sky {
             sky.reset_view();
         }
+        open_satellites
     }
 
     fn time_lapse(&mut self, ui: &mut egui::Ui, skies: &[SkySnapshot]) {

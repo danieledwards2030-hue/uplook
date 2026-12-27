@@ -268,6 +268,16 @@ impl LocationPanel {
             .map(|c| (c.lat, c.lon))
     }
 
+    pub fn resolve(
+        &self,
+        dish_id: Option<&str>,
+        h3_value: Option<&Value>,
+        plan: Option<&ServiceLine>,
+    ) -> Option<DishLocation> {
+        let manual = dish_id.and_then(|id| self.manual_for(id));
+        resolve_dish_location(manual, h3_value, plan)
+    }
+
     fn sync_dish(&mut self, dish_id: Option<&str>) {
         let next = dish_id.map(str::to_owned);
         if next != self.active_dish {

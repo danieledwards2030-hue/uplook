@@ -1,0 +1,1489 @@
+//! Satellites full view (opened from Home's Sky view — not a top-level tab).
+//!
+//! - Uses OMM/GP CSV from CelesTrak (supports 6-digit NORAD catalog numbers past 99999).
+//! - Fetches at most once every 6 hours, ONLY while this view is open, cached on disk.
+//! - Stops immediately on any non-200 HTTP response (zero retry loops) and uses the cached copy.
+//! - Never sends the user's location or login to CelesTrak. Never runs in `uplook-recorder`.
+//! - Computes SGP4 positions on a background thread and pauses immediately when hidden.
+//! - Demo mode uses the bundled sample CSV (`assets/starlink-sample.csv`) and contacts nothing.
+//! - Smoothly zooms between the Overhead dome (with obstruction map) and a 3D Globe
+//!   drawn with bundled public-domain Natural Earth 110m coastlines (zero map tiles).
+
+use crate::location::DishLocation;
+use crate::look::{
+    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, SURFACE, SURFACE_ALT, TEXT,
+    outlined_button, text_button,
+};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, RichText, Sense, Stroke, vec2,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sgp4::{Classification, Constants, Elements};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, LazyLock};
+use std::thread;
+use std::time::{Duration, Instant};
+use uplook_cloud::write_private_json;
+
+const CELESTRAK_URL: &str = "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=csv";
+const USER_AGENT: &str = "Uplook/0.1.0 (https://etherealpulse.net/uplook)";
+const CACHE_CSV_FILE: &str = "satellites-starlink.csv";
+const CACHE_META_FILE: &str = "satellites-meta.json";
+/// Download at most once every 6 hours (CelesTrak updates ~every 2 hours).
+const CACHE_TTL_MS: f64 = 6.0 * 3600.0 * 1000.0;
+/// Earth equatorial radius (km) & WGS84 flattening.
+const WGS84_A_KM: f64 = 6378.137;
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+const GLOBE_SAT_SCALE: f32 = 1.0 / 6371.0;
+
+/// Public-domain Natural Earth 110m coastlines (134 polylines, zero map tile requests).
+static COASTLINES: LazyLock<Vec<Vec<[f32; 3]>>> = LazyLock::new(|| {
+    let raw: Vec<Vec<[f64; 2]>> =
+        serde_json::from_str(include_str!("../../../assets/coastlines.json"))
+            .expect("bundled coastlines.json is valid");
+    raw.into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|[lon_deg, lat_deg]| latlon_to_unit_ecef(lat_deg, lon_deg))
+                .collect()
+        })
+        .collect()
+});
+
+/// Bundled sample GP CSV for Demo mode (contacts nothing).
+const DEMO_CSV: &str = include_str!("../../../assets/starlink-sample.csv");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CacheMeta {
+    fetched_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SatPoint {
+    pub norad_id: u64,
+    pub name: String,
+    /// ECEF unit direction vector (X toward 0°E, Y toward 90°E, Z toward North Pole).
+    pub ecef_unit: [f32; 3],
+    pub alt_km: f32,
+    pub speed_kms: f32,
+    pub lat_deg: f32,
+    pub lon_deg: f32,
+    /// Topocentric coordinates relative to observer (valid when observer is known).
+    pub distance_km: f32,
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub is_estimate: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub satellites: Vec<SatPoint>,
+    pub total_count: usize,
+    pub above_horizon: usize,
+    pub fetched_ms: Option<f64>,
+    pub epoch_ms: Option<f64>,
+    pub is_demo: bool,
+    pub fetch_error: Option<String>,
+}
+
+enum WorkerCmd {
+    SetActive(bool),
+    SetObserver {
+        loc: Option<(f64, f64)>,
+        boresight: Option<(f64, f64)>,
+    },
+    LoadSource {
+        demo: bool,
+        cache_folder: Option<PathBuf>,
+    },
+    Stop,
+}
+
+struct PreparedSat {
+    norad_id: u64,
+    name: String,
+    elements: Elements,
+    constants: Constants,
+}
+
+struct LoadedCatalog {
+    sats: Vec<PreparedSat>,
+    fetched_ms: Option<f64>,
+    epoch_ms: Option<f64>,
+    is_demo: bool,
+    fetch_error: Option<String>,
+}
+
+/// Convert geodetic `(lat_deg, lon_deg)` to right-handed ECEF unit vector.
+fn latlon_to_unit_ecef(lat_deg: f64, lon_deg: f64) -> [f32; 3] {
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let (slat, clat) = lat.sin_cos();
+    let (slon, clon) = lon.sin_cos();
+    [(clat * clon) as f32, (clat * slon) as f32, slat as f32]
+}
+
+fn observer_ecef(lat_deg: f64, lon_deg: f64) -> [f64; 3] {
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let (slat, clat) = lat.sin_cos();
+    let (slon, clon) = lon.sin_cos();
+    let n = WGS84_A_KM / (1.0 - WGS84_E2 * slat * slat).sqrt();
+    [
+        n * clat * clon,
+        n * clat * slon,
+        n * (1.0 - WGS84_E2) * slat,
+    ]
+}
+
+/// Greenwich Mean Sidereal Time (radians) for a UTC timestamp.
+fn gmst_radians(now: DateTime<Utc>) -> f64 {
+    let unix_s = now.timestamp() as f64 + now.timestamp_subsec_nanos() as f64 * 1e-9;
+    let jd = unix_s / 86_400.0 + 2_440_587.5;
+    let d = jd - 2_451_545.0;
+    let gmst_deg = (280.460_618_37 + 360.985_647_366_29 * d).rem_euclid(360.0);
+    gmst_deg.to_radians()
+}
+
+/// Parse CelesTrak OMM/GP CSV (supports 6-digit and larger `NORAD_CAT_ID`s).
+fn parse_gp_csv(text: &str) -> Vec<PreparedSat> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return Vec::new();
+    };
+    let cols: HashMap<&str, usize> = split_csv_line(header_line)
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name.trim(), i))
+        .collect();
+
+    let need = |key: &str| cols.get(key).copied();
+    let (
+        Some(i_name),
+        Some(i_id),
+        Some(i_epoch),
+        Some(i_mm),
+        Some(i_ecc),
+        Some(i_inc),
+        Some(i_raan),
+        Some(i_argp),
+        Some(i_ma),
+        Some(i_norad),
+    ) = (
+        need("OBJECT_NAME"),
+        need("OBJECT_ID"),
+        need("EPOCH"),
+        need("MEAN_MOTION"),
+        need("ECCENTRICITY"),
+        need("INCLINATION"),
+        need("RA_OF_ASC_NODE"),
+        need("ARG_OF_PERICENTER"),
+        need("MEAN_ANOMALY"),
+        need("NORAD_CAT_ID"),
+    )
+    else {
+        return Vec::new();
+    };
+
+    let i_bstar = need("BSTAR");
+    let i_mmdot = need("MEAN_MOTION_DOT");
+    let i_mmddot = need("MEAN_MOTION_DDOT");
+    let i_elset = need("ELEMENT_SET_NO");
+    let i_rev = need("REV_AT_EPOCH");
+    let i_eph = need("EPHEMERIS_TYPE");
+    let i_cls = need("CLASSIFICATION_TYPE");
+
+    let mut out = Vec::new();
+    for line in lines {
+        let fields = split_csv_line(line);
+        let get = |idx: usize| fields.get(idx).copied().map(str::trim);
+        let Some(epoch_s) = get(i_epoch) else {
+            continue;
+        };
+        let Some(datetime) = parse_epoch(epoch_s) else {
+            continue;
+        };
+        let Some(norad_id) = get(i_norad).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let parse_f64 = |idx: usize| get(idx).and_then(|s| s.parse::<f64>().ok());
+        let (
+            Some(mean_motion),
+            Some(eccentricity),
+            Some(inclination),
+            Some(right_ascension),
+            Some(argument_of_perigee),
+            Some(mean_anomaly),
+        ) = (
+            parse_f64(i_mm),
+            parse_f64(i_ecc),
+            parse_f64(i_inc),
+            parse_f64(i_raan),
+            parse_f64(i_argp),
+            parse_f64(i_ma),
+        )
+        else {
+            continue;
+        };
+        let classification = match i_cls.and_then(get) {
+            Some("C") => Classification::Classified,
+            Some("S") => Classification::Secret,
+            _ => Classification::Unclassified,
+        };
+        let name = get(i_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("STARLINK")
+            .to_owned();
+        let elements = Elements {
+            object_name: Some(name.clone()),
+            international_designator: get(i_id).map(str::to_owned),
+            norad_id,
+            classification,
+            datetime,
+            mean_motion_dot: i_mmdot.and_then(parse_f64).unwrap_or(0.0),
+            mean_motion_ddot: i_mmddot.and_then(parse_f64).unwrap_or(0.0),
+            drag_term: i_bstar.and_then(parse_f64).unwrap_or(0.0),
+            element_set_number: i_elset
+                .and_then(get)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0),
+            inclination,
+            right_ascension,
+            eccentricity,
+            argument_of_perigee,
+            mean_anomaly,
+            mean_motion,
+            revolution_number: i_rev
+                .and_then(get)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0),
+            ephemeris_type: i_eph
+                .and_then(get)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(0),
+        };
+        let Ok(constants) = Constants::from_elements(&elements) else {
+            continue;
+        };
+        out.push(PreparedSat {
+            norad_id,
+            name,
+            elements,
+            constants,
+        });
+    }
+    out
+}
+
+fn split_csv_line(line: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                fields.push(line[start..i].trim_matches('"'));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(line[start..].trim_matches('"'));
+    fields
+}
+
+fn parse_epoch(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim().trim_end_matches('Z');
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+}
+
+fn median_epoch_ms(sats: &[PreparedSat]) -> Option<f64> {
+    if sats.is_empty() {
+        return None;
+    }
+    let mut epochs: Vec<f64> = sats
+        .iter()
+        .map(|s| s.elements.datetime.and_utc().timestamp_millis() as f64)
+        .collect();
+    epochs.sort_by(f64::total_cmp);
+    Some(epochs[epochs.len() / 2])
+}
+
+fn read_cache(folder: &Path) -> Option<(String, Option<f64>)> {
+    let csv = fs::read_to_string(folder.join(CACHE_CSV_FILE)).ok()?;
+    if csv.trim().is_empty() {
+        return None;
+    }
+    let fetched_ms = fs::read_to_string(folder.join(CACHE_META_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<CacheMeta>(&t).ok())
+        .map(|m| m.fetched_ms);
+    Some((csv, fetched_ms))
+}
+
+fn save_cache(folder: &Path, csv: &str, fetched_ms: f64) {
+    let _ = fs::create_dir_all(folder);
+    let target = folder.join(CACHE_CSV_FILE);
+    let partial = folder.join(format!("{CACHE_CSV_FILE}.new"));
+    if fs::write(&partial, csv).is_ok() {
+        let _ = fs::rename(&partial, &target);
+    }
+    let _ = write_private_json(folder, CACHE_META_FILE, &CacheMeta { fetched_ms });
+}
+
+fn fetch_celestrak_csv() -> Result<String, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut resp = agent
+        .get(CELESTRAK_URL)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "text/csv")
+        .call()
+        .map_err(|e| format!("Couldn't reach CelesTrak right now ({e})."))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        // CelesTrak policy requires stopping immediately on any non-200 response.
+        return Err(format!(
+            "CelesTrak refused or returned an error (HTTP {status}). Uplook stopped asking and kept the saved copy."
+        ));
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Couldn't read CelesTrak's reply ({e})."))?;
+    if !body.contains("NORAD_CAT_ID") {
+        return Err(
+            "CelesTrak's reply did not look like satellite data. Kept the saved copy.".into(),
+        );
+    }
+    Ok(body)
+}
+
+fn load_catalog(
+    demo: bool,
+    cache_folder: Option<&Path>,
+    fetch_blocked: &mut bool,
+) -> LoadedCatalog {
+    let now_ms = Utc::now().timestamp_millis() as f64;
+    if demo {
+        let sats = parse_gp_csv(DEMO_CSV);
+        let epoch_ms = median_epoch_ms(&sats);
+        return LoadedCatalog {
+            sats,
+            fetched_ms: Some(now_ms),
+            epoch_ms,
+            is_demo: true,
+            fetch_error: None,
+        };
+    }
+
+    let cached = cache_folder.and_then(read_cache);
+    let cache_fresh = cached
+        .as_ref()
+        .and_then(|(_, ts)| *ts)
+        .is_some_and(|ts| (now_ms - ts) < CACHE_TTL_MS && (now_ms - ts) >= 0.0);
+
+    if cache_fresh && let Some((csv, fetched_ms)) = cached {
+        let sats = parse_gp_csv(&csv);
+        let epoch_ms = median_epoch_ms(&sats);
+        return LoadedCatalog {
+            sats,
+            fetched_ms,
+            epoch_ms,
+            is_demo: false,
+            fetch_error: None,
+        };
+    }
+
+    if !*fetch_blocked {
+        match fetch_celestrak_csv() {
+            Ok(csv) => {
+                if let Some(dir) = cache_folder {
+                    save_cache(dir, &csv, now_ms);
+                }
+                let sats = parse_gp_csv(&csv);
+                let epoch_ms = median_epoch_ms(&sats);
+                return LoadedCatalog {
+                    sats,
+                    fetched_ms: Some(now_ms),
+                    epoch_ms,
+                    is_demo: false,
+                    fetch_error: None,
+                };
+            }
+            Err(err) => {
+                // Stop asking CelesTrak for this session (policy compliance: no retry loops).
+                *fetch_blocked = true;
+                if let Some((csv, fetched_ms)) = cached {
+                    let sats = parse_gp_csv(&csv);
+                    let epoch_ms = median_epoch_ms(&sats);
+                    return LoadedCatalog {
+                        sats,
+                        fetched_ms,
+                        epoch_ms,
+                        is_demo: false,
+                        fetch_error: Some(err),
+                    };
+                }
+                return LoadedCatalog {
+                    sats: Vec::new(),
+                    fetched_ms: None,
+                    epoch_ms: None,
+                    is_demo: false,
+                    fetch_error: Some(err),
+                };
+            }
+        }
+    }
+
+    if let Some((csv, fetched_ms)) = cached {
+        let sats = parse_gp_csv(&csv);
+        let epoch_ms = median_epoch_ms(&sats);
+        return LoadedCatalog {
+            sats,
+            fetched_ms,
+            epoch_ms,
+            is_demo: false,
+            fetch_error: Some(
+                "CelesTrak was unavailable earlier this session; Uplook won't retry until restarted."
+                    .into(),
+            ),
+        };
+    }
+    LoadedCatalog {
+        sats: Vec::new(),
+        fetched_ms: None,
+        epoch_ms: None,
+        is_demo: false,
+        fetch_error: Some("No satellite catalog available yet.".into()),
+    }
+}
+
+fn propagate_all(
+    catalog: &LoadedCatalog,
+    observer: Option<(f64, f64)>,
+    boresight: Option<(f64, f64)>,
+    now: DateTime<Utc>,
+) -> Snapshot {
+    let gmst = gmst_radians(now);
+    let (s_g, c_g) = gmst.sin_cos();
+    let naive_now = now.naive_utc();
+
+    let obs_frame = observer.map(|(lat_deg, lon_deg)| {
+        let (slat, clat) = lat_deg.to_radians().sin_cos();
+        let (slon, clon) = lon_deg.to_radians().sin_cos();
+        (observer_ecef(lat_deg, lon_deg), slat, clat, slon, clon)
+    });
+
+    let mut satellites = Vec::with_capacity(catalog.sats.len());
+    let mut above_horizon = 0usize;
+    let mut best_estimate: Option<(usize, f64)> = None;
+
+    for sat in &catalog.sats {
+        let Ok(mins) = sat.elements.datetime_to_minutes_since_epoch(&naive_now) else {
+            continue;
+        };
+        let Ok(pred) = sat.constants.propagate(mins) else {
+            continue;
+        };
+        let [px, py, pz] = pred.position;
+        let [vx, vy, vz] = pred.velocity;
+        let speed_kms = (vx * vx + vy * vy + vz * vz).sqrt() as f32;
+
+        // TEME -> ECEF rotation by -GMST
+        let ex = c_g * px + s_g * py;
+        let ey = -s_g * px + c_g * py;
+        let ez = pz;
+        let r = (ex * ex + ey * ey + ez * ez).sqrt();
+        if !r.is_finite() || r < 6000.0 {
+            continue;
+        }
+        let ecef_unit = [(ex / r) as f32, (ey / r) as f32, (ez / r) as f32];
+        let lon_deg = ey.atan2(ex).to_degrees() as f32;
+        let lat_deg = ez.atan2(ex.hypot(ey)).to_degrees() as f32;
+        let alt_km = (r - WGS84_A_KM).max(0.0) as f32;
+
+        let (distance_km, azimuth_deg, elevation_deg) =
+            if let Some(([ox, oy, oz], slat, clat, slon, clon)) = obs_frame {
+                let dx = ex - ox;
+                let dy = ey - oy;
+                let dz = ez - oz;
+                let east = -slon * dx + clon * dy;
+                let north = -slat * clon * dx - slat * slon * dy + clat * dz;
+                let up = clat * clon * dx + clat * slon * dy + slat * dz;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let az = east.atan2(north).to_degrees().rem_euclid(360.0);
+                let el = (up / dist.max(1e-6)).clamp(-1.0, 1.0).asin().to_degrees();
+                (dist as f32, az as f32, el as f32)
+            } else {
+                (0.0, 0.0, -90.0)
+            };
+
+        if observer.is_some() && elevation_deg >= 0.0 {
+            above_horizon += 1;
+            let idx = satellites.len();
+            // Heuristic estimate only (Starlink doesn't report the real connected satellite).
+            let score = if let Some((b_az, b_el)) = boresight {
+                let b_az_r = b_az.to_radians();
+                let b_el_r = b_el.to_radians();
+                let s_az_r = (azimuth_deg as f64).to_radians();
+                let s_el_r = (elevation_deg as f64).to_radians();
+                let cos_ang = b_el_r.sin() * s_el_r.sin()
+                    + b_el_r.cos() * s_el_r.cos() * (b_az_r - s_az_r).cos();
+                cos_ang.clamp(-1.0, 1.0).acos() // smaller angle is better
+            } else {
+                (90.0 - elevation_deg as f64).abs() // highest elevation wins
+            };
+            if best_estimate.is_none_or(|(_, best)| score < best) {
+                best_estimate = Some((idx, score));
+            }
+        }
+
+        satellites.push(SatPoint {
+            norad_id: sat.norad_id,
+            name: sat.name.clone(),
+            ecef_unit,
+            alt_km,
+            speed_kms,
+            lat_deg,
+            lon_deg,
+            distance_km,
+            azimuth_deg,
+            elevation_deg,
+            is_estimate: false,
+        });
+    }
+
+    if let Some((idx, _)) = best_estimate {
+        satellites[idx].is_estimate = true;
+    }
+
+    Snapshot {
+        total_count: satellites.len(),
+        satellites,
+        above_horizon,
+        fetched_ms: catalog.fetched_ms,
+        epoch_ms: catalog.epoch_ms,
+        is_demo: catalog.is_demo,
+        fetch_error: catalog.fetch_error.clone(),
+    }
+}
+
+fn spawn_worker(
+    rx: Receiver<WorkerCmd>,
+    tx_out: Sender<Arc<Snapshot>>,
+    wake: impl Fn() + Send + 'static,
+) {
+    thread::spawn(move || {
+        let mut active = false;
+        let mut observer: Option<(f64, f64)> = None;
+        let mut boresight: Option<(f64, f64)> = None;
+        let mut catalog: Option<LoadedCatalog> = None;
+        let mut fetch_blocked = false;
+        let mut last_tick = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            let timeout = if active && catalog.is_some() {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(2)
+            };
+            match rx.recv_timeout(timeout) {
+                Ok(WorkerCmd::SetActive(on)) => {
+                    active = on;
+                    if active {
+                        last_tick = Instant::now() - Duration::from_secs(10);
+                    }
+                }
+                Ok(WorkerCmd::SetObserver { loc, boresight: bs }) => {
+                    if loc != observer || bs != boresight {
+                        observer = loc;
+                        boresight = bs;
+                        last_tick = Instant::now() - Duration::from_secs(10);
+                    }
+                }
+                Ok(WorkerCmd::LoadSource { demo, cache_folder }) => {
+                    let loaded = load_catalog(demo, cache_folder.as_deref(), &mut fetch_blocked);
+                    catalog = Some(loaded);
+                    last_tick = Instant::now() - Duration::from_secs(10);
+                }
+                Ok(WorkerCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            if active
+                && let Some(cat) = &catalog
+                && last_tick.elapsed() >= Duration::from_secs(1)
+            {
+                let snap = propagate_all(cat, observer, boresight, Utc::now());
+                let _ = tx_out.send(Arc::new(snap));
+                wake();
+                last_tick = Instant::now();
+            }
+        }
+    });
+}
+
+fn compass_dir(az_deg: f32) -> &'static str {
+    const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let idx = (((az_deg + 22.5) / 45.0).floor() as i32).rem_euclid(8) as usize;
+    DIRS[idx]
+}
+
+fn format_age(ms_ago: f64) -> String {
+    let mins = (ms_ago.max(0.0) / 60_000.0).round();
+    if mins < 1.0 {
+        "just now".into()
+    } else if mins < 60.0 {
+        format!("{mins:.0} min ago")
+    } else if mins < 48.0 * 60.0 {
+        format!("{:.1} h ago", mins / 60.0)
+    } else {
+        format!("{:.1} days ago", mins / (60.0 * 24.0))
+    }
+}
+
+/// Interactive Satellites view state.
+pub struct SatellitesView {
+    cmd_tx: Option<Sender<WorkerCmd>>,
+    snap_rx: Option<Receiver<Arc<Snapshot>>>,
+    snapshot: Option<Arc<Snapshot>>,
+    active: bool,
+    loaded_source: Option<(bool, Option<PathBuf>)>,
+    /// Smooth zoom blend: 0.0 = Overhead dome, 1.0 = Full 3D Globe.
+    blend: f32,
+    /// Target blend for smooth button transitions.
+    blend_target: f32,
+    dome_yaw: f32,
+    dome_pitch: f32,
+    globe_yaw: f32,
+    globe_pitch: f32,
+    globe_initialized_for: Option<(i32, i32)>,
+    selected_norad: Option<u64>,
+    last_observer: Option<(f64, f64)>,
+    last_boresight: Option<(f64, f64)>,
+    loading: bool,
+}
+
+impl Default for SatellitesView {
+    fn default() -> Self {
+        Self {
+            cmd_tx: None,
+            snap_rx: None,
+            snapshot: None,
+            active: false,
+            loaded_source: None,
+            blend: 0.0,
+            blend_target: 0.0,
+            dome_yaw: 0.4,
+            dome_pitch: 0.92,
+            globe_yaw: -2.14,
+            globe_pitch: 0.55,
+            globe_initialized_for: None,
+            selected_norad: None,
+            last_observer: None,
+            last_boresight: None,
+            loading: false,
+        }
+    }
+}
+
+impl Drop for SatellitesView {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(WorkerCmd::Stop);
+        }
+    }
+}
+
+pub enum SatellitesAction {
+    None,
+    OpenDishLocation,
+}
+
+pub struct SatellitesContext<'a> {
+    pub dish_name: &'a str,
+    pub location: Option<&'a DishLocation>,
+    pub obstruction_map: Option<&'a Arc<Value>>,
+    pub dish_status: &'a Value,
+    pub demo_mode: bool,
+    pub cache_folder: Option<PathBuf>,
+}
+
+impl SatellitesView {
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(WorkerCmd::SetActive(active));
+            }
+        }
+    }
+
+    fn ensure_worker(&mut self, ctx: &egui::Context) {
+        if self.cmd_tx.is_some() {
+            return;
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let wake_ctx = ctx.clone();
+        spawn_worker(cmd_rx, snap_tx, move || wake_ctx.request_repaint());
+        self.cmd_tx = Some(cmd_tx);
+        self.snap_rx = Some(snap_rx);
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &SatellitesContext<'_>) -> SatellitesAction {
+        let SatellitesContext {
+            dish_name,
+            location,
+            obstruction_map,
+            dish_status,
+            demo_mode,
+            cache_folder,
+        } = ctx;
+        let dish_name = *dish_name;
+        let location = *location;
+        let obstruction_map = *obstruction_map;
+        let dish_status = *dish_status;
+        let demo_mode = *demo_mode;
+        let cache_folder = cache_folder.clone();
+        let mut out_action = SatellitesAction::None;
+        self.ensure_worker(ui.ctx());
+        self.set_active(true);
+
+        // Drain newest snapshot from background propagation thread.
+        if let Some(rx) = &self.snap_rx {
+            while let Ok(snap) = rx.try_recv() {
+                self.snapshot = Some(snap);
+                self.loading = false;
+            }
+        }
+
+        // Load catalog once per mode/cache-folder (only while view is open).
+        let source_key = (demo_mode, if demo_mode { None } else { cache_folder });
+        if self.loaded_source.as_ref() != Some(&source_key) {
+            self.loaded_source = Some(source_key.clone());
+            self.loading = true;
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(WorkerCmd::LoadSource {
+                    demo: source_key.0,
+                    cache_folder: source_key.1,
+                });
+            }
+        }
+
+        let obs = location.map(|l| (l.lat, l.lon));
+        let boresight = match (
+            uplook_cloud::number(&dish_status["boresightAzimuthDeg"]),
+            uplook_cloud::number(&dish_status["boresightElevationDeg"]),
+        ) {
+            (Some(az), Some(el)) if el > 0.0 && el <= 90.0 => Some((az, el)),
+            _ => None,
+        };
+        if obs != self.last_observer || boresight != self.last_boresight {
+            self.last_observer = obs;
+            self.last_boresight = boresight;
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(WorkerCmd::SetObserver {
+                    loc: obs,
+                    boresight,
+                });
+            }
+        }
+
+        // Center globe on the dish the first time we learn its coordinates.
+        if let Some((lat, lon)) = obs {
+            let bucket = ((lat.round() as i32), (lon.round() as i32));
+            if self.globe_initialized_for != Some(bucket) {
+                self.globe_initialized_for = Some(bucket);
+                self.globe_yaw = lon.to_radians() as f32;
+                self.globe_pitch = (lat.to_radians() as f32).clamp(-1.25, 1.25);
+            }
+        } else if self.blend_target < 0.5 && self.snapshot.is_some() {
+            // No dish location yet: start smoothly on the Globe so all satellites still appear.
+            self.blend = 1.0;
+            self.blend_target = 1.0;
+        }
+
+        // Smooth transition toward target blend (Overhead <-> Globe).
+        if (self.blend - self.blend_target).abs() > 0.004 {
+            let dt = ui.input(|i| i.stable_dt).clamp(0.008, 0.05);
+            let step = (dt * 4.5).min(1.0);
+            self.blend += (self.blend_target - self.blend) * step;
+            ui.ctx().request_repaint();
+        } else {
+            self.blend = self.blend_target;
+        }
+
+        // Header toolbar: title, mode toggle buttons, age note.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(format!("Satellites · {dish_name}"))
+                    .size(18.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.add_space(6.0);
+            let overhead_active = self.blend_target < 0.5;
+            if view_toggle_pill(ui, "Overhead", overhead_active).clicked() {
+                self.blend_target = 0.0;
+            }
+            if view_toggle_pill(ui, "Globe", !overhead_active).clicked() {
+                self.blend_target = 1.0;
+            }
+            if let Some(snap) = &self.snapshot {
+                ui.add_space(8.0);
+                let count_text = if location.is_some() && self.blend < 0.5 {
+                    format!(
+                        "{} overhead ({} total)",
+                        snap.above_horizon, snap.total_count
+                    )
+                } else {
+                    format!("{} satellites", snap.total_count)
+                };
+                ui.label(RichText::new(count_text).color(MUTED).size(12.5));
+            }
+        });
+
+        // Data age and status banner (CelesTrak refusal / demo note / missing location).
+        if let Some(snap) = &self.snapshot {
+            let now_ms = Utc::now().timestamp_millis() as f64;
+            let mut meta_parts = Vec::new();
+            if snap.is_demo {
+                meta_parts.push("Demo sample (no network requests)".to_owned());
+            } else if let Some(fetched) = snap.fetched_ms {
+                meta_parts.push(format!("Downloaded {}", format_age(now_ms - fetched)));
+            }
+            if let Some(epoch) = snap.epoch_ms {
+                meta_parts.push(format!("Orbit data {}", format_age(now_ms - epoch)));
+            }
+            if let Some(loc) = location {
+                meta_parts.push(loc.source_note());
+            }
+            ui.label(
+                RichText::new(meta_parts.join("  ·  "))
+                    .color(MUTED)
+                    .size(11.5),
+            );
+
+            if let Some(err) = &snap.fetch_error {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(AMBER.gamma_multiply(0.12))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(err).color(AMBER).size(12.0));
+                    });
+            }
+        } else if self.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading Starlink orbit data…")
+                        .color(MUTED)
+                        .size(12.5),
+                );
+            });
+        }
+
+        if location.is_none() && self.blend < 0.5 {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(SURFACE_ALT)
+                .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("No dish location yet — Overhead needs an approximate location. You can still view the Globe.")
+                                .color(TEXT)
+                                .size(12.0),
+                        );
+                        if outlined_button(ui, "Set location on Dish").clicked() {
+                            out_action = SatellitesAction::OpenDishLocation;
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(8.0);
+
+        // Main interactive canvas + optional side detail card.
+        let total_w = ui.available_width();
+        let show_side = self.selected_norad.is_some() && total_w >= 760.0;
+        let canvas_h = (ui.available_height() - 36.0).max(260.0);
+        let canvas_w = if show_side { total_w - 260.0 } else { total_w };
+
+        let selected_sat = self.selected_norad.and_then(|id| {
+            self.snapshot
+                .as_ref()?
+                .satellites
+                .iter()
+                .find(|s| s.norad_id == id)
+                .cloned()
+        });
+
+        let mut close_selected = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (rect, response) = ui
+                .allocate_exact_size(vec2(canvas_w.max(240.0), canvas_h), Sense::click_and_drag());
+
+            // Scroll zooms smoothly between Overhead (0.0) and Globe (1.0).
+            if response.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta().y);
+                if scroll.abs() > 0.1 {
+                    let delta = -scroll * 0.0025;
+                    self.blend_target = (self.blend_target + delta).clamp(0.0, 1.0);
+                    self.blend = self.blend_target;
+                }
+            }
+
+            let drag = response.drag_delta();
+            if self.blend < 0.5 {
+                self.dome_yaw -= drag.x * 0.006;
+                self.dome_pitch = (self.dome_pitch + drag.y * 0.006).clamp(0.25, 1.52);
+            } else {
+                self.globe_yaw -= drag.x * 0.006;
+                self.globe_pitch = (self.globe_pitch + drag.y * 0.006).clamp(-1.45, 1.45);
+            }
+
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 14.0, CANVAS);
+
+            let mut hit_targets: Vec<(u64, Pos2, f32)> = Vec::new();
+            if self.blend < 0.5 {
+                let alpha = (1.0 - self.blend * 2.0).clamp(0.0, 1.0);
+                self.draw_overhead(
+                    &painter,
+                    rect,
+                    obstruction_map,
+                    dish_status,
+                    self.snapshot.as_deref(),
+                    alpha,
+                    &mut hit_targets,
+                );
+            } else {
+                let alpha = ((self.blend - 0.5) * 2.0).clamp(0.0, 1.0);
+                self.draw_globe(
+                    &painter,
+                    rect,
+                    location,
+                    self.snapshot.as_deref(),
+                    alpha,
+                    &mut hit_targets,
+                );
+            }
+
+            if response.clicked()
+                && let Some(click_pos) = response.interact_pointer_pos()
+            {
+                let picked = hit_targets
+                    .iter()
+                    .filter_map(|&(id, pos, r)| {
+                        let d = pos.distance(click_pos);
+                        (d <= r + 8.0).then_some((id, d))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(id, _)| id);
+                self.selected_norad = picked;
+            }
+
+            if show_side && let Some(sat) = &selected_sat {
+                ui.allocate_ui(vec2(248.0, canvas_h), |ui| {
+                    if render_sat_detail(ui, sat, location.is_some()) {
+                        close_selected = true;
+                    }
+                });
+            }
+        });
+
+        if !show_side && let Some(sat) = &selected_sat {
+            ui.add_space(6.0);
+            if render_sat_detail(ui, sat, location.is_some()) {
+                close_selected = true;
+            }
+        }
+        if close_selected {
+            self.selected_norad = None;
+        }
+
+        // Bottom control bar with zoom slider and Estimate legend.
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(RichText::new("Overhead").color(MUTED).size(11.5));
+            let mut z = self.blend_target;
+            if ui
+                .add(egui::Slider::new(&mut z, 0.0..=1.0).show_value(false))
+                .changed()
+            {
+                self.blend_target = z;
+                self.blend = z;
+            }
+            ui.label(RichText::new("Globe").color(MUTED).size(11.5));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                crate::look::dot(ui, GOOD);
+                ui.label(
+                    RichText::new("Estimate (likely connected)")
+                        .color(MUTED)
+                        .size(11.5),
+                );
+            });
+            ui.label(
+                RichText::new("Drag to rotate · Scroll to zoom · Click a satellite")
+                    .color(MUTED)
+                    .size(11.5),
+            );
+        });
+
+        out_action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_overhead(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        obstruction_map: Option<&Arc<Value>>,
+        dish_status: &Value,
+        snapshot: Option<&Snapshot>,
+        alpha: f32,
+        hit_targets: &mut Vec<(u64, Pos2, f32)>,
+    ) {
+        let radius = rect.width().min(rect.height()) * 0.42;
+        let center = rect.center() + vec2(0.0, radius * 0.14);
+        let project_enu = |east: f32, north: f32, up: f32| -> Option<(Pos2, f32)> {
+            let (sy, cy) = self.dome_yaw.sin_cos();
+            let (sp, cp) = self.dome_pitch.sin_cos();
+            // Rotate around vertical axis (yaw)
+            let x1 = east * cy - (-north) * sy;
+            let z1 = east * sy + (-north) * cy;
+            let y1 = up;
+            // Tilt camera (pitch)
+            let y2 = y1 * sp - z1 * cp;
+            let z2 = y1 * cp + z1 * sp;
+            let depth = z2 + 3.2;
+            if depth <= 0.2 {
+                return None;
+            }
+            let scale = 2.6 / depth;
+            Some((
+                Pos2::new(
+                    center.x + x1 * radius * scale,
+                    center.y - y2 * radius * scale,
+                ),
+                scale,
+            ))
+        };
+
+        // Elevation rings (horizon, 30°, 60°).
+        for el_deg in [0.0_f32, 30.0, 60.0] {
+            let el = el_deg.to_radians();
+            let r = el.cos();
+            let y = el.sin();
+            let mut pts = Vec::with_capacity(73);
+            for i in 0..=72 {
+                let a = (i as f32 / 72.0) * std::f32::consts::TAU;
+                if let Some((p, _)) = project_enu(a.sin() * r, a.cos() * r, y) {
+                    pts.push(p);
+                }
+            }
+            let ring_alpha = if el_deg == 0.0 { 0.55 } else { 0.25 } * alpha;
+            if pts.len() >= 2 {
+                painter.line(pts, Stroke::new(1.0, OUTLINE.gamma_multiply(ring_alpha)));
+            }
+        }
+
+        // Obstruction map dome overlay from existing Sky data.
+        if let Some(map) = obstruction_map
+            && let Some(cells) = map["snr"].as_array()
+        {
+            let size = map["numRows"].as_u64().unwrap_or(0) as usize;
+            if size > 1 && cells.len() == size * size {
+                let max_theta = (map["maxThetaDeg"].as_f64().unwrap_or(80.0) as f32).to_radians();
+                let dish_framed = map["mapReferenceFrame"] == "FRAME_UT";
+                let az_deg = dish_status["boresightAzimuthDeg"].as_f64().unwrap_or(0.0) as f32;
+                let (sin, cos) = az_deg.to_radians().sin_cos();
+                let centre_idx = (size - 1) as f32 / 2.0;
+                let step = (size / 42).max(1);
+                for row in (0..size).step_by(step) {
+                    for col in (0..size).step_by(step) {
+                        let cell = &cells[row * size + col];
+                        let usable = cell.as_f64().unwrap_or(-1.0);
+                        if usable < 0.0 {
+                            continue;
+                        }
+                        let right = (col as f32 - centre_idx) / centre_idx;
+                        let up_grid = (centre_idx - row as f32) / centre_idx;
+                        let (east, north) = if dish_framed {
+                            (right * cos - up_grid * sin, -right * sin - up_grid * cos)
+                        } else {
+                            (right, up_grid)
+                        };
+                        let radial = east.hypot(north);
+                        if radial > 1.0 {
+                            continue;
+                        }
+                        let zenith = radial * max_theta;
+                        let spread = if radial == 0.0 {
+                            0.0
+                        } else {
+                            zenith.sin() / radial
+                        };
+                        let lost = 1.0 - usable;
+                        let col_rgb = if lost <= 0.005 {
+                            Color32::from_rgba_unmultiplied(232, 234, 237, (28.0 * alpha) as u8)
+                        } else if lost <= 0.25 {
+                            AMBER.gamma_multiply(0.32 * alpha)
+                        } else {
+                            CRITICAL.gamma_multiply(0.42 * alpha)
+                        };
+                        if let Some((p, _)) =
+                            project_enu(east * spread, north * spread, zenith.cos())
+                        {
+                            painter.circle_filled(p, 2.0, col_rgb);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compass labels around the horizon.
+        for (i, label) in ["N", "E", "S", "W"].into_iter().enumerate() {
+            let a = i as f32 * std::f32::consts::FRAC_PI_2;
+            if let Some((p, _)) = project_enu(a.sin() * 1.14, a.cos() * 1.14, 0.0) {
+                let c = if i == 0 { PRIMARY } else { MUTED }.gamma_multiply(alpha);
+                painter.text(
+                    p,
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(12.0),
+                    c,
+                );
+            }
+        }
+
+        // Starlink satellites above the horizon.
+        if let Some(snap) = snapshot {
+            for sat in &snap.satellites {
+                if sat.elevation_deg < 0.0 {
+                    continue;
+                }
+                let az = sat.azimuth_deg.to_radians();
+                let el = sat.elevation_deg.to_radians();
+                let r = el.cos();
+                let (e, n, u) = (az.sin() * r, az.cos() * r, el.sin());
+                let Some((p, _)) = project_enu(e, n, u) else {
+                    continue;
+                };
+                let is_sel = self.selected_norad == Some(sat.norad_id);
+                let (color, dot_r) = if sat.is_estimate {
+                    (GOOD.gamma_multiply(alpha), 6.0)
+                } else if is_sel {
+                    (PRIMARY.gamma_multiply(alpha), 5.5)
+                } else {
+                    (
+                        Color32::from_rgb(190, 215, 255).gamma_multiply(0.92 * alpha),
+                        3.8,
+                    )
+                };
+                if sat.is_estimate || is_sel {
+                    painter.circle_stroke(
+                        p,
+                        dot_r + 4.0,
+                        Stroke::new(1.5, color.gamma_multiply(0.65)),
+                    );
+                }
+                painter.circle_filled(p, dot_r, color);
+                if sat.is_estimate {
+                    painter.text(
+                        p + vec2(0.0, -14.0),
+                        Align2::CENTER_BOTTOM,
+                        "Estimate",
+                        FontId::proportional(11.0),
+                        GOOD.gamma_multiply(alpha),
+                    );
+                }
+                hit_targets.push((sat.norad_id, p, dot_r));
+            }
+        }
+    }
+
+    fn draw_globe(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        location: Option<&DishLocation>,
+        snapshot: Option<&Snapshot>,
+        alpha: f32,
+        hit_targets: &mut Vec<(u64, Pos2, f32)>,
+    ) {
+        let radius = rect.width().min(rect.height()) * 0.36;
+        let center = rect.center();
+        let (slon, clon) = self.globe_yaw.sin_cos();
+        let (slat, clat) = self.globe_pitch.sin_cos();
+
+        // Project ECEF point (normalized Earth radius = 1.0) onto orthographic screen.
+        let project_ecef = |p: [f32; 3]| -> (Pos2, f32) {
+            // Rotate so longitude `globe_yaw` faces +X.
+            let x1 = p[0] * clon + p[1] * slon;
+            let y1 = -p[0] * slon + p[1] * clon;
+            let z1 = p[2];
+            // Tilt so latitude `globe_pitch` faces viewer (+X).
+            let depth = x1 * clat + z1 * slat;
+            let up = -x1 * slat + z1 * clat;
+            let right = y1;
+            (
+                Pos2::new(center.x + right * radius, center.y - up * radius),
+                depth,
+            )
+        };
+
+        // Globe ocean fill & subtle rim.
+        painter.circle_filled(
+            center,
+            radius,
+            Color32::from_rgb(20, 29, 44).gamma_multiply(alpha),
+        );
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.2, OUTLINE.gamma_multiply(0.6 * alpha)),
+        );
+
+        // Subtle graticule (every 30°).
+        let grat_stroke = Stroke::new(0.7, OUTLINE.gamma_multiply(0.22 * alpha));
+        for lat in [-60.0_f64, -30.0, 0.0, 30.0, 60.0] {
+            let mut seg = Vec::new();
+            for lon_step in (-180..=180).step_by(6) {
+                let (pos, depth) = project_ecef(latlon_to_unit_ecef(lat, lon_step as f64));
+                if depth >= 0.0 {
+                    seg.push(pos);
+                } else if seg.len() >= 2 {
+                    painter.line(std::mem::take(&mut seg), grat_stroke);
+                } else {
+                    seg.clear();
+                }
+            }
+            if seg.len() >= 2 {
+                painter.line(seg, grat_stroke);
+            }
+        }
+        for lon in (0..360).step_by(30) {
+            let mut seg = Vec::new();
+            for lat_step in (-84..=84).step_by(6) {
+                let (pos, depth) = project_ecef(latlon_to_unit_ecef(lat_step as f64, lon as f64));
+                if depth >= 0.0 {
+                    seg.push(pos);
+                } else if seg.len() >= 2 {
+                    painter.line(std::mem::take(&mut seg), grat_stroke);
+                } else {
+                    seg.clear();
+                }
+            }
+            if seg.len() >= 2 {
+                painter.line(seg, grat_stroke);
+            }
+        }
+
+        // Bundled public-domain Natural Earth 110m coastlines (zero map tiles).
+        let coast_stroke = Stroke::new(
+            1.1,
+            Color32::from_rgb(138, 165, 196).gamma_multiply(0.78 * alpha),
+        );
+        for line in COASTLINES.iter() {
+            let mut seg = Vec::new();
+            for &unit in line {
+                let (pos, depth) = project_ecef(unit);
+                if depth >= 0.0 {
+                    seg.push(pos);
+                } else if seg.len() >= 2 {
+                    painter.line(std::mem::take(&mut seg), coast_stroke);
+                } else {
+                    seg.clear();
+                }
+            }
+            if seg.len() >= 2 {
+                painter.line(seg, coast_stroke);
+            }
+        }
+
+        // Dish approximate location pin on the globe.
+        if let Some(loc) = location {
+            let (pos, depth) = project_ecef(latlon_to_unit_ecef(loc.lat, loc.lon));
+            if depth >= 0.0 {
+                painter.circle_stroke(
+                    pos,
+                    8.0,
+                    Stroke::new(1.5, AMBER.gamma_multiply(0.8 * alpha)),
+                );
+                painter.circle_filled(pos, 3.6, AMBER.gamma_multiply(alpha));
+                painter.text(
+                    pos + vec2(0.0, -12.0),
+                    Align2::CENTER_BOTTOM,
+                    "Dish (approx.)",
+                    FontId::proportional(11.0),
+                    AMBER.gamma_multiply(alpha),
+                );
+            }
+        }
+
+        // Every Starlink satellite orbiting around the globe.
+        if let Some(snap) = snapshot {
+            for sat in &snap.satellites {
+                // Exaggerate LEO altitude slightly (~2.5x) so dots clearly float above the surface.
+                let orb_r = 1.0 + (sat.alt_km * GLOBE_SAT_SCALE * 2.5).clamp(0.08, 0.45);
+                let scaled = [
+                    sat.ecef_unit[0] * orb_r,
+                    sat.ecef_unit[1] * orb_r,
+                    sat.ecef_unit[2] * orb_r,
+                ];
+                let (pos, depth) = project_ecef(scaled);
+                // Clip satellites hidden behind the solid Earth sphere.
+                let screen_r_sq = (pos.x - center.x).powi(2) + (pos.y - center.y).powi(2);
+                if depth < 0.0 && screen_r_sq < radius * radius {
+                    continue;
+                }
+                let is_sel = self.selected_norad == Some(sat.norad_id);
+                let (color, dot_r) = if sat.is_estimate {
+                    (GOOD.gamma_multiply(alpha), 5.0)
+                } else if is_sel {
+                    (PRIMARY.gamma_multiply(alpha), 4.6)
+                } else {
+                    let dim = if depth >= 0.0 { 0.85 } else { 0.42 };
+                    (
+                        Color32::from_rgb(176, 208, 255).gamma_multiply(dim * alpha),
+                        2.3,
+                    )
+                };
+                if sat.is_estimate || is_sel {
+                    painter.circle_stroke(
+                        pos,
+                        dot_r + 3.5,
+                        Stroke::new(1.4, color.gamma_multiply(0.7)),
+                    );
+                }
+                painter.circle_filled(pos, dot_r, color);
+                if sat.is_estimate && depth >= 0.0 {
+                    painter.text(
+                        pos + vec2(0.0, -11.0),
+                        Align2::CENTER_BOTTOM,
+                        "Estimate",
+                        FontId::proportional(10.5),
+                        GOOD.gamma_multiply(alpha),
+                    );
+                }
+                if depth >= -0.2 {
+                    hit_targets.push((sat.norad_id, pos, dot_r));
+                }
+            }
+        }
+    }
+}
+
+fn view_toggle_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let (fill, text_color, stroke) = if active {
+        (PRIMARY, Color32::from_rgb(18, 20, 26), Stroke::NONE)
+    } else {
+        (
+            SURFACE_ALT,
+            TEXT,
+            Stroke::new(1.0, OUTLINE.gamma_multiply(0.6)),
+        )
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).strong().color(text_color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(99)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> bool {
+    let mut close = false;
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&sat.name).strong().color(TEXT).size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if text_button(ui, "Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(format!("Catalog #{}", sat.norad_id))
+                    .color(MUTED)
+                    .size(11.5),
+            );
+            if sat.is_estimate {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(GOOD.gamma_multiply(0.14))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Estimate — likely connected. Starlink doesn't report the real satellite.")
+                                .color(GOOD)
+                                .size(11.5),
+                        );
+                    });
+            }
+            ui.add_space(10.0);
+            crate::look::fact(ui, "Height", &format!("{:.0} km", sat.alt_km), TEXT);
+            crate::look::fact(ui, "Speed", &format!("{:.2} km/s", sat.speed_kms), TEXT);
+            if has_observer {
+                crate::look::fact(
+                    ui,
+                    "Direction",
+                    &format!(
+                        "{} ({:.0}° · {:.0}° up)",
+                        compass_dir(sat.azimuth_deg),
+                        sat.azimuth_deg,
+                        sat.elevation_deg
+                    ),
+                    TEXT,
+                );
+                crate::look::fact(
+                    ui,
+                    "Distance",
+                    &format!("{:.0} km", sat.distance_km),
+                    TEXT,
+                );
+            } else {
+                crate::look::fact(
+                    ui,
+                    "Over Earth",
+                    &format!("{:.1}°, {:.1}°", sat.lat_deg, sat.lon_deg),
+                    TEXT,
+                );
+            }
+        });
+    close
+}

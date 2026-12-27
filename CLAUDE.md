@@ -31,6 +31,13 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   Only when the user clicks and confirms a maintenance action (never by the background
   recorder, never retried automatically, no new polling): `reboot` (dish or main router,
   router under `router-write.lock`) or `dishClearObstructionMap`.
+  Only while the Satellites view is open (never in demo mode, never in the background
+  recorder): one GET to `https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=csv`,
+  cached on disk and refreshed at most once every 6 hours. Stop immediately on any non-200
+  response (no retry loops) and use the saved copy. Never send the user's location, login,
+  or account details to CelesTrak. Approximate dish location reuses `H3CellId` from
+  telemetry and `serviceAddress.geoLocation` from the service line, with no new Starlink
+  requests and no map tile requests.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account

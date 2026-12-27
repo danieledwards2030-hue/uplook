@@ -24,6 +24,7 @@ mod overview;
 mod plan;
 mod router_settings_ui;
 mod rules_ui;
+mod satellites;
 mod selftest;
 mod settings;
 mod sky;

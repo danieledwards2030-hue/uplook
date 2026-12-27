@@ -17,10 +17,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Bringing in history from the original Dishylink | To do |
 | Obstruction map as a sky dome | Done; read once per dish, colours to refine |
 | Obstruction time-lapse from hourly snapshots, a week back | Done |
-| Sky view with satellites passing overhead, and pass details | To do |
+| Sky view with satellites passing overhead, and pass details | Done (full Satellites view opened from Home's sky view: CelesTrak OMM/GP CSV cached 6h only while view is open, stops on non-200, never sends location or runs in recorder, supports 6-digit NORAD IDs, background SGP4 propagation paused when hidden, smooth Overhead dome to 3D Globe zoom with bundled public-domain Natural Earth 110m coastlines, clickable details, `"Estimate"` highlight, bundled demo sample) |
 | Alignment dials | Done |
 | Events and outages, with what each one means | Done, a year back |
-| Dish panel: firmware, GPS, subsystems, links | Done |
+| Dish panel: firmware, GPS, subsystems, links | Done (with approximate Location card hidden until clicked: manual entry → `H3CellId` → registered address, labeled approximate, Open in Apple Maps, zero map tiles) |
 | Dish alerts, graded by severity | Done |
 | Alert bell and system notifications | Done on macOS and Linux, each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. Windows to do |
 | Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
@@ -38,13 +38,13 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 
 | Feature | State |
 | :-- | :-- |
-| Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; confirm on real hardware) |
+| Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; disambiguates duplicate device names; confirm on real hardware) |
 | Speeds by device over hours, not only while the page is open | To do |
 | Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + missing/empty/shortened list guard persisted to `0600` disk cache + read-back check of other entries even on no-effect, reversible per-dish join/undo; try on real hardware) |
 | Data use by device this month | In progress (recorder reads main client list only; confirm on real hardware when devices are connected) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
-| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + always warns on missing/empty list + `0600` per-router saved-list guard across restarts + post-write other-entry check even on no-effect + read-back without retry on lost reply/HTTP 502-504/unreadable reply, refuses pausing when this Mac is unknown or matches target/joined entries with fresh address check right before send, confirmation modal for internet access, one-click Unpause; try on real hardware) |
-| Network rules: allowance, schedule or countdown, for a device or a group | Done (shared `uplook-cloud` router write + OS file lock with 30s timeout, shared `uplook-recorder` host detection reading `device-prefs.json`, pre-send crash-safe ownership, 3-failure pause stop with endless 5m/1h release retries, missing-list-safe release/reconcile, protobuf-omitted `blocked` handling for Starlink-app unpause override with "Unpaused by you — next applies" status, offline Unpause, Keep paused handover, 15s schedule/countdown ticks without extra data polls, wake-from-sleep catch-up, quiet-dish skip, groups with shared/per-device allowance, member states, usage, Turn off/on, Restart and offline-member-safe editing, "No change scheduled" / "Next: allowed again" / "Next: pauses" wording, pre-action release prompts; try on real hardware) |
+| Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + one-time per-router prompt when `clientConfigs` is empty and nothing is expected, skips harmless saved entries with no custom name/schedule, no duplicate banner+popup, duplicate-name host warning, `0600` per-router saved-list guard across restarts, post-write other-entry check, read-back without retry, refuses pausing this Mac with fresh address check; try on real hardware) |
+| Network rules: allowance, schedule or countdown, for a device or a group | Done (shared `uplook-cloud` router write + OS file lock with 30s timeout, shared `uplook-recorder` host detection reading `device-prefs.json`, pre-send crash-safe ownership, empty-`clientConfigs` question shown directly on Rules page instead of burning attempts, 3-failure pause stop with endless 5m/1h release retries, missing-list-safe release/reconcile, protobuf-omitted `blocked` handling for Starlink-app unpause override, offline Unpause, Keep paused handover, 15s schedule/countdown ticks without extra data polls, wake-from-sleep catch-up, quiet-dish skip, groups with shared/per-device allowance, member states, usage, Turn off/on, Restart and offline-member-safe editing, pre-action release prompts; try on real hardware) |
 
 ## Settings
 

@@ -83,6 +83,7 @@ pub enum Subview {
     RouterSettings,
     Plan,
     SpeedTest,
+    Satellites,
 }
 
 pub struct App {
@@ -114,6 +115,7 @@ pub struct App {
     persist_prefs: bool,
     demo: Option<crate::demo::DemoData>,
     dish_location: crate::location::LocationPanel,
+    satellites: crate::satellites::SatellitesView,
 }
 
 impl App {
@@ -178,6 +180,7 @@ impl App {
             persist_prefs,
             demo: None,
             dish_location,
+            satellites: crate::satellites::SatellitesView::default(),
         })
     }
 
@@ -1111,6 +1114,68 @@ impl App {
             }
             Subview::Plan => self.plan_page(ui),
             Subview::SpeedTest => self.speedtest_page(ui),
+            Subview::Satellites => {
+                let (dish_id, dish_name, h3_cell_id, plan, demo_mode) =
+                    if let Some(demo) = &self.demo {
+                        (
+                            Some(demo.dish_id.clone()),
+                            demo.dish_name.clone(),
+                            None,
+                            Some(demo.plan.clone()),
+                            true,
+                        )
+                    } else if let Some(account) = &self.account {
+                        let ov = account.overview();
+                        let name = ov
+                            .dish_names
+                            .get(ov.chosen)
+                            .and_then(|n| n.as_deref())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Your dish")
+                            .to_owned();
+                        (
+                            ov.dish.clone(),
+                            name,
+                            ov.h3_cell_id.clone(),
+                            ov.plan.as_deref().cloned(),
+                            false,
+                        )
+                    } else {
+                        (
+                            None,
+                            "Sample dish".to_owned(),
+                            None,
+                            None,
+                            self.source == Source::Demo,
+                        )
+                    };
+                let loc = self.dish_location.resolve(
+                    dish_id.as_deref(),
+                    h3_cell_id.as_ref(),
+                    plan.as_ref(),
+                );
+                let cache_folder = if !demo_mode && !self.fake_mode && self.persist_prefs {
+                    uplook_recorder::folder().ok()
+                } else {
+                    None
+                };
+                let use_demo_sats = demo_mode || self.account.is_none() || self.fake_mode;
+                let sat_ctx = crate::satellites::SatellitesContext {
+                    dish_name: &dish_name,
+                    location: loc.as_ref(),
+                    obstruction_map: shown.map.as_ref(),
+                    dish_status: &shown.status,
+                    demo_mode: use_demo_sats,
+                    cache_folder,
+                };
+                if matches!(
+                    self.satellites.show(ui, &sat_ctx),
+                    crate::satellites::SatellitesAction::OpenDishLocation
+                ) {
+                    self.satellites.set_active(false);
+                    self.open_subview(Subview::Dish, Page::Home);
+                }
+            }
         }
     }
 }
@@ -1394,6 +1459,9 @@ impl eframe::App for App {
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
+                        if !matches!(self.subview, Some((Subview::Satellites, _))) {
+                            self.satellites.set_active(false);
+                        }
                         if let Some((view, ret)) = self.subview {
                             self.show_subview(ui, view, ret, &shown);
                             return;
@@ -1509,6 +1577,9 @@ impl eframe::App for App {
                                     }
                                     HomeAction::OpenSpeedTest => {
                                         pending_subview = Some((Subview::SpeedTest, Page::Home));
+                                    }
+                                    HomeAction::OpenSatellites => {
+                                        pending_subview = Some((Subview::Satellites, Page::Home));
                                     }
                                 }
                             }
