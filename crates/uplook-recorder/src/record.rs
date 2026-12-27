@@ -370,6 +370,7 @@ fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut 
         if let Err(error) = usage::count(store, dish, clients, now) {
             let _ = store.note("device totals problem", &error);
         }
+        crate::device_notify::process_client_read(folder, store, dish, clients, now);
         // Data limits stay on the 5-minute read (item 7). Fresh host detection happens right before every pause (item 1).
         rules::evaluate_and_apply_dish(
             account,

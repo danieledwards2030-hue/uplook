@@ -553,3 +553,10 @@ pub fn rule_notice(title: &str, body: &str) {
         send_os_notification(title.to_owned(), body.to_owned());
     }
 }
+
+/// Sends a one-shot device join/leave notification when notifications are enabled.
+pub fn device_notice(title: &str, body: &str) {
+    if wanted() {
+        send_os_notification(title.to_owned(), body.to_owned());
+    }
+}

@@ -2,6 +2,7 @@
 //! that reads the dish through the user's account and writes what it learns to disk.
 
 pub mod autostart;
+pub mod device_notify;
 pub mod dish_settings;
 mod former;
 pub mod host;

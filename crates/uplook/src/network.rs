@@ -95,12 +95,21 @@ pub struct Network {
     show_rules: bool,
     /// Network rules panel (items 1, 3, 9–15).
     rules_panel: crate::rules_ui::RulesPanel,
+    /// Per-dish new-device and watched-device notification state.
+    device_notify: uplook_recorder::device_notify::DeviceNotifyFile,
+    demo_notify_seeded: bool,
+    device_notify_loaded_ms: Option<f64>,
+    focus_rename: bool,
 }
 
 impl Default for Network {
     fn default() -> Self {
         let prefs_folder = uplook_recorder::folder().ok();
         let prefs = DevicePrefs::load(prefs_folder.as_ref());
+        let device_notify = prefs_folder
+            .as_deref()
+            .map(uplook_recorder::device_notify::load)
+            .unwrap_or_default();
         Self {
             opened: None,
             prefs,
@@ -118,6 +127,10 @@ impl Default for Network {
             active_dish: None,
             show_rules: false,
             rules_panel: crate::rules_ui::RulesPanel::default(),
+            device_notify,
+            demo_notify_seeded: false,
+            device_notify_loaded_ms: None,
+            focus_rename: false,
         }
     }
 }
@@ -559,6 +572,43 @@ impl Network {
         );
         let host_unknown = !live_devices.iter().any(|c| host_keys.contains(&key(c)));
 
+        // Refresh device_notify state from disk occasionally (or seed once in Demo mode).
+        if nctx.demo_mode {
+            if !self.demo_notify_seeded
+                && let Some(dish_id) = nctx.dish_id
+            {
+                let d = self
+                    .device_notify
+                    .dishes
+                    .entry(dish_id.to_owned())
+                    .or_default();
+                d.baseline_taken = true;
+                d.new_client_ids.insert(106); // Guest Phone
+                d.watch_client_ids.insert(103); // Maya's Tablet
+                d.present_client_ids.insert(103);
+                self.demo_notify_seeded = true;
+            }
+        } else if let Some(dir) = self.prefs_folder.as_deref() {
+            let now_ms = chrono::Utc::now().timestamp_millis() as f64;
+            if self
+                .device_notify_loaded_ms
+                .is_none_or(|t| now_ms - t > 10_000.0)
+            {
+                self.device_notify = uplook_recorder::device_notify::load(dir);
+                self.device_notify_loaded_ms = Some(now_ms);
+            }
+        }
+        let dish_notify = nctx
+            .dish_id
+            .and_then(|d| self.device_notify.dishes.get(d))
+            .cloned()
+            .unwrap_or_default();
+        let recording_off = !nctx.demo_mode
+            && self
+                .prefs_folder
+                .as_deref()
+                .is_some_and(uplook_recorder::autostart::is_off);
+
         let opened_client = self
             .opened
             .as_ref()
@@ -570,6 +620,10 @@ impl Network {
         let mut pending_set_host: Option<Option<String>> = None;
         let mut pending_join: Option<(String, String)> = None;
         let mut pending_undo_join: Option<String> = None;
+        let mut pending_notify_new: Option<bool> = None;
+        let mut pending_ack_new: Option<u64> = None;
+        let mut pending_watch: Option<(u64, String, bool)> = None;
+        let mut pending_open_rename: Option<String> = None;
         let can_write = nctx.account.is_some()
             && nctx.dish_id.is_some()
             && nctx.router_id.is_some()
@@ -715,12 +769,16 @@ impl Network {
                     &host_keys,
                     host_unknown,
                     can_write,
+                    &dish_notify,
+                    recording_off,
                     &mut pending_pause_modal,
                     &mut pending_unpause,
                     &mut pending_rename,
                     &mut pending_set_host,
                     &mut pending_join,
                     &mut pending_undo_join,
+                    &mut pending_ack_new,
+                    &mut pending_watch,
                 );
                 return;
             }
@@ -770,6 +828,30 @@ impl Network {
                     );
                     ui.label(RichText::new(read).color(MUTED).size(12.5));
                     ui.add_space(6.0);
+                    let mut notify_new = dish_notify.notify_new_devices;
+                    if ui
+                        .checkbox(&mut notify_new, "Tell me when a new device joins")
+                        .changed()
+                    {
+                        pending_notify_new = Some(notify_new);
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Alerts can be up to 5 minutes late and need background recording. A phone that changes its private address can look new — open it to join it to an existing device.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                    if recording_off {
+                        ui.label(
+                            RichText::new(
+                                "Background recording is off, so device alerts won't run until you turn it on in Settings.",
+                            )
+                            .color(AMBER)
+                            .size(11.5),
+                        );
+                    }
+                    ui.add_space(6.0);
                     if devices.is_empty() {
                         let others = router.clients.len();
                         let text = format!(
@@ -807,9 +889,12 @@ impl Network {
                         host_unknown,
                         chosen_host,
                         can_write,
+                        &dish_notify.new_client_ids,
                         &mut pending_pause_modal,
                         &mut pending_unpause,
                         &mut pending_set_host,
+                        &mut pending_ack_new,
+                        &mut pending_open_rename,
                     );
                 },
             );
@@ -823,6 +908,57 @@ impl Network {
         });
 
         // Handle pending actions cleanly after borrow ends.
+        if let Some(ck) = pending_open_rename {
+            self.opened = Some(ck);
+            self.focus_rename = true;
+        }
+        if let Some(dish_id) = nctx.dish_id {
+            if let Some(on) = pending_notify_new {
+                let d = self
+                    .device_notify
+                    .dishes
+                    .entry(dish_id.to_owned())
+                    .or_default();
+                d.notify_new_devices = on;
+                if !nctx.demo_mode
+                    && let Some(dir) = self.prefs_folder.as_deref()
+                {
+                    let _ = uplook_recorder::device_notify::set_notify_new(dir, dish_id, on);
+                }
+            }
+            if let Some(cid) = pending_ack_new {
+                if let Some(d) = self.device_notify.dishes.get_mut(dish_id) {
+                    d.new_client_ids.remove(&cid);
+                }
+                if !nctx.demo_mode
+                    && let Some(dir) = self.prefs_folder.as_deref()
+                {
+                    let _ = uplook_recorder::device_notify::acknowledge_new(dir, dish_id, cid);
+                }
+            }
+            if let Some((cid, label, on)) = pending_watch {
+                let d = self
+                    .device_notify
+                    .dishes
+                    .entry(dish_id.to_owned())
+                    .or_default();
+                if on {
+                    d.watch_client_ids.insert(cid);
+                    d.present_client_ids.insert(cid);
+                } else {
+                    d.watch_client_ids.remove(&cid);
+                    d.present_client_ids.remove(&cid);
+                    d.missed_reads.remove(&cid);
+                }
+                if !nctx.demo_mode
+                    && let Some(dir) = self.prefs_folder.as_deref()
+                {
+                    let _ = uplook_recorder::device_notify::set_watch_device(
+                        dir, dish_id, cid, &label, true, on,
+                    );
+                }
+            }
+        }
         if let Some(mut p) = pending_pause_modal {
             p.dish_id = nctx.dish_id.map(str::to_owned);
             self.confirm_pause = Some(p);
@@ -856,6 +992,16 @@ impl Network {
                 self.trigger_pause_write(account, dish_id, router_id, &client, false);
             }
             if let Some((client, new_name)) = pending_rename {
+                if let Some(cid) = client["clientId"].as_u64() {
+                    if let Some(d) = self.device_notify.dishes.get_mut(dish_id) {
+                        d.new_client_ids.remove(&cid);
+                    }
+                    if !nctx.demo_mode
+                        && let Some(dir) = self.prefs_folder.as_deref()
+                    {
+                        let _ = uplook_recorder::device_notify::acknowledge_new(dir, dish_id, cid);
+                    }
+                }
                 self.trigger_rename_write(account, dish_id, router_id, &client, &new_name);
             }
         }
@@ -1142,9 +1288,12 @@ impl Network {
         host_unknown: bool,
         chosen_host: Option<&str>,
         can_write: bool,
+        new_client_ids: &HashSet<u64>,
         pending_pause: &mut Option<PendingPause>,
         pending_unpause: &mut Option<Value>,
         pending_set_host: &mut Option<Option<String>>,
+        pending_ack_new: &mut Option<u64>,
+        pending_open_rename: &mut Option<String>,
     ) {
         let busy = |client: &Value| {
             let (down, up) = rates(client);
@@ -1193,6 +1342,9 @@ impl Network {
             let paused = client["blocked"] == true;
             let is_host = host_keys.contains(&ck);
             let is_chosen = chosen_host == Some(ck.as_str());
+            let cid = client["clientId"].as_u64();
+            let is_new = !is_host && cid.is_some_and(|id| new_client_ids.contains(&id));
+            let row_h = if is_new { 70.0 } else { 48.0 };
             let id = ui.scope_id().with(("device", &ck));
             let hovered = ui.ctx().pointer_hover_pos().is_some_and(|pos| {
                 ui.ctx()
@@ -1200,7 +1352,7 @@ impl Network {
                     .is_some_and(|rect| rect.contains(pos))
             });
             let mut action_clicked = false;
-            let shown = cells(ui, 48.0, hovered, paused, |at, ui| {
+            let shown = cells(ui, row_h, hovered, paused, |at, ui| {
                 let words = |ui: &mut egui::Ui, text: String, color: Color32| {
                     ui.add(
                         egui::Label::new(RichText::new(text).color(color))
@@ -1218,6 +1370,9 @@ impl Network {
                             } else if is_host {
                                 chip(ui, GOOD, HOST_SHORT_LABEL);
                             }
+                            if is_new {
+                                chip(ui, AMBER, "New");
+                            }
                         });
                         let sub = if has_joined {
                             format!("{} (joined)", about(client))
@@ -1225,6 +1380,41 @@ impl Network {
                             about(client)
                         };
                         words(ui, sub, MUTED);
+                        if is_new && let Some(id_val) = cid {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("I know this device")
+                                                .size(11.0)
+                                                .color(TEXT),
+                                        )
+                                        .fill(SURFACE_ALT)
+                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .corner_radius(CornerRadius::same(99)),
+                                    )
+                                    .clicked()
+                                {
+                                    *pending_ack_new = Some(id_val);
+                                    action_clicked = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Rename").size(11.0).color(TEXT),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .corner_radius(CornerRadius::same(99)),
+                                    )
+                                    .clicked()
+                                {
+                                    *pending_open_rename = Some(ck.clone());
+                                    action_clicked = true;
+                                }
+                            });
+                        }
                     }
                     1 => {
                         words(
@@ -1619,15 +1809,21 @@ impl Network {
         host_keys: &HashSet<String>,
         host_unknown: bool,
         can_write: bool,
+        dish_notify: &uplook_recorder::device_notify::DishDeviceNotify,
+        recording_off: bool,
         pending_pause: &mut Option<PendingPause>,
         pending_unpause: &mut Option<Value>,
         pending_rename: &mut Option<(Value, String)>,
         pending_set_host: &mut Option<Option<String>>,
         pending_join: &mut Option<(String, String)>,
         pending_undo_join: &mut Option<String>,
+        pending_ack_new: &mut Option<u64>,
+        pending_watch: &mut Option<(u64, String, bool)>,
     ) {
         let ck = key(client);
         let paused = client["blocked"] == true;
+        let cid = client["clientId"].as_u64();
+        let is_new = !is_host && cid.is_some_and(|id| dish_notify.new_client_ids.contains(&id));
         card(ui, name(client), |ui| {
             let idle = number(&client["noDataIdleS"]).unwrap_or(0.0);
             let (color, state) = if paused {
@@ -1718,12 +1914,16 @@ impl Network {
             let name_too_long = name_len > MAX_DEVICE_NAME_CHARS;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Name").color(MUTED).size(12.5));
-                ui.add(
+                let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.rename_draft)
                         .desired_width(220.0)
                         .char_limit(MAX_DEVICE_NAME_CHARS)
                         .hint_text("Device name"),
                 );
+                if self.focus_rename {
+                    edit.request_focus();
+                    self.focus_rename = false;
+                }
                 if ui
                     .add_enabled(
                         can_write && name_len > 0 && !name_too_long,
@@ -1749,6 +1949,65 @@ impl Network {
                     );
                 }
             });
+            ui.add_space(10.0);
+
+            // Device alerts (new acknowledgement + per-device join/leave watch)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("Device alerts")
+                        .color(TEXT)
+                        .strong()
+                        .size(13.0),
+                );
+                if is_new && let Some(id_val) = cid {
+                    chip(ui, AMBER, "New");
+                    if outlined_button(ui, "I know this device").clicked() {
+                        *pending_ack_new = Some(id_val);
+                    }
+                }
+            });
+            if is_host {
+                ui.label(
+                    RichText::new(format!(
+                        "Uplook never sends join or leave alerts for {HOST_THIS_LOWER}."
+                    ))
+                    .color(MUTED)
+                    .size(11.5),
+                );
+            } else if let Some(id_val) = cid {
+                let mut watched = dish_notify.watch_client_ids.contains(&id_val);
+                if ui
+                    .checkbox(&mut watched, "Tell me when this device joins or leaves")
+                    .changed()
+                {
+                    *pending_watch = Some((id_val, name(client).to_owned(), watched));
+                }
+                ui.label(
+                    RichText::new(
+                        "Alerts can be up to 5 minutes late and need background recording. Identified by the router's device ID — a phone that changes its private address can look new; use Join duplicate record below to combine them.",
+                    )
+                    .color(MUTED)
+                    .size(11.5),
+                );
+                if recording_off {
+                    ui.label(
+                        RichText::new(
+                            "Background recording is off, so alerts won't run until you turn it on in Settings.",
+                        )
+                        .color(AMBER)
+                        .size(11.5),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Join/leave alerts aren't available because the router didn't report a device ID for this device.",
+                    )
+                    .color(MUTED)
+                    .size(11.5),
+                );
+            }
             ui.add_space(8.0);
 
             let text = |field: &str| first(client, &[field]).map(str::to_owned);
