@@ -988,6 +988,10 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) ->
             };
             ui.label(RichText::new(note).color(MUTED).size(11.5));
         }
+        if !dimmed && let Some(ahead) = crate::insights::cycle_forecast(usage) {
+            let color = if ahead.is_urgent() { AMBER } else { MUTED };
+            ui.label(RichText::new(ahead.short()).color(color).size(11.5));
+        }
     })
 }
 

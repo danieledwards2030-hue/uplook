@@ -4,7 +4,9 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
+use uplook_core::alignment::alignment;
 use uplook_core::energy_buckets::MinuteBucket;
+use uplook_core::insights::{Aim, MOVED_DEG, Move};
 use uplook_core::latency_buckets::{LatencyMinuteBucket, LatencyTotals};
 use uplook_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
 
@@ -17,7 +19,16 @@ const MINUTES_KEPT_MS: f64 = 90.0 * 86_400_000.0;
 /// At most this much is added up at once, so that a long history does not hold up the app.
 const SUMMARIZED_AT_ONCE_SEC: i64 = 7 * 86_400;
 const SUMMARIZED_TO: &str = "minutes summarized to ";
+const TOLD_MOVE: &str = "moved by hand ";
 const EVENTS_KEPT_MS: f64 = 366.0 * 86_400_000.0;
+
+/// One finished speed test. A direction the router did not report is left out.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeedTestResult {
+    pub at_ms: f64,
+    pub down_mbps: Option<f64>,
+    pub up_mbps: Option<f64>,
+}
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -44,6 +55,14 @@ CREATE TABLE IF NOT EXISTS note (name TEXT PRIMARY KEY, value TEXT) WITHOUT ROWI
 CREATE TABLE IF NOT EXISTS notified (
     key TEXT PRIMARY KEY,
     at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS aim (
+    dish TEXT, at_ms INTEGER, seen_ms INTEGER, azimuth REAL, elevation REAL,
+    PRIMARY KEY (dish, at_ms)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS speed_test (
+    dish TEXT, at_ms INTEGER, down_mbps REAL, up_mbps REAL,
+    PRIMARY KEY (dish, at_ms)
 ) WITHOUT ROWID;
 ";
 
@@ -390,5 +409,114 @@ impl Store {
             params![prefix, before_ms.round() as i64],
         )?;
         Ok(())
+    }
+
+    /// Notes where the dish points. Takes a status that was read anyway.
+    pub fn note_aim(&self, dish: &str, status: &Value, now_ms: f64) -> Result<()> {
+        let stats = &status["alignmentStats"];
+        // While it is working out where it faces, or stowed, its aim is not one it was given.
+        if stats["attitudeEstimationState"] != "FILTER_CONVERGED" || status["stowRequested"] == true
+        {
+            return Ok(());
+        }
+        let now = alignment(status);
+        let aim = Aim {
+            at_ms: now_ms,
+            seen_ms: now_ms,
+            azimuth_deg: now.azimuth_deg,
+            elevation_deg: now.elevation_deg,
+        };
+        match self.aims(dish)?.last() {
+            Some(last) if last.apart_deg(&aim) < MOVED_DEG => self.0.execute(
+                "UPDATE aim SET seen_ms = max(seen_ms, ?) WHERE dish = ? AND at_ms = ?",
+                params![now_ms as i64, dish, last.at_ms as i64],
+            )?,
+            _ => self.0.execute(
+                "INSERT OR REPLACE INTO aim VALUES (?,?,?,?,?)",
+                params![
+                    dish,
+                    now_ms as i64,
+                    now_ms as i64,
+                    aim.azimuth_deg,
+                    aim.elevation_deg
+                ],
+            )?,
+        };
+        self.0.execute(
+            "DELETE FROM aim WHERE dish = ? AND seen_ms < ?",
+            params![dish, (now_ms - MINUTES_KEPT_MS) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn aims(&self, dish: &str) -> Result<Vec<Aim>> {
+        let mut find = self.0.prepare_cached(
+            "SELECT at_ms, seen_ms, azimuth, elevation FROM aim WHERE dish = ? ORDER BY at_ms",
+        )?;
+        let rows = find.query_map([dish], |row| {
+            Ok(Aim {
+                at_ms: row.get::<_, i64>(0)? as f64,
+                seen_ms: row.get::<_, i64>(1)? as f64,
+                azimuth_deg: row.get(2)?,
+                elevation_deg: row.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// A move the user told of, for one made before Uplook noted where the dish points.
+    pub fn set_told_move(&self, dish: &str, from_ms: f64, to_ms: f64) -> Result<()> {
+        let value = format!(
+            "{} {} {}",
+            from_ms as i64,
+            to_ms as i64,
+            crate::now_ms() as i64
+        );
+        self.note(&format!("{TOLD_MOVE}{dish}"), &value)
+    }
+
+    /// The move, and when the user told of it.
+    pub fn told_move(&self, dish: &str) -> Result<Option<(Move, f64)>> {
+        let told = self.noted(&format!("{TOLD_MOVE}{dish}"))?;
+        Ok(told.and_then(|text| {
+            let mut times = text.split(' ').map_while(|time| time.parse().ok());
+            let (from_ms, to_ms, told_ms) = (times.next()?, times.next()?, times.next()?);
+            Some((
+                Move {
+                    from_ms,
+                    to_ms,
+                    aims: None,
+                },
+                told_ms,
+            ))
+        }))
+    }
+
+    pub fn add_speed_test(&self, dish: &str, result: &SpeedTestResult) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO speed_test VALUES (?,?,?,?)",
+            params![dish, result.at_ms as i64, result.down_mbps, result.up_mbps],
+        )?;
+        self.0.execute(
+            "DELETE FROM speed_test WHERE dish = ? AND at_ms < ?",
+            params![dish, (result.at_ms - EVENTS_KEPT_MS) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn speed_tests(&self, dish: &str) -> Result<Vec<SpeedTestResult>> {
+        let mut find = self.0.prepare_cached(
+            "SELECT at_ms, down_mbps, up_mbps FROM speed_test WHERE dish = ? ORDER BY at_ms",
+        )?;
+        let rows = find.query_map([dish], |row| {
+            Ok(SpeedTestResult {
+                at_ms: row.get::<_, i64>(0)? as f64,
+                down_mbps: row.get(1)?,
+                up_mbps: row.get(2)?,
+            })
+        })?;
+        rows.collect()
     }
 }

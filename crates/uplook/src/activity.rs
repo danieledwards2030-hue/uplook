@@ -46,6 +46,7 @@ pub struct Activity {
     loading: Option<Receiver<Result<Loaded, String>>>,
     asked: Option<(Instant, Range, String)>,
     shown: Option<Result<Loaded, String>>,
+    pattern: crate::insights::PatternCard,
 }
 
 impl Default for Activity {
@@ -57,6 +58,7 @@ impl Default for Activity {
             loading: None,
             asked: None,
             shown: None,
+            pattern: crate::insights::PatternCard::default(),
         }
     }
 }
@@ -193,6 +195,8 @@ impl Activity {
                     ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
                 });
             } else if let Some(dish_id) = dish {
+                self.pattern.show(ui, dish_id);
+                ui.add_space(12.0);
                 match &self.shown {
                     None => {
                         card(ui, "Recorded history", |ui| {

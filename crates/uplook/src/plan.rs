@@ -1,10 +1,11 @@
 //! The Starlink plan the chosen dish is on, and its data use by billing cycle.
 
 use crate::charts::{BarSeries, bar_chart};
+use crate::insights::{cycle_forecast, date};
 use crate::look::{
     AMBER, DOWN, GOOD, MUTED, TEXT, TRACK, card, chip, fact, outlined_button, segmented_control,
 };
-use chrono::{DateTime, Days, NaiveDate};
+use chrono::{Days, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::Value;
 use uplook_cloud::{ServiceLine, number};
@@ -18,15 +19,6 @@ pub struct Plan {
     back: usize,
     /// Off until asked, so a screenshot does not say where someone lives.
     personal: bool,
-}
-
-/// `2026-12-10` or a full timestamp.
-fn date(value: &Value) -> Option<NaiveDate> {
-    let text = value.as_str()?;
-    DateTime::parse_from_rfc3339(text)
-        .map(|at| at.date_naive())
-        .ok()
-        .or_else(|| text.get(..10)?.parse().ok())
 }
 
 fn shown(date: Option<NaiveDate>, format: &str) -> String {
@@ -163,6 +155,12 @@ impl Plan {
         if over > 0.0 {
             ui.add_space(6.0);
             fact(ui, "Over the allowance", &gb(over), AMBER);
+        }
+        if self.back == 0
+            && let Some(ahead) = cycle_forecast(usage)
+        {
+            ui.add_space(10.0);
+            ahead.show(ui);
         }
         ui.add_space(10.0);
         days(ui, start, &cycle["dailyData"]);

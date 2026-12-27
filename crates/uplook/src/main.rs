@@ -16,6 +16,7 @@ mod events;
 mod feed;
 mod globe_map;
 mod import_ui;
+mod insights;
 mod location;
 mod login;
 mod look;

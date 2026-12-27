@@ -85,6 +85,7 @@ pub enum Subview {
     SpeedTest,
     Satellites,
     SetupHelper,
+    CompareDishes,
 }
 
 pub struct App {
@@ -118,6 +119,8 @@ pub struct App {
     dish_location: crate::location::LocationPanel,
     satellites: crate::satellites::SatellitesView,
     setup_helper: crate::setup_helper::SetupHelper,
+    move_card: crate::insights::MoveCard,
+    compare: crate::insights::Compare,
 }
 
 impl App {
@@ -184,6 +187,8 @@ impl App {
             dish_location,
             satellites: crate::satellites::SatellitesView::default(),
             setup_helper: crate::setup_helper::SetupHelper::default(),
+            move_card: crate::insights::MoveCard::default(),
+            compare: crate::insights::Compare::default(),
         })
     }
 
@@ -450,6 +455,7 @@ impl App {
 
     fn dish_area(&mut self, ui: &mut egui::Ui) {
         let mut switch_dish: Option<String> = None;
+        let mut compare = false;
         let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
         // Draw icon on the left of the name even inside the wide top bar's right-to-left row.
         ui.horizontal(|ui| {
@@ -486,6 +492,10 @@ impl App {
                                             switch_dish = ov.dish_ids.get(at).cloned();
                                         }
                                     }
+                                    ui.separator();
+                                    if ui.selectable_label(false, "Compare dishes").clicked() {
+                                        compare = true;
+                                    }
                                 });
                         });
                     }
@@ -501,6 +511,8 @@ impl App {
                 if switch_dish.is_some() {
                     account.load(switch_dish);
                 }
+            } else if self.demo.is_some() {
+                compare = outlined_button(ui, "Compare dishes").clicked();
             } else if self.login_expired
                 && let Some(label) = self.expired.as_ref().and_then(|e| e.dish_label.as_deref())
             {
@@ -521,6 +533,9 @@ impl App {
                 }
             }
         });
+        if compare {
+            self.open_subview(Subview::CompareDishes, Page::Home);
+        }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -815,6 +830,35 @@ impl App {
         }
     }
 
+    fn compare_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(demo) = &self.demo {
+            let (dishes, days) = &demo.compared;
+            self.compare
+                .show(ui, dishes, Some(&demo.dish_id), Some(days));
+            return;
+        }
+        if self.login_expired {
+            self.expired_banner_inline(ui);
+            return;
+        }
+        let Some(account) = &self.account else {
+            empty_signin_state(
+                ui,
+                "Compare dishes",
+                "Use Sign in in the top bar to see your dishes side by side.",
+            );
+            return;
+        };
+        let (dishes, chosen) = {
+            let overview = account.overview();
+            (overview.glances.clone(), overview.dish.clone())
+        };
+        if let Some(dish) = self.compare.show(ui, &dishes, chosen.as_deref(), None) {
+            account.load(Some(dish));
+            self.show_page(Page::Home);
+        }
+    }
+
     fn speedtest_page(&mut self, ui: &mut egui::Ui) {
         if let Some(demo) = &self.demo {
             let summary = demo.speedtest_summary.clone();
@@ -895,14 +939,17 @@ impl App {
                     ui.add_space(10.0);
                     ui.scope(|ui| {
                         ui.set_opacity(0.6);
-                        dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
+                        dish_action =
+                            dish::show(ui, shown, &mut self.dish_location, &loc_ctx, None);
                     });
                 } else {
                     if self.account.is_none() && self.source == Source::Demo {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
-                    dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
+                    let moved =
+                        (self.demo.is_none() && !self.fake_mode).then_some(&mut self.move_card);
+                    dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx, moved);
                 }
                 match dish_action {
                     dish::DishAction::None => {}
@@ -1137,6 +1184,7 @@ impl App {
                     self.account.as_ref(),
                 );
             }
+            Subview::CompareDishes => self.compare_page(ui),
             Subview::Plan => self.plan_page(ui),
             Subview::SpeedTest => self.speedtest_page(ui),
             Subview::Satellites => {

@@ -6,6 +6,7 @@
 //! temp folder so the user's real Uplook folder is never touched.
 
 use crate::account::{MeshNodeInfo, Router, RouterConfigState};
+use crate::insights::{Day, Glance};
 use crate::speedtest::SpeedTestSummary;
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use serde_json::{Map, Value, json};
@@ -39,6 +40,7 @@ pub struct DemoData {
     pub dish_config: DishConfigState,
     pub router_config: RouterConfigState,
     pub speedtest_summary: SpeedTestSummary,
+    pub compared: (Vec<Glance>, Vec<Day>),
 }
 
 impl DemoData {
@@ -64,8 +66,50 @@ impl DemoData {
                 down_typical: Some(218.4),
                 up_typical: Some(24.6),
             },
+            compared: build_compared(now_ms),
         }
     }
+}
+
+fn build_compared(now_ms: f64) -> (Vec<Glance>, Vec<Day>) {
+    let home = Glance {
+        id: DEMO_DISH_ID.into(),
+        name: DEMO_DISH_NAME.into(),
+        reported_ms: now_ms - 20_000.0,
+        down_mbps: Some(42.3),
+        up_mbps: Some(6.1),
+        latency_ms: Some(27.0),
+        ping_loss: Some(0.002),
+        obstructed_pct: Some(0.06),
+        signal: Some(0.96),
+        uptime_s: Some(312_000.0),
+        alerts: Some(0),
+        ..Glance::default()
+    };
+    let travel = Glance {
+        id: "ut-demo-travel".into(),
+        name: "Travel Dish (Demo)".into(),
+        reported_ms: now_ms - 40_000.0,
+        down_mbps: Some(11.8),
+        up_mbps: Some(2.4),
+        latency_ms: Some(41.0),
+        ping_loss: Some(0.021),
+        obstructed_pct: Some(2.35),
+        signal: Some(0.71),
+        uptime_s: Some(9_400.0),
+        alerts: Some(1),
+        ..Glance::default()
+    };
+    let day = |dropouts, lost_s, gb| Day {
+        recorded_s: 86_100.0,
+        dropouts,
+        lost_s,
+        gb,
+    };
+    (
+        vec![home, travel],
+        vec![day(2, 9.0, 18.6), day(31, 214.0, 4.2)],
+    )
 }
 
 fn build_service_line() -> ServiceLine {

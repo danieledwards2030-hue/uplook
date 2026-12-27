@@ -570,6 +570,16 @@ impl SpeedTest {
                 partial: None,
             };
         } else {
+            if let Some(dish) = &self.active_dish {
+                account.keep_speed_test(
+                    dish.clone(),
+                    uplook_recorder::SpeedTestResult {
+                        at_ms: crate::feed::now_ms(),
+                        down_mbps: parsed.down.typical(),
+                        up_mbps: parsed.up.typical(),
+                    },
+                );
+            }
             self.phase = Phase::Done(CompletedResult {
                 down: parsed.down,
                 up: parsed.up,

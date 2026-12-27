@@ -32,6 +32,7 @@ pub fn show(
     shown: &Shown,
     location: &mut crate::location::LocationPanel,
     loc_ctx: &DishLocationContext<'_>,
+    moved: Option<&mut crate::insights::MoveCard>,
 ) -> DishAction {
     let mut action = DishAction::None;
     let status = &shown.status;
@@ -70,6 +71,10 @@ pub fn show(
             |ui| aim(ui, &aim_data, status, badge_color, verdict, loc_ctx.read),
         );
         ui.add_space(12.0);
+        if let (Some(moved), Some(dish)) = (moved, loc_ctx.dish_id) {
+            moved.show(ui, dish);
+            ui.add_space(12.0);
+        }
         card_header(
             ui,
             "Terminal",

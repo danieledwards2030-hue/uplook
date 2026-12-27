@@ -19,6 +19,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Obstruction time-lapse from hourly snapshots, a week back | Done |
 | Sky view with satellites passing overhead, and pass details | Done (full Satellites view opened from Home's sky view: CelesTrak OMM/GP CSV cached 6h only while view is open, stops on non-200, never sends location or runs in recorder, supports 6-digit NORAD IDs, background SGP4 propagation paused when hidden, smooth Overhead dome to 3D Globe, map zoom to 40x with bundled public-domain land, lakes, borders and place names (`tools/build-map.py`), satellites drawn as Starlink satellites facing their direction of travel, clickable details, dashed line from the dish to the likely connected satellite marked as an estimate, bundled demo sample) |
 | Alignment dials | Done |
+| Before and after a move | Done (on the Dish page: notes the dish's angle from status replies already read, 3° or more counts as a move, or the user can say which day; compares up to 7 recorded days each side, with finished speed tests now saved) |
+| Data forecast | Done (Home and Plan: pace of the last 7 full days; one notification a cycle if a plan's allowance will not last) |
+| When dropouts happen | Done (Activity: last 30 recorded days by local hour, obstructions apart from the rest; a pattern is claimed only when it is clear) |
+| Dishes side by side | Done (dish menu, "Compare dishes": from the account's own list and the recorded history, so no new requests) |
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done (with approximate Location card hidden until clicked: manual entry → `H3CellId` → registered address, labeled approximate, Open in Apple Maps, zero map tiles) |
 | Dish alerts, graded by severity | Done |

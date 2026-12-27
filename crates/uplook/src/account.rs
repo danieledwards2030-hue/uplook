@@ -2,6 +2,7 @@
 //! dish through Starlink, so it repeats only while the window is there to be read.
 
 use crate::feed::{RETENTION_MS, Shared, now_ms};
+use crate::insights::{Glance, cycle_forecast};
 use crate::login::Login;
 use crate::network;
 use serde_json::Value;
@@ -23,7 +24,7 @@ use uplook_core::telemetry::{
 };
 use uplook_recorder::dish_settings::{DishConfigState, parse_dish_config, save_dish_config};
 use uplook_recorder::host::client_matches_host;
-use uplook_recorder::{SkySnapshot, Store, Usage, is_device};
+use uplook_recorder::{SkySnapshot, SpeedTestResult, Store, Usage, is_device, notify};
 
 /// The cadence the user asked for, and the dish's own over a local network. Each asks
 /// only for the history, which holds every second since the last. Do not shorten it.
@@ -88,6 +89,8 @@ pub struct Overview {
     pub dish_names: Vec<Option<String>>,
     /// Each dish's ID (matching `reported_ms`).
     pub dish_ids: Vec<String>,
+    /// What the account's list says of every dish, in the same order.
+    pub glances: Arc<Vec<Glance>>,
     pub chosen: usize,
     pub dish: Option<String>,
     /// What the recorder kept of its log.
@@ -149,6 +152,7 @@ impl Default for Overview {
             reported_ms: Vec::new(),
             dish_names: Vec::new(),
             dish_ids: Vec::new(),
+            glances: Arc::default(),
             chosen: 0,
             dish: None,
             past_events: Arc::default(),
@@ -258,6 +262,10 @@ enum WorkerMsg {
         router_id: String,
         run_id: u64,
         reply: Sender<SpeedTestReply>,
+    },
+    KeepSpeedTest {
+        dish_id: String,
+        result: SpeedTestResult,
     },
     PollSpeedTest {
         dish_id: String,
@@ -603,6 +611,11 @@ impl AccountFeed {
         });
     }
 
+    /// Keep a finished speed test with the dish's history.
+    pub fn keep_speed_test(&self, dish_id: String, result: SpeedTestResult) {
+        let _ = self.load.send(WorkerMsg::KeepSpeedTest { dish_id, result });
+    }
+
     /// Read `dishGetConfig` once when Dish settings opens (user-initiated only).
     pub fn read_dish_config(&self, dish_id: String, reply: Sender<DishConfigReadOutcome>) {
         let _ = self.load.send(WorkerMsg::ReadDishConfig { dish_id, reply });
@@ -932,6 +945,11 @@ impl Worker {
                     reply,
                 } => {
                     self.run_start_speed_test(dish_id, router_id, run_id, &reply, wake);
+                }
+                WorkerMsg::KeepSpeedTest { dish_id, result } => {
+                    if let Some(store) = &self.store {
+                        let _ = store.add_speed_test(&dish_id, &result);
+                    }
                 }
                 WorkerMsg::PollSpeedTest {
                     dish_id,
@@ -2367,6 +2385,7 @@ impl Worker {
                 .iter()
                 .map(|d| self.dish_name_of(&d.id))
                 .collect();
+            overview.glances = Arc::new(self.glances());
             overview.chosen = chosen;
             overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
             overview.uptime_s = of("Uptime");
@@ -2392,8 +2411,59 @@ impl Worker {
                 .iter()
                 .map(|d| self.dish_name_of(&d.id))
                 .collect();
+            overview.glances = Arc::new(self.glances());
+            drop(overview);
+            self.warn_of_limits();
         }
         asked_dish
+    }
+
+    /// From the list that was read anyway, so that nothing more is asked of any dish.
+    fn glances(&self) -> Vec<Glance> {
+        let now = now_ms();
+        let of = |(at, dish): (usize, &Device)| {
+            let read = |column: &str| dish.get(column).and_then(number);
+            Glance {
+                id: dish.id.clone(),
+                name: self
+                    .dish_name_of(&dish.id)
+                    .unwrap_or_else(|| format!("Dish {}", at + 1)),
+                reported_ms: dish.reported_ms,
+                is_quiet: dish_is_quiet(dish.reported_ms, now),
+                down_mbps: read("DownlinkThroughput"),
+                up_mbps: read("UplinkThroughput"),
+                latency_ms: read("PingLatencyMsAvg"),
+                ping_loss: read("PingDropRateAvg"),
+                obstructed_pct: read("ObstructionPercentTime"),
+                signal: read("SignalQuality"),
+                uptime_s: read("Uptime"),
+                alerts: dish
+                    .get("ActiveAlerts")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+            }
+        };
+        self.dishes.iter().enumerate().map(of).collect()
+    }
+
+    /// Once a cycle for each plan that will not last it. Noted even with notifications off,
+    /// so that turning them on brings no old news.
+    fn warn_of_limits(&self) {
+        let Some(store) = &self.store else { return };
+        for line in &self.lines {
+            let Some(ahead) = cycle_forecast(&line.usage) else {
+                continue;
+            };
+            let (Some(warning), Some(number)) =
+                (ahead.warning(), line.plan["serviceLineNumber"].as_str())
+            else {
+                continue;
+            };
+            let key = format!("data-limit:{number}:{}", ahead.key());
+            if store.claim_notice(&key, now_ms()).unwrap_or(false) {
+                notify::rule_notice("Starlink data", &format!("{warning}."));
+            }
+        }
     }
 
     fn plan_of(&self, dish: &str) -> Option<Arc<ServiceLine>> {
@@ -2428,6 +2498,9 @@ impl Worker {
     fn read_status(&mut self, id: &str) -> Result<Value, CloudError> {
         let status = self.account.read(id, Read::DishStatus);
         if let Ok(status) = &status {
+            if let Some(store) = &self.store {
+                let _ = store.note_aim(id, status, now_ms());
+            }
             self.live.read().status = status.clone();
         }
         let mut overview = lock(&self.overview);

@@ -11,6 +11,7 @@ pub mod device_pause;
 pub mod energy_buckets;
 pub mod energy_summary;
 pub mod host_identity;
+pub mod insights;
 pub mod ip_address;
 pub mod latency_buckets;
 pub mod latency_summary;

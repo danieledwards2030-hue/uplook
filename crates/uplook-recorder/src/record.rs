@@ -424,6 +424,7 @@ fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut 
         });
     if let Some(status) = fetched_status {
         notify_dish_status(store, dish, kit, &status, now);
+        let _ = store.note_aim(dish, &status, now);
     }
     // Left unknown after a failure, so that the dish is asked again.
     let Some(router) = router else { return };
