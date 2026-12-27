@@ -38,6 +38,11 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   or account details to CelesTrak. Approximate dish location reuses `H3CellId` from
   telemetry and `serviceAddress.geoLocation` from the service line, with no new Starlink
   requests and no map tile requests.
+  Only while Setup Helper's Aim step is visible (never in demo mode, never in the
+  background recorder): the dish's status every 5 seconds for at most 15 minutes before
+  asking the user to continue, replacing the normal status read while active. Only when
+  Setup Helper's Sky step opens or the user clicks Refresh on that step: one
+  `dishGetObstructionMap` read.
 - Never let two recorders run against the same kit.
 
 ## The Starlink account

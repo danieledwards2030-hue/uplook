@@ -241,6 +241,12 @@ enum WorkerMsg {
         run_id: u64,
         reply: Sender<SpeedTestReply>,
     },
+    PollSetupAim {
+        dish_id: String,
+    },
+    RefreshObstructionMap {
+        dish_id: String,
+    },
     SetDevicePaused {
         dish_id: String,
         router_id: String,
@@ -667,6 +673,16 @@ impl AccountFeed {
         });
     }
 
+    /// One `dishGetStatus` read while Setup Helper's Aim step is visible (replaces normal status read).
+    pub fn poll_setup_aim(&self, dish_id: String) {
+        let _ = self.load.send(WorkerMsg::PollSetupAim { dish_id });
+    }
+
+    /// One `dishGetObstructionMap` read when Setup Helper's Sky step opens or Refresh is clicked.
+    pub fn refresh_obstruction_map(&self, dish_id: String) {
+        let _ = self.load.send(WorkerMsg::RefreshObstructionMap { dish_id });
+    }
+
     /// Call while the window can be seen. Loads when it is time, and returns how long
     /// to wait before calling again.
     pub fn keep_live(&self, network: bool) -> Duration {
@@ -1009,6 +1025,24 @@ impl Worker {
                     let out = self.run_set_custom_dns(dish_id, dish_name, router_id, nameservers);
                     let _ = reply.send(out);
                     wake();
+                }
+                WorkerMsg::PollSetupAim { dish_id } => {
+                    if self.showing.as_deref() == Some(dish_id.as_str())
+                        && let Ok(status) = self.account.read(&dish_id, Read::DishStatus)
+                    {
+                        self.live.read().status = status;
+                        self.status_read = Some(Instant::now());
+                        lock(&self.overview).loaded_ms = Some(now_ms());
+                        wake();
+                    }
+                }
+                WorkerMsg::RefreshObstructionMap { dish_id } => {
+                    if self.showing.as_deref() == Some(dish_id.as_str())
+                        && let Ok(map) = self.account.read(&dish_id, Read::ObstructionMap)
+                    {
+                        self.live.read().obstruction = Some(Arc::new(map));
+                        wake();
+                    }
                 }
             }
         }

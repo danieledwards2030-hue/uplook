@@ -27,6 +27,7 @@ mod rules_ui;
 mod satellites;
 mod selftest;
 mod settings;
+mod setup_helper;
 mod sky;
 mod speedtest;
 mod text;

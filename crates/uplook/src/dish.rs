@@ -18,17 +18,24 @@ pub struct DishLocationContext<'a> {
     pub plan: Option<&'a uplook_cloud::ServiceLine>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DishAction {
+    None,
+    OpenSettings,
+    OpenSetupHelper,
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     shown: &Shown,
     location: &mut crate::location::LocationPanel,
     loc_ctx: &DishLocationContext<'_>,
-) -> bool {
-    let mut open_settings = false;
+) -> DishAction {
+    let mut action = DishAction::None;
     let status = &shown.status;
     if !status.is_object() {
         ui.label(RichText::new("Your dish has not reported yet.").color(MUTED));
-        return false;
+        return DishAction::None;
     }
     let aim_data = alignment(status);
     let (badge_color, badge_text, verdict) = if !aim_data.is_valid {
@@ -65,9 +72,15 @@ pub fn show(
             ui,
             "Terminal",
             |ui| {
-                if crate::look::outlined_button(ui, "Dish settings").clicked() {
-                    open_settings = true;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if crate::look::outlined_button(ui, "Setup helper").clicked() {
+                        action = DishAction::OpenSetupHelper;
+                    }
+                    if crate::look::outlined_button(ui, "Dish settings").clicked() {
+                        action = DishAction::OpenSettings;
+                    }
+                });
             },
             |ui| {
                 let info = &status["deviceInfo"];
@@ -115,7 +128,7 @@ pub fn show(
             loc_ctx.plan,
         );
     });
-    open_settings
+    action
 }
 
 fn aim(ui: &mut egui::Ui, aim: &Alignment, status: &Value, color: Color32, verdict: &str) {

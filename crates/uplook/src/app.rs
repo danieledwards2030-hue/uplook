@@ -84,6 +84,7 @@ pub enum Subview {
     Plan,
     SpeedTest,
     Satellites,
+    SetupHelper,
 }
 
 pub struct App {
@@ -116,6 +117,7 @@ pub struct App {
     demo: Option<crate::demo::DemoData>,
     dish_location: crate::location::LocationPanel,
     satellites: crate::satellites::SatellitesView,
+    setup_helper: crate::setup_helper::SetupHelper,
 }
 
 impl App {
@@ -181,6 +183,7 @@ impl App {
             demo: None,
             dish_location,
             satellites: crate::satellites::SatellitesView::default(),
+            setup_helper: crate::setup_helper::SetupHelper::default(),
         })
     }
 
@@ -870,23 +873,30 @@ impl App {
                     h3_cell_id: h3_cell_id.as_ref(),
                     plan: plan.as_ref(),
                 };
-                let mut open_settings = false;
+                let mut dish_action = dish::DishAction::None;
                 if self.login_expired {
                     self.expired_banner_inline(ui);
                     ui.add_space(10.0);
                     ui.scope(|ui| {
                         ui.set_opacity(0.6);
-                        open_settings = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
+                        dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
                     });
                 } else {
                     if self.account.is_none() && self.source == Source::Demo {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
-                    open_settings = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
+                    dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx);
                 }
-                if open_settings {
-                    self.open_subview(Subview::DishSettings, Page::Home);
+                match dish_action {
+                    dish::DishAction::None => {}
+                    dish::DishAction::OpenSettings => {
+                        self.open_subview(Subview::DishSettings, Page::Home);
+                    }
+                    dish::DishAction::OpenSetupHelper => {
+                        self.setup_helper.mark_offered(self.demo.is_some());
+                        self.open_subview(Subview::SetupHelper, Page::Home);
+                    }
                 }
             }
             Subview::DishSettings => {
@@ -1174,6 +1184,103 @@ impl App {
                     self.open_subview(Subview::Dish, Page::Home);
                 }
             }
+            Subview::SetupHelper => {
+                let (
+                    dish_id,
+                    dish_name,
+                    dish_choices,
+                    chosen_dish,
+                    router_bypass,
+                    router_clients,
+                    dish_reachable,
+                    demo_mode,
+                ) = if let Some(demo) = &self.demo {
+                    (
+                        Some(demo.dish_id.clone()),
+                        demo.dish_name.clone(),
+                        vec![(0, demo.dish_name.clone())],
+                        0,
+                        false,
+                        demo.router.clients.clone(),
+                        true,
+                        true,
+                    )
+                } else if let Some(account) = &self.account {
+                    let ov = account.overview();
+                    let choices: Vec<(usize, String)> = ov
+                        .dish_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (i, format_dish_label(n.as_deref(), i)))
+                        .collect();
+                    let raw = ov
+                        .dish_names
+                        .get(ov.chosen)
+                        .and_then(|n| n.as_deref())
+                        .filter(|s| !s.is_empty());
+                    let name = format_dish_label(raw, ov.chosen);
+                    let bypass = ov
+                        .main_router
+                        .as_ref()
+                        .err()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains("bypass"));
+                    (
+                        ov.dish.clone(),
+                        name,
+                        choices,
+                        ov.chosen,
+                        bypass,
+                        ov.router.clients.clone(),
+                        !ov.dish_unreachable && !ov.dish_quiet,
+                        false,
+                    )
+                } else {
+                    (
+                        None,
+                        "Sample dish".to_owned(),
+                        Vec::new(),
+                        0,
+                        false,
+                        Vec::new(),
+                        true,
+                        true,
+                    )
+                };
+                let ctx = crate::setup_helper::SetupHelperContext {
+                    account: self.account.as_ref(),
+                    dish_id: dish_id.as_deref(),
+                    dish_name: &dish_name,
+                    dish_choices: &dish_choices,
+                    chosen_dish,
+                    shown,
+                    sky: &mut self.sky,
+                    router_bypass,
+                    router_clients: &router_clients,
+                    dish_reachable,
+                    demo_mode,
+                };
+                match self.setup_helper.show(ui, ctx) {
+                    crate::setup_helper::SetupAction::None => {}
+                    crate::setup_helper::SetupAction::Close => {
+                        self.setup_helper.on_leave();
+                        self.subview = None;
+                        self.page = Page::Home;
+                    }
+                    crate::setup_helper::SetupAction::SelectDish(idx) => {
+                        if let Some(account) = &self.account {
+                            account.load(idx);
+                        }
+                    }
+                    crate::setup_helper::SetupAction::OpenRouterSettings => {
+                        self.setup_helper.on_leave();
+                        self.open_subview(Subview::RouterSettings, Page::Network);
+                    }
+                    crate::setup_helper::SetupAction::OpenSpeedTest => {
+                        self.setup_helper.on_leave();
+                        self.open_subview(Subview::SpeedTest, Page::Home);
+                    }
+                }
+            }
         }
     }
 }
@@ -1288,10 +1395,31 @@ impl eframe::App for App {
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         // Router is read ONLY while Network page is showing (never on subviews/other tabs).
         let network = self.subview.is_none() && self.page == Page::Network;
+        let setup_visible = !minimized && matches!(self.subview, Some((Subview::SetupHelper, _)));
+        let aim_wait = if setup_visible {
+            let (dish_id, status_val) = if let Some(account) = &self.account {
+                let ov = account.overview();
+                let status = account.live.read().status.clone();
+                (ov.dish.clone(), status)
+            } else {
+                (None, serde_json::Value::Null)
+            };
+            self.setup_helper.tick_aim_poll(
+                self.demo.is_some() || self.account.is_none(),
+                self.account.as_ref(),
+                dish_id.as_deref(),
+                &status_val,
+            )
+        } else {
+            self.setup_helper.on_leave();
+            None
+        };
         let account = self
             .account_shown()
             .or(self.account.as_ref().filter(|_| network));
-        if !minimized && let Some(account) = account {
+        if let Some(wait) = aim_wait {
+            ctx.request_repaint_after(wait);
+        } else if !minimized && let Some(account) = account {
             ctx.request_repaint_after(account.keep_live(network));
         }
         let sat_visible = !minimized && matches!(self.subview, Some((Subview::Satellites, _)));
@@ -1566,6 +1694,60 @@ impl eframe::App for App {
                                         |d| d.speedtest_summary.clone(),
                                     ),
                                 };
+                                if self.account.is_some()
+                                    && !self.login_expired
+                                    && self.demo.is_none()
+                                    && self.setup_helper.should_offer_after_signin(false)
+                                {
+                                    egui::Frame::new()
+                                        .fill(SURFACE)
+                                        .corner_radius(egui::CornerRadius::same(14))
+                                        .inner_margin(Margin::symmetric(16, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Run the setup helper?")
+                                                            .strong()
+                                                            .color(TEXT)
+                                                            .size(14.0),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Walk through checking your dish, aiming, sky map, router, speed test, and alerts. Your dish must already be online (new kits are activated in the Starlink app).",
+                                                        )
+                                                        .color(MUTED)
+                                                        .size(12.0),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if crate::look::primary_button(
+                                                            ui,
+                                                            "Start setup helper",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.setup_helper.mark_offered(false);
+                                                            pending_subview = Some((
+                                                                Subview::SetupHelper,
+                                                                Page::Home,
+                                                            ));
+                                                        }
+                                                        if outlined_button(ui, "Skip").clicked() {
+                                                            self.setup_helper.mark_offered(false);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(10.0);
+                                }
                                 match self.overview.show(ui, &shown, &mut self.sky, &ctx_info) {
                                     HomeAction::None => {}
                                     HomeAction::Refresh => pending_refresh = Some(chosen),
