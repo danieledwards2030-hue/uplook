@@ -7,6 +7,7 @@ use crate::network;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -29,6 +30,8 @@ use uplook_recorder::{SkySnapshot, Store, Usage, is_device};
 const LIVE_EVERY: Duration = Duration::from_secs(5);
 /// Everything that moves slower than that: the dish's status and last report.
 const STATUS_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait after a failure while the dish is being aimed.
+const AIM_RETRY_EVERY: Duration = Duration::from_secs(10);
 /// Plans and data use move slowest of all.
 const PLAN_EVERY: Duration = Duration::from_secs(15 * 60);
 /// The router is asked only while its page shows. Its speeds are averages over fifteen
@@ -99,6 +102,12 @@ pub struct Overview {
     /// The plan the chosen dish is on.
     pub plan: Option<Arc<ServiceLine>>,
     pub loaded_ms: Option<f64>,
+    /// When the dish's status, which holds its aim, was last read.
+    pub status_ms: Option<f64>,
+    /// The last try to read that status failed.
+    pub status_failed: bool,
+    /// The sky map the Setup Helper asked for.
+    pub map_read: MapRead,
     pub error: Option<String>,
     /// Technical error detail shown on hover only (dish id redacted).
     pub error_detail: Option<String>,
@@ -120,6 +129,15 @@ pub struct Overview {
     finished: Option<Instant>,
 }
 
+/// Where a sky map the user asked for has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapRead {
+    Idle,
+    Asking,
+    Done,
+    Failed,
+}
+
 impl Default for Overview {
     fn default() -> Self {
         Self {
@@ -139,6 +157,9 @@ impl Default for Overview {
             router: Arc::default(),
             plan: None,
             loaded_ms: None,
+            status_ms: None,
+            status_failed: false,
+            map_read: MapRead::Idle,
             error: None,
             error_detail: None,
             dish_offline_streak: 0,
@@ -240,9 +261,6 @@ enum WorkerMsg {
         router_id: String,
         run_id: u64,
         reply: Sender<SpeedTestReply>,
-    },
-    PollSetupAim {
-        dish_id: String,
     },
     RefreshObstructionMap {
         dish_id: String,
@@ -403,6 +421,8 @@ pub struct AccountFeed {
     pub live: Shared,
     overview: Arc<Mutex<Overview>>,
     load: Sender<WorkerMsg>,
+    /// The Setup Helper's Aim step is showing, so the dish's status is read with its history.
+    aiming: Arc<AtomicBool>,
 }
 
 impl AccountFeed {
@@ -436,11 +456,13 @@ impl AccountFeed {
             live: Shared::default(),
             overview: Arc::new(Mutex::new(initial_overview)),
             load,
+            aiming: Arc::default(),
         };
         let worker = Worker {
             account,
             live: feed.live.clone(),
             overview: feed.overview.clone(),
+            aiming: feed.aiming.clone(),
             held: TelemetryAccumulator::new(RETENTION_MS),
             dishes: Vec::new(),
             showing: None,
@@ -673,14 +695,23 @@ impl AccountFeed {
         });
     }
 
-    /// One `dishGetStatus` read while Setup Helper's Aim step is visible (replaces normal status read).
-    pub fn poll_setup_aim(&self, dish_id: String) {
-        let _ = self.load.send(WorkerMsg::PollSetupAim { dish_id });
+    /// While the Setup Helper's Aim step is showing, each timed load reads the dish's status
+    /// too. The worker looks when it starts a load, so leaving the step drops a waiting read.
+    pub fn set_aiming(&self, aiming: bool) {
+        self.aiming.store(aiming, Ordering::Relaxed);
     }
 
     /// One `dishGetObstructionMap` read when Setup Helper's Sky step opens or Refresh is clicked.
     pub fn refresh_obstruction_map(&self, dish_id: String) {
-        let _ = self.load.send(WorkerMsg::RefreshObstructionMap { dish_id });
+        let mut overview = self.overview();
+        if overview.map_read != MapRead::Asking
+            && self
+                .load
+                .send(WorkerMsg::RefreshObstructionMap { dish_id })
+                .is_ok()
+        {
+            overview.map_read = MapRead::Asking;
+        }
     }
 
     /// Call while the window can be seen. Loads when it is time, and returns how long
@@ -690,7 +721,13 @@ impl AccountFeed {
         let Some(finished) = overview.finished.filter(|_| !overview.busy) else {
             return LIVE_EVERY;
         };
-        let every = (LIVE_EVERY * 2u32.pow(overview.failures.min(4))).min(STATUS_EVERY);
+        // Someone standing at the dish is waiting on it, so look again sooner.
+        let longest = if self.aiming.load(Ordering::Relaxed) {
+            AIM_RETRY_EVERY
+        } else {
+            STATUS_EVERY
+        };
+        let every = (LIVE_EVERY * 2u32.pow(overview.failures.min(4))).min(longest);
         if let Some(left) = every
             .checked_sub(finished.elapsed())
             .filter(|d| !d.is_zero())
@@ -777,6 +814,7 @@ struct Worker {
     account: Account,
     live: Shared,
     overview: Arc<Mutex<Overview>>,
+    aiming: Arc<AtomicBool>,
     held: TelemetryAccumulator,
     dishes: Vec<Device>,
     showing: Option<String>,
@@ -1026,23 +1064,25 @@ impl Worker {
                     let _ = reply.send(out);
                     wake();
                 }
-                WorkerMsg::PollSetupAim { dish_id } => {
-                    if self.showing.as_deref() == Some(dish_id.as_str())
-                        && let Ok(status) = self.account.read(&dish_id, Read::DishStatus)
-                    {
-                        self.live.read().status = status;
-                        self.status_read = Some(Instant::now());
-                        lock(&self.overview).loaded_ms = Some(now_ms());
-                        wake();
-                    }
-                }
                 WorkerMsg::RefreshObstructionMap { dish_id } => {
-                    if self.showing.as_deref() == Some(dish_id.as_str())
-                        && let Ok(map) = self.account.read(&dish_id, Read::ObstructionMap)
-                    {
-                        self.live.read().obstruction = Some(Arc::new(map));
-                        wake();
-                    }
+                    let map_read = if self.showing.as_deref() == Some(dish_id.as_str()) {
+                        match self.account.read(&dish_id, Read::ObstructionMap) {
+                            Ok(map) => {
+                                self.live.read().obstruction = Some(Arc::new(map));
+                                MapRead::Done
+                            }
+                            Err(error) => {
+                                if error == CloudError::SignedOut {
+                                    lock(&self.overview).signed_out = true;
+                                }
+                                MapRead::Failed
+                            }
+                        }
+                    } else {
+                        MapRead::Idle
+                    };
+                    lock(&self.overview).map_read = map_read;
+                    wake();
                 }
             }
         }
@@ -2247,7 +2287,10 @@ impl Worker {
             && !due(self.status_read, STATUS_EVERY)
             && let Some(id) = self.showing.clone()
         {
-            return self.read_history(&id, None);
+            if self.aiming.load(Ordering::Relaxed) {
+                self.read_status(&id)?;
+            }
+            return self.read_history(&id);
         }
         // The list can come back in another order, so hold on to the dish itself.
         let wanted = self.dishes.get(asked.dish).map(|dish| dish.id.clone());
@@ -2275,6 +2318,9 @@ impl Worker {
             self.router_log_read = None;
             let mut overview = lock(&self.overview);
             overview.loaded_ms = None;
+            overview.status_ms = None;
+            overview.status_failed = false;
+            overview.map_read = MapRead::Idle;
             overview.dish = Some(dish.id.clone());
             overview.past_events = Arc::default();
             overview.skies = Arc::default();
@@ -2336,7 +2382,7 @@ impl Worker {
         self.plan_of(dish).and_then(|line| line.dish_name(dish))
     }
 
-    fn read_history(&mut self, id: &str, status: Option<Value>) -> Result<(), CloudError> {
+    fn read_history(&mut self, id: &str) -> Result<(), CloudError> {
         let history = self.account.read(id, Read::DishHistory)?;
         // Longer ago than the dish remembers: the recorder may have what is between.
         let newest = self.held.samples().last().map_or(0.0, |s| s.timestamp_ms);
@@ -2350,17 +2396,30 @@ impl Worker {
             self.held = TelemetryAccumulator::new(RETENTION_MS);
             self.held.seed(&kept);
         }
-        self.live.record(&mut self.held, &history, status);
+        self.live.record(&mut self.held, &history, None);
         lock(&self.overview).loaded_ms = Some(now_ms());
         Ok(())
     }
 
+    fn read_status(&mut self, id: &str) -> Result<Value, CloudError> {
+        let status = self.account.read(id, Read::DishStatus);
+        if let Ok(status) = &status {
+            self.live.read().status = status.clone();
+        }
+        let mut overview = lock(&self.overview);
+        overview.status_failed = status.is_err();
+        if status.is_ok() {
+            overview.status_ms = Some(now_ms());
+        }
+        status
+    }
+
     fn ask_dish(&mut self, id: &str, wake: &dyn Fn()) -> Result<(), CloudError> {
-        let status = self.account.read(id, Read::DishStatus)?;
+        let status = self.read_status(id)?;
         // Now, while the times it gives its routers are fresh.
         self.main_router = main_router(&status);
         lock(&self.overview).main_router = self.main_router.clone().map_err(str::to_owned);
-        self.read_history(id, Some(status))?;
+        self.read_history(id)?;
         self.status_read = Some(Instant::now());
         if let Some(store) = &self.store {
             let (events, skies) = (store.events(id), store.skies(id));

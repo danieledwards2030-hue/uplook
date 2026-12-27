@@ -264,36 +264,12 @@ fn read(
 }
 
 fn check_sky_reminders(folder: &Path, now_ms: f64) {
-    let path = folder.join("setup-helper.json");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return;
+    let body = match crate::setup_state::take_due_reminders(folder, now_ms) {
+        0 => return,
+        1 => "Open Setup helper → Check the sky to review your updated obstruction map.",
+        _ => "Open Setup helper → Check the sky to review your dishes' updated obstruction maps.",
     };
-    let Ok(mut doc) = serde_json::from_str::<Value>(&text) else {
-        return;
-    };
-    let Some(dishes) = doc["dishes"].as_object_mut() else {
-        return;
-    };
-    let mut fired = 0usize;
-    for entry in dishes.values_mut() {
-        if let Some(due_ms) = entry["sky_reminder_ms"].as_f64()
-            && now_ms >= due_ms
-        {
-            if let Some(obj) = entry.as_object_mut() {
-                obj.remove("sky_reminder_ms");
-            }
-            fired += 1;
-        }
-    }
-    if fired > 0 {
-        let _ = uplook_cloud::write_private_json(folder, "setup-helper.json", &doc);
-        let body = if fired == 1 {
-            "Open Setup helper → Check the sky to review your updated obstruction map."
-        } else {
-            "Open Setup helper → Check the sky to review your dishes' updated obstruction maps."
-        };
-        notify::device_notice("Time to check your sky map", body);
-    }
+    notify::device_notice("Time to check your sky map", body);
 }
 
 fn read_dish(

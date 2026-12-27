@@ -3,7 +3,7 @@
 //!   `UplookRecorder.app` inside `Contents/Library/LoginItems/`, OFF until the user turns it on.
 //! - Standard builds: uses a LaunchAgent plist on macOS or a desktop entry on Linux.
 
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
 use crate::record::is_running;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -413,9 +413,4 @@ fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
         std::thread::spawn(move || child.wait());
     }
     Ok(())
-}
-
-#[cfg(all(target_os = "macos", not(feature = "app-store")))]
-fn start_with_desktop(_app: &Path, _folder: &Path) -> Result<(), String> {
-    unreachable!("desktop entries are Linux-only")
 }

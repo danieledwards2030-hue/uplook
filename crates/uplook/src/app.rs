@@ -1,4 +1,4 @@
-use crate::account::{AccountFeed, Router};
+use crate::account::{AccountFeed, MapRead, Router};
 use crate::activity::Activity;
 use crate::alerts::Alerts;
 use crate::dish;
@@ -687,9 +687,13 @@ impl App {
                 login_expired: false,
                 fake_mode: false,
                 demo_mode: true,
+                notifications_off: false,
             };
             if self.network.show(ui, &router, &main_router, &nctx) {
                 self.open_subview(Subview::RouterSettings, Page::Network);
+            }
+            if self.network.take_open_settings() {
+                self.page = Page::Settings;
             }
             return;
         }
@@ -707,6 +711,7 @@ impl App {
                     login_expired: true,
                     fake_mode: self.fake_mode,
                     demo_mode: false,
+                    notifications_off: false,
                 };
                 ui.scope(|ui| {
                     ui.set_opacity(0.6);
@@ -751,9 +756,13 @@ impl App {
             login_expired: false,
             fake_mode: self.fake_mode,
             demo_mode: false,
+            notifications_off: !self.alerts.notification_state().requested(),
         };
         if self.network.show(ui, &router, &main_router, &nctx) {
             self.open_subview(Subview::RouterSettings, Page::Network);
+        }
+        if self.network.take_open_settings() {
+            self.page = Page::Settings;
         }
     }
 
@@ -1185,13 +1194,24 @@ impl App {
                 }
             }
             Subview::SetupHelper => {
+                if self.login_expired {
+                    self.expired_banner_inline(ui);
+                    ui.add_space(10.0);
+                    empty_signin_state(
+                        ui,
+                        "Setup helper",
+                        "Use Sign in again in the top bar to carry on where you left off.",
+                    );
+                    return;
+                }
+                let mut aim_read = (None, false, MapRead::Idle);
                 let (
                     dish_id,
                     dish_name,
                     dish_choices,
                     chosen_dish,
                     router_bypass,
-                    router_clients,
+                    router,
                     dish_reachable,
                     demo_mode,
                 ) = if let Some(demo) = &self.demo {
@@ -1201,12 +1221,13 @@ impl App {
                         vec![(0, demo.dish_name.clone())],
                         0,
                         false,
-                        demo.router.clients.clone(),
+                        Some(std::sync::Arc::new(demo.router.clone())),
                         true,
                         true,
                     )
                 } else if let Some(account) = &self.account {
                     let ov = account.overview();
+                    aim_read = (ov.status_ms, ov.status_failed, ov.map_read);
                     let choices: Vec<(usize, String)> = ov
                         .dish_names
                         .iter()
@@ -1230,8 +1251,8 @@ impl App {
                         choices,
                         ov.chosen,
                         bypass,
-                        ov.router.clients.clone(),
-                        !ov.dish_unreachable && !ov.dish_quiet,
+                        Some(ov.router.clone()).filter(|router| router.read_ms.is_some()),
+                        !ov.dish_unreachable && !ov.dish_quiet && !ov.internet_unreachable,
                         false,
                     )
                 } else {
@@ -1241,7 +1262,7 @@ impl App {
                         Vec::new(),
                         0,
                         false,
-                        Vec::new(),
+                        None,
                         true,
                         true,
                     )
@@ -1255,7 +1276,15 @@ impl App {
                     shown,
                     sky: &mut self.sky,
                     router_bypass,
-                    router_clients: &router_clients,
+                    router_clients: router.as_ref().map(|router| router.clients.as_slice()),
+                    speedtest: self.demo.as_ref().map_or_else(
+                        || self.speedtest.summary(),
+                        |demo| demo.speedtest_summary.clone(),
+                    ),
+                    notifications: self.alerts.notification_state().clone(),
+                    status_ms: aim_read.0,
+                    status_failed: aim_read.1,
+                    map_read: aim_read.2,
                     dish_reachable,
                     demo_mode,
                 };
@@ -1274,6 +1303,14 @@ impl App {
                     crate::setup_helper::SetupAction::OpenRouterSettings => {
                         self.setup_helper.on_leave();
                         self.open_subview(Subview::RouterSettings, Page::Network);
+                    }
+                    crate::setup_helper::SetupAction::SetNotifications(on) => {
+                        self.alerts.set_notifications_enabled(on);
+                    }
+                    crate::setup_helper::SetupAction::OpenSettings => {
+                        self.setup_helper.on_leave();
+                        self.subview = None;
+                        self.page = Page::Settings;
                     }
                     crate::setup_helper::SetupAction::OpenSpeedTest => {
                         self.setup_helper.on_leave();
@@ -1396,30 +1433,21 @@ impl eframe::App for App {
         // Router is read ONLY while Network page is showing (never on subviews/other tabs).
         let network = self.subview.is_none() && self.page == Page::Network;
         let setup_visible = !minimized && matches!(self.subview, Some((Subview::SetupHelper, _)));
-        let aim_wait = if setup_visible {
-            let (dish_id, status_val) = if let Some(account) = &self.account {
-                let ov = account.overview();
-                let status = account.live.read().status.clone();
-                (ov.dish.clone(), status)
-            } else {
-                (None, serde_json::Value::Null)
-            };
-            self.setup_helper.tick_aim_poll(
-                self.demo.is_some() || self.account.is_none(),
-                self.account.as_ref(),
-                dish_id.as_deref(),
-                &status_val,
-            )
-        } else {
+        if !matches!(self.subview, Some((Subview::SetupHelper, _))) {
             self.setup_helper.on_leave();
-            None
-        };
+        }
+        if let Some(account) = &self.account {
+            let dish = account.dish();
+            let visible = setup_visible && self.demo.is_none();
+            let aiming =
+                self.setup_helper
+                    .is_aiming(visible, dish.as_deref(), &account.live.read().status);
+            account.set_aiming(aiming);
+        }
         let account = self
             .account_shown()
             .or(self.account.as_ref().filter(|_| network));
-        if let Some(wait) = aim_wait {
-            ctx.request_repaint_after(wait);
-        } else if !minimized && let Some(account) = account {
+        if !minimized && let Some(account) = account {
             ctx.request_repaint_after(account.keep_live(network));
         }
         let sat_visible = !minimized && matches!(self.subview, Some((Subview::Satellites, _)));

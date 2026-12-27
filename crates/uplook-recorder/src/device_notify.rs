@@ -6,13 +6,11 @@
 
 use crate::host::{DevicePrefs, detect_host_identity, host_key_set};
 use crate::store::Store;
-use crate::{notify, usage};
+use crate::{notify, shared_json, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
 use std::path::Path;
-use uplook_cloud::write_private_json;
 use uplook_core::client_rates::usage_key;
 
 const FILE_NAME: &str = "device-notify.json";
@@ -59,28 +57,12 @@ pub struct DeviceNotifyFile {
     pub dishes: HashMap<String, DishDeviceNotify>,
 }
 
-fn with_lock<T>(folder: &Path, f: impl FnOnce() -> T) -> Result<T, String> {
-    let lock = File::create(folder.join(LOCK_NAME)).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    let out = f();
-    let _ = lock.unlock();
-    Ok(out)
-}
-
 pub fn load(folder: &Path) -> DeviceNotifyFile {
-    fs::read_to_string(folder.join(FILE_NAME))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    shared_json::load(folder, FILE_NAME)
 }
 
 pub fn update(folder: &Path, mutator: impl FnOnce(&mut DeviceNotifyFile)) -> Result<(), String> {
-    with_lock(folder, || {
-        let mut data = load(folder);
-        mutator(&mut data);
-        write_private_json(folder, FILE_NAME, &data)
-    })?
-    .map_err(|e| e.to_string())
+    shared_json::update(folder, FILE_NAME, LOCK_NAME, mutator)
 }
 
 pub fn set_notify_new(folder: &Path, dish_id: &str, on: bool) -> Result<(), String> {
@@ -182,7 +164,7 @@ pub fn process_client_read(
     let mut watched_joined: Vec<String> = Vec::new();
     let mut watched_left: Vec<String> = Vec::new();
 
-    let _ = update(folder, |data| {
+    let saved = update(folder, |data| {
         let dish = data.dishes.entry(dish_id.to_owned()).or_default();
 
         // First complete list for this dish: remember every live device AND every device
@@ -254,8 +236,8 @@ pub fn process_client_read(
             if let Some((label, ck)) = present_map.get(&cid) {
                 dish.missed_reads.remove(&cid);
                 let is_host = host_keys.contains(ck);
-                let was_present = dish.present_client_ids.insert(cid);
-                if !was_present && !is_host && !sleep_gap {
+                let came_back = dish.present_client_ids.insert(cid);
+                if came_back && !is_host && !sleep_gap {
                     watched_joined.push(label.clone());
                 }
             } else if !sleep_gap && dish.present_client_ids.contains(&cid) {
@@ -274,6 +256,10 @@ pub fn process_client_read(
             }
         }
     });
+    // Unsaved, the same change would be seen and announced again at every read.
+    if saved.is_err() {
+        return;
+    }
 
     if !new_joined.is_empty() {
         let title = if new_joined.len() == 1 {

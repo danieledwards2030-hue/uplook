@@ -100,6 +100,24 @@ pub struct Network {
     demo_notify_seeded: bool,
     device_notify_loaded_ms: Option<f64>,
     focus_rename: bool,
+    open_settings: bool,
+}
+
+/// Say why device alerts would not arrive. True when the user wants to go to Settings.
+fn device_alert_warning(ui: &mut egui::Ui, recording_off: bool, notifications_off: bool) -> bool {
+    let missing = match (recording_off, notifications_off) {
+        (false, false) => return false,
+        (true, false) => "Background recording is off, so device alerts won't arrive.",
+        (false, true) => "Notifications are off, so device alerts won't arrive.",
+        (true, true) => {
+            "Background recording and notifications are off, so device alerts won't arrive."
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(missing).color(AMBER).size(11.5));
+        ui.link(RichText::new("Open Settings").size(11.5)).clicked()
+    })
+    .inner
 }
 
 impl Default for Network {
@@ -131,6 +149,7 @@ impl Default for Network {
             demo_notify_seeded: false,
             device_notify_loaded_ms: None,
             focus_rename: false,
+            open_settings: false,
         }
     }
 }
@@ -143,6 +162,7 @@ pub struct NetworkContext<'a> {
     pub login_expired: bool,
     pub fake_mode: bool,
     pub demo_mode: bool,
+    pub notifications_off: bool,
 }
 
 pub fn key(client: &Value) -> String {
@@ -242,6 +262,11 @@ fn disambiguated_names(devices: &[&Value]) -> HashMap<String, String> {
 }
 
 impl Network {
+    /// True once after the user clicked a link to Settings.
+    pub fn take_open_settings(&mut self) -> bool {
+        std::mem::take(&mut self.open_settings)
+    }
+
     pub fn use_temp_prefs_folder(&mut self, folder: Option<PathBuf>) {
         self.prefs_folder = folder;
         self.prefs = DevicePrefs::load(self.prefs_folder.as_ref());
@@ -603,6 +628,7 @@ impl Network {
             .and_then(|d| self.device_notify.dishes.get(d))
             .cloned()
             .unwrap_or_default();
+        let alerts_blocked = !nctx.demo_mode && nctx.notifications_off;
         let recording_off = !nctx.demo_mode
             && self
                 .prefs_folder
@@ -771,6 +797,7 @@ impl Network {
                     can_write,
                     &dish_notify,
                     recording_off,
+                    alerts_blocked,
                     &mut pending_pause_modal,
                     &mut pending_unpause,
                     &mut pending_rename,
@@ -842,15 +869,7 @@ impl Network {
                         .color(MUTED)
                         .size(11.5),
                     );
-                    if recording_off {
-                        ui.label(
-                            RichText::new(
-                                "Background recording is off, so device alerts won't run until you turn it on in Settings.",
-                            )
-                            .color(AMBER)
-                            .size(11.5),
-                        );
-                    }
+                    self.open_settings |= device_alert_warning(ui, recording_off, alerts_blocked);
                     ui.add_space(6.0);
                     if devices.is_empty() {
                         let others = router.clients.len();
@@ -1811,6 +1830,7 @@ impl Network {
         can_write: bool,
         dish_notify: &uplook_recorder::device_notify::DishDeviceNotify,
         recording_off: bool,
+        alerts_blocked: bool,
         pending_pause: &mut Option<PendingPause>,
         pending_unpause: &mut Option<Value>,
         pending_rename: &mut Option<(Value, String)>,
@@ -1990,15 +2010,7 @@ impl Network {
                     .color(MUTED)
                     .size(11.5),
                 );
-                if recording_off {
-                    ui.label(
-                        RichText::new(
-                            "Background recording is off, so alerts won't run until you turn it on in Settings.",
-                        )
-                        .color(AMBER)
-                        .size(11.5),
-                    );
-                }
+                self.open_settings |= device_alert_warning(ui, recording_off, alerts_blocked);
             } else {
                 ui.label(
                     RichText::new(

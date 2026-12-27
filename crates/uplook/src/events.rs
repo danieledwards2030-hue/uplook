@@ -5,10 +5,26 @@ use crate::text::text;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, CornerRadius, Margin, RichText};
 use serde_json::Value;
-use uplook_core::alert_definitions::{AlertFlags, AlertSource, resolve_alerts, sort_by_severity};
+use uplook_core::alert_definitions::{
+    AlertFlags, AlertSource, AlertState, resolve_alerts, sort_by_severity,
+};
 use uplook_core::telemetry::{
     EventKind, OutageEvent, Severity, canonical_cause, outage_event_kind,
 };
+
+/// The alerts a device's status reports now, worst first.
+pub fn firing(status: &Value, source: AlertSource) -> Vec<AlertState> {
+    let flags = status["alerts"].as_object().map(|flags| {
+        flags
+            .iter()
+            .map(|(name, on)| (name.clone(), on == true))
+            .collect::<AlertFlags>()
+    });
+    let mut firing = resolve_alerts(source.specs(), flags.as_ref(), source);
+    firing.retain(|alert| alert.active);
+    sort_by_severity(&mut firing);
+    firing
+}
 
 pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
     let whose = match source {
@@ -20,15 +36,7 @@ pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
         ui.label(RichText::new(format!("{whose} has not reported yet.")).color(MUTED));
         return;
     }
-    let flags = status["alerts"].as_object().map(|flags| {
-        flags
-            .iter()
-            .map(|(name, on)| (name.clone(), on == true))
-            .collect::<AlertFlags>()
-    });
-    let mut firing = resolve_alerts(source.specs(), flags.as_ref(), source);
-    firing.retain(|alert| alert.active);
-    sort_by_severity(&mut firing);
+    let firing = firing(status, source);
     if firing.is_empty() {
         egui::Frame::new()
             .fill(GOOD.gamma_multiply(0.10))

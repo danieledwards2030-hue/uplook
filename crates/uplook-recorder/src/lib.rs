@@ -10,6 +10,8 @@ pub mod migrate;
 pub mod notify;
 mod record;
 pub mod rules;
+pub mod setup_state;
+mod shared_json;
 mod store;
 mod usage;
 
