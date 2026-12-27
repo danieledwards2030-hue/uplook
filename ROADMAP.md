@@ -17,7 +17,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Bringing in history from the original Dishylink | To do |
 | Obstruction map as a sky dome | Done; read once per dish, colours to refine |
 | Obstruction time-lapse from hourly snapshots, a week back | Done |
-| Sky view with satellites passing overhead, and pass details | Done (full Satellites view opened from Home's sky view: CelesTrak OMM/GP CSV cached 6h only while view is open, stops on non-200, never sends location or runs in recorder, supports 6-digit NORAD IDs, background SGP4 propagation paused when hidden, smooth Overhead dome to 3D Globe zoom with bundled public-domain Natural Earth 110m coastlines, clickable details, `"Estimate"` highlight, bundled demo sample) |
+| Sky view with satellites passing overhead, and pass details | Done (full Satellites view opened from Home's sky view: CelesTrak OMM/GP CSV cached 6h only while view is open, stops on non-200, never sends location or runs in recorder, supports 6-digit NORAD IDs, background SGP4 propagation paused when hidden, smooth Overhead dome to 3D Globe, map zoom to 40x with bundled public-domain land, lakes, borders and place names (`tools/build-map.py`), satellites drawn as Starlink satellites facing their direction of travel, clickable details, dashed line from the dish to the likely connected satellite marked as an estimate, bundled demo sample) |
 | Alignment dials | Done |
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done (with approximate Location card hidden until clicked: manual entry → `H3CellId` → registered address, labeled approximate, Open in Apple Maps, zero map tiles) |

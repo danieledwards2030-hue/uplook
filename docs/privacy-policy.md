@@ -24,7 +24,7 @@ When you sign in to your Starlink account, Uplook retrieves information from Sta
 
 - Dish status, latency, throughput, power draw, alignment, obstruction map, outage events, and firmware/config settings.
 - Service plan name, billing cycle dates, and daily data usage totals.
-- Approximate dish location from data already returned by Starlink (`H3CellId` area cell from telemetry or the registered service address coordinates on your service line), or an approximate location you type in yourself. This is **hidden until you click "Show location"**, never written to logs or debug data, and never sent to CelesTrak or any map tile service (Uplook bundles public-domain coastline outlines locally). Apple Maps opens only if you click **"Open in Apple Maps"**.
+- Approximate dish location from data already returned by Starlink (`H3CellId` area cell from telemetry or the registered service address coordinates on your service line), or an approximate location you type in yourself. This is **hidden until you click "Show location"**, never written to logs or debug data, and never sent to CelesTrak or any map tile service (Uplook bundles its public-domain map locally). Apple Maps opens only if you click **"Open in Apple Maps"**.
 - Router status, firmware version, country code, mesh node names/trust status, custom DNS servers, and connected device names, MAC/IP addresses, signal levels, and byte counters.
 - Your Mac's current local network interface IP and MAC addresses (read via `getifaddrs` strictly to avoid pausing this Mac with a network rule).
 

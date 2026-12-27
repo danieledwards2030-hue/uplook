@@ -7,13 +7,15 @@
 //! - Computes SGP4 positions on a background thread and pauses immediately when hidden.
 //! - Demo mode uses the bundled sample CSV (`assets/starlink-sample.csv`) and contacts nothing.
 //! - Smoothly zooms between the Overhead dome (with obstruction map) and a 3D Globe
-//!   drawn with bundled public-domain Natural Earth 110m coastlines (zero map tiles).
+//!   whose map is bundled (`globe_map`), so no map service is contacted.
 
+use crate::globe_map::{GlobeView, full_radius, outlined_text, unit};
 use crate::location::DishLocation;
 use crate::look::{
     AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, SURFACE, SURFACE_ALT, TEXT,
     outlined_button, text_button,
 };
+use crate::satellite_icon::SatelliteIcon;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Margin, Pos2, RichText, Sense, Stroke, vec2,
@@ -25,7 +27,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use uplook_cloud::write_private_json;
@@ -49,21 +51,14 @@ const CACHE_RECHECK_EVERY: Duration = Duration::from_secs(3600);
 const WGS84_A_KM: f64 = 6378.137;
 const WGS84_F: f64 = 1.0 / 298.257_223_563;
 const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
-const GLOBE_SAT_SCALE: f32 = 1.0 / 6371.0;
-
-/// Public-domain Natural Earth 110m coastlines (134 polylines, zero map tile requests).
-static COASTLINES: LazyLock<Vec<Vec<[f32; 3]>>> = LazyLock::new(|| {
-    let raw: Vec<Vec<[f64; 2]>> =
-        serde_json::from_str(include_str!("../../../assets/coastlines.json"))
-            .expect("bundled coastlines.json is valid");
-    raw.into_iter()
-        .map(|line| {
-            line.into_iter()
-                .map(|[lon_deg, lat_deg]| latlon_to_unit_ecef(lat_deg, lon_deg))
-                .collect()
-        })
-        .collect()
-});
+const EARTH_RADIUS_KM: f32 = 6371.0;
+/// How fast the Earth turns, in radians a second.
+const EARTH_TURN: f64 = 7.292_115e-5;
+/// How far ahead a satellite's heading is taken.
+const HEADING_SECONDS: f64 = 5.0;
+/// How far the globe can be enlarged. Closer than this the bundled map looks coarse.
+const MAX_ZOOM: f32 = 40.0;
+const SAT_TINT: Color32 = Color32::from_rgb(236, 242, 255);
 
 /// Bundled sample GP CSV for Demo mode (contacts nothing).
 const DEMO_CSV: &str = include_str!("../../../assets/starlink-sample.csv");
@@ -108,6 +103,10 @@ pub struct SatPoint {
     pub distance_km: f32,
     pub azimuth_deg: f32,
     pub elevation_deg: f32,
+    /// Where it will be a few seconds from now, relative to the Earth's radius.
+    pub ahead: [f32; 3],
+    /// The direction it will be in a few seconds from now: east, north, up.
+    pub ahead_enu: [f32; 3],
     pub is_estimate: bool,
 }
 
@@ -149,15 +148,6 @@ struct LoadedCatalog {
     epoch_ms: Option<f64>,
     is_demo: bool,
     fetch_error: Option<String>,
-}
-
-/// Convert geodetic `(lat_deg, lon_deg)` to right-handed ECEF unit vector.
-fn latlon_to_unit_ecef(lat_deg: f64, lon_deg: f64) -> [f32; 3] {
-    let lat = lat_deg.to_radians();
-    let lon = lon_deg.to_radians();
-    let (slat, clat) = lat.sin_cos();
-    let (slon, clon) = lon.sin_cos();
-    [(clat * clon) as f32, (clat * slon) as f32, slat as f32]
 }
 
 fn observer_ecef(lat_deg: f64, lon_deg: f64) -> [f64; 3] {
@@ -622,20 +612,32 @@ fn propagate_all(
         let lat_deg = ez.atan2(ex.hypot(ey)).to_degrees() as f32;
         let alt_km = (r - WGS84_A_KM).max(0.0) as f32;
 
-        let (distance_km, azimuth_deg, elevation_deg) =
+        // The same place a few seconds later, with the Earth turning beneath it.
+        let ahead_km = [
+            ex + (c_g * vx + s_g * vy + EARTH_TURN * ey) * HEADING_SECONDS,
+            ey + (-s_g * vx + c_g * vy - EARTH_TURN * ex) * HEADING_SECONDS,
+            ez + vz * HEADING_SECONDS,
+        ];
+        let ahead = ahead_km.map(|v| (v / r) as f32);
+
+        let (distance_km, azimuth_deg, elevation_deg, ahead_enu) =
             if let Some(([ox, oy, oz], slat, clat, slon, clon)) = obs_frame {
-                let dx = ex - ox;
-                let dy = ey - oy;
-                let dz = ez - oz;
-                let east = -slon * dx + clon * dy;
-                let north = -slat * clon * dx - slat * slon * dy + clat * dz;
-                let up = clat * clon * dx + clat * slon * dy + slat * dz;
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                // East, north and up as seen from the dish, and the distance.
+                let seen = |[x, y, z]: [f64; 3]| {
+                    let (dx, dy, dz) = (x - ox, y - oy, z - oz);
+                    let east = -slon * dx + clon * dy;
+                    let north = -slat * clon * dx - slat * slon * dy + clat * dz;
+                    let up = clat * clon * dx + clat * slon * dy + slat * dz;
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                    ([east / dist, north / dist, up / dist], dist)
+                };
+                let ([east, north, up], dist) = seen([ex, ey, ez]);
                 let az = east.atan2(north).to_degrees().rem_euclid(360.0);
-                let el = (up / dist.max(1e-6)).clamp(-1.0, 1.0).asin().to_degrees();
-                (dist as f32, az as f32, el as f32)
+                let el = up.clamp(-1.0, 1.0).asin().to_degrees();
+                let next = seen(ahead_km).0.map(|v| v as f32);
+                (dist as f32, az as f32, el as f32, next)
             } else {
-                (0.0, 0.0, -90.0)
+                (0.0, 0.0, -90.0, [0.0; 3])
             };
 
         if observer.is_some() && elevation_deg >= 0.0 {
@@ -675,6 +677,8 @@ fn propagate_all(
             distance_km,
             azimuth_deg,
             elevation_deg,
+            ahead,
+            ahead_enu,
             is_estimate: false,
         });
     }
@@ -810,6 +814,9 @@ pub struct SatellitesView {
     dome_pitch: f32,
     globe_yaw: f32,
     globe_pitch: f32,
+    /// 1.0 shows the whole globe.
+    globe_zoom: f32,
+    icon: SatelliteIcon,
     globe_initialized_for: Option<(i32, i32)>,
     selected_norad: Option<u64>,
     last_observer: Option<(f64, f64)>,
@@ -835,6 +842,8 @@ impl Default for SatellitesView {
             dome_pitch: 0.48,
             globe_yaw: -2.14,
             globe_pitch: 0.55,
+            globe_zoom: 1.0,
+            icon: SatelliteIcon::default(),
             globe_initialized_for: None,
             selected_norad: None,
             last_observer: None,
@@ -981,8 +990,7 @@ impl SatellitesView {
             let bucket = ((lat.round() as i32), (lon.round() as i32));
             if self.globe_initialized_for != Some(bucket) {
                 self.globe_initialized_for = Some(bucket);
-                self.globe_yaw = lon.to_radians() as f32;
-                self.globe_pitch = (lat.to_radians() as f32).clamp(-1.25, 1.25);
+                self.center_globe(lat, lon);
             }
             self.initial_mode_chosen = true;
         } else if !self.initial_mode_chosen && self.snapshot.is_some() {
@@ -1018,6 +1026,7 @@ impl SatellitesView {
             }
             if view_toggle_pill(ui, "Globe", !overhead_active).clicked() {
                 self.blend_target = 1.0;
+                self.globe_zoom = 1.0;
             }
             if let Some(snap) = &self.snapshot {
                 ui.add_space(8.0);
@@ -1128,13 +1137,20 @@ impl SatellitesView {
             let (rect, response) = ui
                 .allocate_exact_size(vec2(canvas_w.max(240.0), canvas_h), Sense::click_and_drag());
 
-            // Scroll zooms smoothly between Overhead (0.0) and Globe (1.0).
-            if response.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-                if scroll.abs() > 0.1 {
-                    let delta = -scroll * 0.0025;
-                    self.blend_target = (self.blend_target + delta).clamp(0.0, 1.0);
-                    self.blend = self.blend_target;
+            // Scrolling out of Overhead leads to the globe, and from there it zooms the map.
+            if let Some(pointer) = response.hover_pos() {
+                let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+                if self.blend_target >= 1.0 {
+                    let factor = (scroll * 0.004).exp() * pinch;
+                    if (factor - 1.0).abs() > 1e-4 {
+                        self.zoom_globe(rect, pointer, factor);
+                    }
+                } else {
+                    let delta = -scroll * 0.0025 + (1.0 - pinch);
+                    if delta.abs() > 2.5e-4 {
+                        self.blend_target = (self.blend_target + delta).clamp(0.0, 1.0);
+                        self.blend = self.blend_target;
+                    }
                 }
             }
 
@@ -1143,14 +1159,14 @@ impl SatellitesView {
                 self.dome_yaw -= drag.x * 0.006;
                 self.dome_pitch = (self.dome_pitch + drag.y * 0.006).clamp(0.25, 1.52);
             } else {
-                self.globe_yaw -= drag.x * 0.006;
-                self.globe_pitch = (self.globe_pitch + drag.y * 0.006).clamp(-1.45, 1.45);
+                self.turn_globe(-drag / (full_radius(rect) * self.globe_zoom));
             }
 
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 14.0, CANVAS);
 
             let (overhead_alpha, globe_alpha) = crossfade_alphas(self.blend);
+            let snapshot = self.snapshot.clone();
             let mut overhead_hits: Vec<(u64, Pos2, f32)> = Vec::new();
             let mut globe_hits: Vec<(u64, Pos2, f32)> = Vec::new();
 
@@ -1159,7 +1175,7 @@ impl SatellitesView {
                     &painter,
                     rect,
                     location,
-                    self.snapshot.as_deref(),
+                    snapshot.as_deref(),
                     globe_alpha,
                     &mut globe_hits,
                 );
@@ -1170,7 +1186,8 @@ impl SatellitesView {
                     rect,
                     obstruction_map,
                     dish_status,
-                    self.snapshot.as_deref(),
+                    location.is_some(),
+                    snapshot.as_deref(),
                     overhead_alpha,
                     &mut overhead_hits,
                 );
@@ -1219,43 +1236,77 @@ impl SatellitesView {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.label(RichText::new("Overhead").color(MUTED).size(11.5));
-            let mut z = self.blend_target;
-            if ui
-                .add(egui::Slider::new(&mut z, 0.0..=1.0).show_value(false))
-                .changed()
-            {
-                self.blend_target = z;
-                self.blend = z;
-            }
-            ui.label(RichText::new("Globe").color(MUTED).size(11.5));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                crate::look::dot(ui, GOOD);
-                ui.label(
-                    RichText::new("Estimate (likely connected)")
-                        .color(MUTED)
-                        .size(11.5),
+            let globe = self.blend_target >= 0.5;
+            if globe {
+                ui.label(RichText::new("Zoom").color(MUTED).size(11.5));
+                ui.add(
+                    egui::Slider::new(&mut self.globe_zoom, 1.0..=MAX_ZOOM)
+                        .logarithmic(true)
+                        .show_value(false),
                 );
-            });
+                if let Some((lat, lon)) = obs
+                    && text_button(ui, "Center on dish").clicked()
+                {
+                    self.center_globe(lat, lon);
+                }
+            }
+            if location.is_some() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    crate::look::dot(ui, GOOD);
+                    ui.label(
+                        RichText::new("Likely connected (estimate)")
+                            .color(MUTED)
+                            .size(11.5),
+                    );
+                });
+            }
             ui.label(
-                RichText::new("Drag to rotate · Scroll to zoom · Click a satellite")
-                    .color(MUTED)
-                    .size(11.5),
+                RichText::new(if globe {
+                    "Drag to rotate · Scroll to zoom · Click a satellite"
+                } else {
+                    "Drag to rotate · Scroll out for the globe · Click a satellite"
+                })
+                .color(MUTED)
+                .size(11.5),
             );
         });
 
         out_action
     }
 
+    fn center_globe(&mut self, lat: f64, lon: f64) {
+        self.globe_yaw = lon.to_radians() as f32;
+        // Seen a little from the side, so the line up to the satellite shows.
+        let tilt = -0.4 * (lat.signum() as f32) / self.globe_zoom;
+        self.globe_pitch = (lat.to_radians() as f32 + tilt).clamp(-1.45, 1.45);
+    }
+
+    /// Turn the globe by a distance on its surface, in Earth radii.
+    fn turn_globe(&mut self, by: egui::Vec2) {
+        self.globe_yaw += by.x / self.globe_pitch.cos().max(0.25);
+        self.globe_pitch = (self.globe_pitch - by.y).clamp(-1.45, 1.45);
+    }
+
+    /// Zoom, keeping what is under the pointer in place.
+    fn zoom_globe(&mut self, rect: egui::Rect, pointer: Pos2, factor: f32) {
+        let before = self.globe_zoom;
+        self.globe_zoom = (before * factor).clamp(1.0, MAX_ZOOM);
+        let offset = (pointer - rect.center()) / full_radius(rect);
+        if offset.length() < before * 0.8 {
+            self.turn_globe(offset * (1.0 / before - 1.0 / self.globe_zoom));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_overhead(
-        &self,
+        &mut self,
         painter: &egui::Painter,
         rect: egui::Rect,
         obstruction_map: Option<&Arc<Value>>,
         dish_status: &Value,
+        has_location: bool,
         snapshot: Option<&Snapshot>,
         alpha: f32,
         hit_targets: &mut Vec<(u64, Pos2, f32)>,
@@ -1373,60 +1424,96 @@ impl SatellitesView {
             }
         }
 
-        // Starlink satellites above the horizon.
-        if let Some(snap) = snapshot {
-            for sat in &snap.satellites {
-                if sat.elevation_deg < 0.0 {
-                    continue;
-                }
-                let az = sat.azimuth_deg.to_radians();
-                let el = sat.elevation_deg.to_radians();
-                let r = el.cos();
-                let (e, n, u) = (az.sin() * r, az.cos() * r, el.sin());
-                let Some((p, _)) = project_enu(e, n, u) else {
-                    continue;
-                };
-                let is_sel = self.selected_norad == Some(sat.norad_id);
-                let in_view = sat.elevation_deg >= IN_VIEW_MIN_ELEVATION_DEG;
-                let (color, dot_r) = if sat.is_estimate {
-                    (GOOD.gamma_multiply(alpha), 6.0)
-                } else if is_sel {
-                    (PRIMARY.gamma_multiply(alpha), 5.5)
-                } else if in_view {
-                    (
-                        Color32::from_rgb(190, 215, 255).gamma_multiply(0.94 * alpha),
-                        3.8,
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(148, 165, 192).gamma_multiply(0.32 * alpha),
-                        2.8,
-                    )
-                };
-                if sat.is_estimate || is_sel {
-                    painter.circle_stroke(
-                        p,
-                        dot_r + 4.0,
-                        Stroke::new(1.5, color.gamma_multiply(0.65)),
-                    );
-                }
-                painter.circle_filled(p, dot_r, color);
-                if sat.is_estimate {
-                    painter.text(
-                        p + vec2(0.0, -14.0),
-                        Align2::CENTER_BOTTOM,
-                        "Estimate",
-                        FontId::proportional(11.0),
-                        GOOD.gamma_multiply(alpha),
-                    );
-                }
-                hit_targets.push((sat.norad_id, p, dot_r));
+        // Starlink satellites above the horizon, and the dish under the middle of the dome.
+        let mut batch = self.icon.batch(painter.ctx());
+        let mut link = None;
+        for sat in snapshot.iter().flat_map(|s| &s.satellites) {
+            if sat.elevation_deg < 0.0 {
+                continue;
             }
+            let az = sat.azimuth_deg.to_radians();
+            let el = sat.elevation_deg.to_radians();
+            let r = el.cos();
+            let Some((p, _)) = project_enu(az.sin() * r, az.cos() * r, el.sin()) else {
+                continue;
+            };
+            let [e, n, u] = sat.ahead_enu;
+            let heading = project_enu(e, n, u).map_or(vec2(0.0, -1.0), |(q, _)| q - p);
+            let is_sel = self.selected_norad == Some(sat.norad_id);
+            let in_view = sat.elevation_deg >= IN_VIEW_MIN_ELEVATION_DEG;
+            let (width, strength) = match () {
+                () if sat.is_estimate => (38.0, 1.0),
+                () if is_sel => (34.0, 1.0),
+                () if in_view => (30.0, 0.95),
+                () => (16.0, 0.3),
+            };
+            if is_sel {
+                let ring = Stroke::new(1.5, PRIMARY.gamma_multiply(0.8 * alpha));
+                painter.circle_stroke(p, width * 0.62, ring);
+            }
+            if sat.is_estimate {
+                link = Some((p, heading, width));
+            } else {
+                batch.add(p, width, heading, SAT_TINT.gamma_multiply(strength * alpha));
+            }
+            hit_targets.push((sat.norad_id, p, width * 0.4));
+        }
+        batch.draw(painter);
+        let dish = project_enu(0.0, 0.0, 0.0).map(|(p, _)| p);
+        if let (Some(dish), Some(link)) = (dish, link) {
+            self.draw_link(painter, dish, link, alpha);
+        }
+        if let Some(dish) = dish
+            && has_location
+        {
+            draw_dish(painter, dish, alpha);
+            let at = dish + vec2(0.0, 12.0);
+            outlined_text(
+                painter,
+                at,
+                Align2::CENTER_TOP,
+                "Your dish",
+                11.5,
+                AMBER,
+                alpha,
+            );
         }
     }
 
+    /// The likely connected satellite and a line to it. Dashed, because it is a guess.
+    fn draw_link(
+        &mut self,
+        painter: &egui::Painter,
+        dish: Pos2,
+        (sat, heading, width): (Pos2, egui::Vec2, f32),
+        alpha: f32,
+    ) {
+        let glow = Stroke::new(6.0, GOOD.gamma_multiply(0.16 * alpha));
+        painter.line_segment([dish, sat], glow);
+        let line = Stroke::new(2.0, GOOD.gamma_multiply(alpha));
+        painter.extend(egui::Shape::dashed_line(&[dish, sat], line, 7.0, 4.0));
+        painter.circle_filled(sat, width * 0.62, GOOD.gamma_multiply(0.14 * alpha));
+        painter.circle_stroke(
+            sat,
+            width * 0.62,
+            Stroke::new(1.5, GOOD.gamma_multiply(0.8 * alpha)),
+        );
+        let mut batch = self.icon.batch(painter.ctx());
+        batch.add(sat, width, heading, Color32::WHITE.gamma_multiply(alpha));
+        batch.draw(painter);
+        outlined_text(
+            painter,
+            sat - vec2(0.0, width * 0.62 + 3.0),
+            Align2::CENTER_BOTTOM,
+            "Likely connected (estimate)",
+            11.5,
+            GOOD,
+            alpha,
+        );
+    }
+
     fn draw_globe(
-        &self,
+        &mut self,
         painter: &egui::Painter,
         rect: egui::Rect,
         location: Option<&DishLocation>,
@@ -1434,167 +1521,81 @@ impl SatellitesView {
         alpha: f32,
         hit_targets: &mut Vec<(u64, Pos2, f32)>,
     ) {
-        let radius = rect.width().min(rect.height()) * 0.36;
-        let center = rect.center();
-        let (slon, clon) = self.globe_yaw.sin_cos();
-        let (slat, clat) = self.globe_pitch.sin_cos();
-
-        // Project ECEF point (normalized Earth radius = 1.0) onto orthographic screen.
-        let project_ecef = |p: [f32; 3]| -> (Pos2, f32) {
-            // Rotate so longitude `globe_yaw` faces +X.
-            let x1 = p[0] * clon + p[1] * slon;
-            let y1 = -p[0] * slon + p[1] * clon;
-            let z1 = p[2];
-            // Tilt so latitude `globe_pitch` faces viewer (+X).
-            let depth = x1 * clat + z1 * slat;
-            let up = -x1 * slat + z1 * clat;
-            let right = y1;
-            (
-                Pos2::new(center.x + right * radius, center.y - up * radius),
-                depth,
-            )
-        };
-
-        // Globe ocean fill & subtle rim.
-        painter.circle_filled(
-            center,
-            radius,
-            Color32::from_rgb(20, 29, 44).gamma_multiply(alpha),
+        let view = GlobeView::new(
+            rect,
+            self.globe_yaw,
+            self.globe_pitch,
+            self.globe_zoom,
+            alpha,
         );
-        painter.circle_stroke(
-            center,
-            radius,
-            Stroke::new(1.2, OUTLINE.gamma_multiply(0.6 * alpha)),
-        );
+        view.draw_ground(painter);
 
-        // Subtle graticule (every 30°).
-        let grat_stroke = Stroke::new(0.7, OUTLINE.gamma_multiply(0.22 * alpha));
-        for lat in [-60.0_f64, -30.0, 0.0, 30.0, 60.0] {
-            let mut seg = Vec::new();
-            for lon_step in (-180..=180).step_by(6) {
-                let (pos, depth) = project_ecef(latlon_to_unit_ecef(lat, lon_step as f64));
-                if depth >= 0.0 {
-                    seg.push(pos);
-                } else if seg.len() >= 2 {
-                    painter.line(std::mem::take(&mut seg), grat_stroke);
-                } else {
-                    seg.clear();
-                }
+        // Heights are exaggerated on the whole globe, and less so the closer the view is.
+        let lift = (1.0 + 1.5 / view.zoom) / EARTH_RADIUS_KM;
+        let fit = (full_radius(rect) / 190.0).clamp(0.55, 1.3);
+        let width = (7.0 * fit * view.zoom.powf(0.45)).min(30.0);
+        let strength = (0.62 + 0.1 * (view.zoom - 1.0)).min(0.95);
+        let mut batch = self.icon.batch(painter.ctx());
+        let mut link = None;
+        for sat in snapshot.iter().flat_map(|s| &s.satellites) {
+            let height = 1.0 + (sat.alt_km * lift).clamp(0.03, 0.45);
+            let (pos, depth) = view.project(sat.ecef_unit.map(|v| v * height));
+            let behind = depth < 0.0 && pos.distance(view.center) < view.radius;
+            if behind || !rect.expand(width).contains(pos) {
+                continue;
             }
-            if seg.len() >= 2 {
-                painter.line(seg, grat_stroke);
+            let heading = view.project(sat.ahead.map(|v| v * height)).0 - pos;
+            let is_sel = self.selected_norad == Some(sat.norad_id);
+            if sat.is_estimate && depth >= 0.0 {
+                link = Some((pos, heading, (width * 1.6).max(22.0)));
+            } else if is_sel {
+                let wide = (width * 1.5).max(20.0);
+                let ring = Stroke::new(1.5, PRIMARY.gamma_multiply(0.8 * alpha));
+                painter.circle_stroke(pos, wide * 0.62, ring);
+                batch.add(pos, wide, heading, Color32::WHITE.gamma_multiply(alpha));
+            } else {
+                let dim = if depth >= 0.0 { strength } else { 0.35 };
+                batch.add(pos, width, heading, SAT_TINT.gamma_multiply(dim * alpha));
             }
-        }
-        for lon in (0..360).step_by(30) {
-            let mut seg = Vec::new();
-            for lat_step in (-84..=84).step_by(6) {
-                let (pos, depth) = project_ecef(latlon_to_unit_ecef(lat_step as f64, lon as f64));
-                if depth >= 0.0 {
-                    seg.push(pos);
-                } else if seg.len() >= 2 {
-                    painter.line(std::mem::take(&mut seg), grat_stroke);
-                } else {
-                    seg.clear();
-                }
-            }
-            if seg.len() >= 2 {
-                painter.line(seg, grat_stroke);
+            if depth >= -0.2 {
+                hit_targets.push((sat.norad_id, pos, width * 0.4));
             }
         }
+        batch.draw(painter);
 
-        // Bundled public-domain Natural Earth 110m coastlines (zero map tiles).
-        let coast_stroke = Stroke::new(
-            1.1,
-            Color32::from_rgb(138, 165, 196).gamma_multiply(0.78 * alpha),
-        );
-        for line in COASTLINES.iter() {
-            let mut seg = Vec::new();
-            for &unit in line {
-                let (pos, depth) = project_ecef(unit);
-                if depth >= 0.0 {
-                    seg.push(pos);
-                } else if seg.len() >= 2 {
-                    painter.line(std::mem::take(&mut seg), coast_stroke);
-                } else {
-                    seg.clear();
-                }
+        let mut taken = Vec::new();
+        let dish = location
+            .map(|loc| view.project(unit(loc.lat, loc.lon)))
+            .filter(|(_, depth)| *depth >= 0.0);
+        if let Some((pos, _)) = dish {
+            if let Some(link) = link {
+                self.draw_link(painter, pos, link, alpha);
+                let (sat, _, wide) = link;
+                let label = sat - vec2(0.0, wide * 0.62 + 10.0);
+                taken.push(egui::Rect::from_center_size(label, vec2(160.0, 18.0)));
+                taken.push(egui::Rect::from_center_size(sat, vec2(wide, wide) * 1.3));
             }
-            if seg.len() >= 2 {
-                painter.line(seg, coast_stroke);
-            }
+            draw_dish(painter, pos, alpha);
+            let at = pos + vec2(0.0, 12.0);
+            let below = Align2::CENTER_TOP;
+            taken.push(outlined_text(
+                painter,
+                at,
+                below,
+                "Dish (approx.)",
+                11.5,
+                AMBER,
+                alpha,
+            ));
         }
-
-        // Dish approximate location pin on the globe.
-        if let Some(loc) = location {
-            let (pos, depth) = project_ecef(latlon_to_unit_ecef(loc.lat, loc.lon));
-            if depth >= 0.0 {
-                painter.circle_stroke(
-                    pos,
-                    8.0,
-                    Stroke::new(1.5, AMBER.gamma_multiply(0.8 * alpha)),
-                );
-                painter.circle_filled(pos, 3.6, AMBER.gamma_multiply(alpha));
-                painter.text(
-                    pos + vec2(0.0, 12.0),
-                    Align2::CENTER_TOP,
-                    "Dish (approx.)",
-                    FontId::proportional(11.0),
-                    AMBER.gamma_multiply(alpha),
-                );
-            }
-        }
-
-        // Every Starlink satellite orbiting around the globe.
-        if let Some(snap) = snapshot {
-            for sat in &snap.satellites {
-                // Exaggerate LEO altitude slightly (~2.5x) so dots clearly float above the surface.
-                let orb_r = 1.0 + (sat.alt_km * GLOBE_SAT_SCALE * 2.5).clamp(0.08, 0.45);
-                let scaled = [
-                    sat.ecef_unit[0] * orb_r,
-                    sat.ecef_unit[1] * orb_r,
-                    sat.ecef_unit[2] * orb_r,
-                ];
-                let (pos, depth) = project_ecef(scaled);
-                // Clip satellites hidden behind the solid Earth sphere.
-                let screen_r_sq = (pos.x - center.x).powi(2) + (pos.y - center.y).powi(2);
-                if depth < 0.0 && screen_r_sq < radius * radius {
-                    continue;
-                }
-                let is_sel = self.selected_norad == Some(sat.norad_id);
-                let (color, dot_r) = if sat.is_estimate {
-                    (GOOD.gamma_multiply(alpha), 5.0)
-                } else if is_sel {
-                    (PRIMARY.gamma_multiply(alpha), 4.6)
-                } else {
-                    let dim = if depth >= 0.0 { 0.85 } else { 0.42 };
-                    (
-                        Color32::from_rgb(176, 208, 255).gamma_multiply(dim * alpha),
-                        2.3,
-                    )
-                };
-                if sat.is_estimate || is_sel {
-                    painter.circle_stroke(
-                        pos,
-                        dot_r + 3.5,
-                        Stroke::new(1.4, color.gamma_multiply(0.7)),
-                    );
-                }
-                painter.circle_filled(pos, dot_r, color);
-                if sat.is_estimate && depth >= 0.0 {
-                    painter.text(
-                        pos + vec2(0.0, -11.0),
-                        Align2::CENTER_BOTTOM,
-                        "Estimate",
-                        FontId::proportional(10.5),
-                        GOOD.gamma_multiply(alpha),
-                    );
-                }
-                if depth >= -0.2 {
-                    hit_targets.push((sat.norad_id, pos, dot_r));
-                }
-            }
-        }
+        view.draw_names(painter, &mut taken);
     }
+}
+
+fn draw_dish(painter: &egui::Painter, at: Pos2, alpha: f32) {
+    let ring = Stroke::new(1.5, AMBER.gamma_multiply(0.8 * alpha));
+    painter.circle_stroke(at, 8.0, ring);
+    painter.circle_filled(at, 3.6, AMBER.gamma_multiply(alpha));
 }
 
 fn view_toggle_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -1660,12 +1661,16 @@ fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> b
                     crate::look::fact(
                         ui,
                         "Direction",
-                        &format!(
-                            "{} ({:.0}° · {:.0}° up)",
-                            compass_dir(sat.azimuth_deg),
-                            sat.azimuth_deg,
-                            sat.elevation_deg
-                        ),
+                        &if sat.elevation_deg >= 0.0 {
+                            format!(
+                                "{} ({:.0}° · {:.0}° up)",
+                                compass_dir(sat.azimuth_deg),
+                                sat.azimuth_deg,
+                                sat.elevation_deg
+                            )
+                        } else {
+                            "Below the horizon".to_owned()
+                        },
                         TEXT,
                     );
                     crate::look::fact(
