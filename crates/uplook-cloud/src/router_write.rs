@@ -3,7 +3,7 @@
 //! follows the same pre-read -> check -> single write -> single read-back sequence.
 
 use crate::{Account, CloudError, MAX_DEVICE_NAME_CHARS, router_config_is_complete};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
@@ -141,6 +141,49 @@ pub fn write_private_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> st
     Ok(())
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct EmptyOkState {
+    #[serde(default)]
+    confirmed: HashSet<String>,
+    /// Client IDs whose `clientConfigs` entry was created solely by Uplook's own pause.
+    #[serde(default)]
+    only_uplook_pauses: HashMap<String, HashSet<u64>>,
+}
+
+fn load_empty_ok_state(folder: Option<&Path>) -> EmptyOkState {
+    let Some(text) = folder.and_then(|dir| fs::read_to_string(dir.join(EMPTY_OK_FILE)).ok()) else {
+        return EmptyOkState::default();
+    };
+    if let Ok(state) = serde_json::from_str::<EmptyOkState>(&text) {
+        return state;
+    }
+    // Backward compatibility with legacy plain HashSet<String> JSON array.
+    let confirmed = serde_json::from_str::<HashSet<String>>(&text).unwrap_or_default();
+    EmptyOkState {
+        confirmed,
+        only_uplook_pauses: HashMap::new(),
+    }
+}
+
+fn is_only_uplook_pause_entry(entry: &Value, uplook_cids: &HashSet<u64>) -> bool {
+    let Some(cid) = entry["clientId"].as_u64() else {
+        return false;
+    };
+    if !uplook_cids.contains(&cid) {
+        return false;
+    }
+    let has_name = entry["givenName"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_name {
+        return false;
+    }
+    match entry["weeklyBlockSchedules"].as_array() {
+        Some(scheds) => scheds.iter().all(|s| s["groupId"] == "_permanent"),
+        None => true,
+    }
+}
+
 /// Per-router last complete `clientConfigs` list, stored on disk with user-only permissions
 /// (`0600` on Unix) so missing/shortened lists are caught even across restarts and for
 /// disconnected devices. Never print or log its contents.
@@ -148,9 +191,9 @@ pub fn write_private_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> st
 pub struct SavedRouterConfigs {
     folder: Option<PathBuf>,
     routers: HashMap<String, Vec<Value>>,
-    /// Router IDs where the user confirmed no device has been renamed, paused, or scheduled.
-    /// Automatically forgotten as soon as the router returns a non-empty `clientConfigs` list.
-    confirmed_empty: HashSet<String>,
+    /// Router IDs where the user confirmed no external device settings exist, plus
+    /// client IDs paused solely by Uplook so releasing them doesn't re-ask.
+    empty_ok: EmptyOkState,
 }
 
 impl SavedRouterConfigs {
@@ -160,15 +203,11 @@ impl SavedRouterConfigs {
             .and_then(|dir| fs::read_to_string(dir.join(SAVED_CONFIGS_FILE)).ok())
             .and_then(|text| serde_json::from_str::<HashMap<String, Vec<Value>>>(&text).ok())
             .unwrap_or_default();
-        let confirmed_empty = folder
-            .as_deref()
-            .and_then(|dir| fs::read_to_string(dir.join(EMPTY_OK_FILE)).ok())
-            .and_then(|text| serde_json::from_str::<HashSet<String>>(&text).ok())
-            .unwrap_or_default();
+        let empty_ok = load_empty_ok_state(folder.as_deref());
         Self {
             folder,
             routers,
-            confirmed_empty,
+            empty_ok,
         }
     }
 
@@ -187,11 +226,7 @@ impl SavedRouterConfigs {
         {
             self.routers = routers;
         }
-        if let Ok(text) = fs::read_to_string(dir.join(EMPTY_OK_FILE))
-            && let Ok(confirmed_empty) = serde_json::from_str::<HashSet<String>>(&text)
-        {
-            self.confirmed_empty = confirmed_empty;
-        }
+        self.empty_ok = load_empty_ok_state(Some(dir));
     }
 
     pub fn get(&self, router_id: &str) -> &[Value] {
@@ -199,26 +234,89 @@ impl SavedRouterConfigs {
     }
 
     pub fn is_empty_confirmed(&self, router_id: &str) -> bool {
-        self.confirmed_empty.contains(router_id)
+        self.empty_ok.confirmed.contains(router_id)
     }
 
     pub fn confirm_empty(&mut self, router_id: &str) {
-        if self.confirmed_empty.insert(router_id.to_owned()) {
+        let changed = self.empty_ok.confirmed.insert(router_id.to_owned());
+        self.empty_ok
+            .only_uplook_pauses
+            .entry(router_id.to_owned())
+            .or_default();
+        if changed {
             self.save_empty_confirmed();
         }
     }
 
     pub fn clear_empty_confirmed(&mut self, router_id: &str) {
-        if self.confirmed_empty.remove(router_id) {
+        let a = self.empty_ok.confirmed.remove(router_id);
+        let b = self.empty_ok.only_uplook_pauses.remove(router_id).is_some();
+        if a || b {
             self.save_empty_confirmed();
+        }
+    }
+
+    /// Remember that Uplook itself paused `client_id` while this router had no external settings.
+    pub fn record_uplook_pause(&mut self, router_id: &str, client_id: u64) {
+        if !self.is_empty_confirmed(router_id) {
+            return;
+        }
+        if self
+            .empty_ok
+            .only_uplook_pauses
+            .entry(router_id.to_owned())
+            .or_default()
+            .insert(client_id)
+        {
+            self.save_empty_confirmed();
+        }
+    }
+
+    pub fn remove_uplook_pause(&mut self, router_id: &str, client_id: u64) {
+        let mut changed_empty = false;
+        if let Some(set) = self.empty_ok.only_uplook_pauses.get_mut(router_id) {
+            changed_empty = set.remove(&client_id);
+        }
+        if changed_empty {
+            self.save_empty_confirmed();
+            if self.is_empty_confirmed(router_id)
+                && let Some(entries) = self.routers.get_mut(router_id)
+            {
+                let mut single = HashSet::new();
+                single.insert(client_id);
+                let before_len = entries.len();
+                entries.retain(|e| !is_only_uplook_pause_entry(e, &single));
+                if entries.len() != before_len {
+                    if entries.is_empty() {
+                        self.routers.remove(router_id);
+                    }
+                    self.save();
+                }
+            }
+        }
+    }
+
+    /// Keep `confirmed` only if every entry carrying settings is one of Uplook's own pauses.
+    /// As soon as any external custom name, schedule, or non-Uplook pause appears, clear it.
+    pub fn reconcile_empty_confirmed(&mut self, router_id: &str, entries: &[Value]) {
+        if !self.is_empty_confirmed(router_id) {
+            return;
+        }
+        let uplook_cids = self.empty_ok.only_uplook_pauses.get(router_id);
+        let only_ours = entries
+            .iter()
+            .filter(|e| entry_has_settings(e))
+            .all(|e| uplook_cids.is_some_and(|set| is_only_uplook_pause_entry(e, set)));
+        if !only_ours {
+            self.clear_empty_confirmed(router_id);
         }
     }
 
     /// Update stored entries for `router_id`.
     /// Refuses empty lists and refuses replacing a stored list with one missing any
     /// previously saved device that has a custom name or schedule unless `allow_shorter`
-    /// is true (user chose "Save anyway"). Automatically forgets any confirmed-empty
-    /// answer when a non-empty list arrives.
+    /// is true (user chose "Save anyway"). Forgets any confirmed-empty answer as soon as
+    /// any entry other than Uplook's own pause appears.
     pub fn update(&mut self, router_id: &str, entries: &[Value], allow_shorter: bool) -> bool {
         if entries.is_empty() && !allow_shorter {
             return false;
@@ -240,7 +338,7 @@ impl SavedRouterConfigs {
             self.routers.remove(router_id);
         } else {
             self.routers.insert(router_id.to_owned(), entries.to_vec());
-            self.clear_empty_confirmed(router_id);
+            self.reconcile_empty_confirmed(router_id, entries);
         }
         self.save();
         true
@@ -257,7 +355,7 @@ impl SavedRouterConfigs {
         let Some(dir) = self.folder.as_deref() else {
             return;
         };
-        let _ = write_private_json(dir, EMPTY_OK_FILE, &self.confirmed_empty);
+        let _ = write_private_json(dir, EMPTY_OK_FILE, &self.empty_ok);
     }
 }
 
@@ -558,8 +656,8 @@ pub fn execute_device_write(
         .unwrap_or_default();
     let previous: Vec<Value> = saved_configs.get(req.router_id).to_vec();
     if raw_list_present {
-        // Forget any earlier "nothing customized" answer as soon as a non-empty list appears.
-        saved_configs.clear_empty_confirmed(req.router_id);
+        // Keep the "nothing external customized" answer if the only entries are Uplook's own pauses.
+        saved_configs.reconcile_empty_confirmed(req.router_id, &before_entries);
     }
     if !raw_list_present && !req.allow_missing {
         let missing = find_missing_configs(&[], req.live_clients, &previous);
@@ -781,6 +879,16 @@ pub fn execute_device_write(
                     changed_others.push(label);
                 }
             }
+        }
+    }
+
+    // Record/clear Uplook's own pause before reconciling `router-empty-ok.json` so a router
+    // that returns to empty after releasing Uplook's pause doesn't ask again.
+    if confirmed {
+        match req.paused {
+            Some(true) => saved_configs.record_uplook_pause(req.router_id, req.client_id),
+            Some(false) => saved_configs.remove_uplook_pause(req.router_id, req.client_id),
+            None => {}
         }
     }
 

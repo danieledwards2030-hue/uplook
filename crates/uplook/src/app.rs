@@ -849,13 +849,12 @@ impl App {
                     )
                 } else if let Some(account) = &self.account {
                     let ov = account.overview();
-                    let name = ov
+                    let raw = ov
                         .dish_names
                         .get(ov.chosen)
                         .and_then(|n| n.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Your dish")
-                        .to_owned();
+                        .filter(|s| !s.is_empty());
+                    let name = format_dish_label(raw, ov.chosen);
                     (
                         ov.dish.clone(),
                         name,
@@ -863,7 +862,7 @@ impl App {
                         ov.plan.as_deref().cloned(),
                     )
                 } else {
-                    (None, "Your dish".to_owned(), None, None)
+                    (None, "Sample dish".to_owned(), None, None)
                 };
                 let loc_ctx = dish::DishLocationContext {
                     dish_id: dish_id.as_deref(),
@@ -1126,13 +1125,12 @@ impl App {
                         )
                     } else if let Some(account) = &self.account {
                         let ov = account.overview();
-                        let name = ov
+                        let raw = ov
                             .dish_names
                             .get(ov.chosen)
                             .and_then(|n| n.as_deref())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Your dish")
-                            .to_owned();
+                            .filter(|s| !s.is_empty());
+                        let name = format_dish_label(raw, ov.chosen);
                         (
                             ov.dish.clone(),
                             name,
@@ -1296,6 +1294,8 @@ impl eframe::App for App {
         if !minimized && let Some(account) = account {
             ctx.request_repaint_after(account.keep_live(network));
         }
+        let sat_visible = !minimized && matches!(self.subview, Some((Subview::Satellites, _)));
+        self.satellites.set_active(sat_visible);
         if let Some(mut test) = self.test.take() {
             test.advance(self, ctx);
             self.test = Some(test);

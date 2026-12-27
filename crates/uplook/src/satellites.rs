@@ -25,10 +25,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use uplook_cloud::write_private_json;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const CELESTRAK_URL: &str = "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=csv";
 const USER_AGENT: &str = "Uplook/0.1.0 (https://etherealpulse.net/uplook)";
@@ -36,6 +37,14 @@ const CACHE_CSV_FILE: &str = "satellites-starlink.csv";
 const CACHE_META_FILE: &str = "satellites-meta.json";
 /// Download at most once every 6 hours (CelesTrak updates ~every 2 hours).
 const CACHE_TTL_MS: f64 = 6.0 * 3600.0 * 1000.0;
+/// Wait at least 2 hours after a connection failure before asking CelesTrak again.
+const CONN_FAIL_BACKOFF_MS: f64 = 2.0 * 3600.0 * 1000.0;
+/// Wait at least 6 hours after a refusal / bad reply before asking CelesTrak again.
+const REFUSAL_BACKOFF_MS: f64 = 6.0 * 3600.0 * 1000.0;
+/// Minimum elevation angle (deg) where satellites are clearly in view of the dish.
+const IN_VIEW_MIN_ELEVATION_DEG: f32 = 25.0;
+/// Re-check cache age hourly while the Satellites view stays open.
+const CACHE_RECHECK_EVERY: Duration = Duration::from_secs(3600);
 /// Earth equatorial radius (km) & WGS84 flattening.
 const WGS84_A_KM: f64 = 6378.137;
 const WGS84_F: f64 = 1.0 / 298.257_223_563;
@@ -59,9 +68,30 @@ static COASTLINES: LazyLock<Vec<Vec<[f32; 3]>>> = LazyLock::new(|| {
 /// Bundled sample GP CSV for Demo mode (contacts nothing).
 const DEMO_CSV: &str = include_str!("../../../assets/starlink-sample.csv");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum FailureKind {
+    Connection,
+    Refused,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CacheMeta {
-    fetched_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetched_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_failure_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+/// Shared single-slot mailbox holding only the newest snapshot so unread snapshots never pile up.
+#[derive(Default)]
+struct LatestSnapshot {
+    slot: Mutex<Option<Arc<Snapshot>>>,
+    worker_dead: Mutex<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +116,7 @@ pub struct Snapshot {
     pub satellites: Vec<SatPoint>,
     pub total_count: usize,
     pub above_horizon: usize,
+    pub in_view_count: usize,
     pub fetched_ms: Option<f64>,
     pub epoch_ms: Option<f64>,
     pub is_demo: bool,
@@ -319,16 +350,24 @@ fn median_epoch_ms(sats: &[PreparedSat]) -> Option<f64> {
     Some(epochs[epochs.len() / 2])
 }
 
-fn read_cache(folder: &Path) -> Option<(String, Option<f64>)> {
+fn read_meta(folder: &Path) -> CacheMeta {
+    fs::read_to_string(folder.join(CACHE_META_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str::<CacheMeta>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_meta(folder: &Path, meta: &CacheMeta) {
+    let _ = write_private_json(folder, CACHE_META_FILE, meta);
+}
+
+fn read_cache(folder: &Path) -> Option<(String, CacheMeta)> {
+    let meta = read_meta(folder);
     let csv = fs::read_to_string(folder.join(CACHE_CSV_FILE)).ok()?;
     if csv.trim().is_empty() {
         return None;
     }
-    let fetched_ms = fs::read_to_string(folder.join(CACHE_META_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str::<CacheMeta>(&t).ok())
-        .map(|m| m.fetched_ms);
-    Some((csv, fetched_ms))
+    Some((csv, meta))
 }
 
 fn save_cache(folder: &Path, csv: &str, fetched_ms: f64) {
@@ -338,12 +377,33 @@ fn save_cache(folder: &Path, csv: &str, fetched_ms: f64) {
     if fs::write(&partial, csv).is_ok() {
         let _ = fs::rename(&partial, &target);
     }
-    let _ = write_private_json(folder, CACHE_META_FILE, &CacheMeta { fetched_ms });
+    save_meta(
+        folder,
+        &CacheMeta {
+            fetched_ms: Some(fetched_ms),
+            last_failure_ms: None,
+            failure_kind: None,
+            last_error: None,
+        },
+    );
 }
 
-fn fetch_celestrak_csv() -> Result<String, String> {
+fn failure_backoff_ms(kind: FailureKind) -> f64 {
+    match kind {
+        FailureKind::Connection => CONN_FAIL_BACKOFF_MS,
+        FailureKind::Refused => REFUSAL_BACKOFF_MS,
+    }
+}
+
+fn fetch_celestrak_csv() -> Result<String, (FailureKind, String)> {
+    // Use the operating system's native TLS stack (matching uplook-cloud/src/account.rs).
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
         .build()
         .into();
@@ -351,23 +411,43 @@ fn fetch_celestrak_csv() -> Result<String, String> {
         .get(CELESTRAK_URL)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "text/csv")
+        .header("Accept-Encoding", "gzip")
         .call()
-        .map_err(|e| format!("Couldn't reach CelesTrak right now ({e})."))?;
+        .map_err(|err| {
+            let msg = match err {
+                ureq::Error::Timeout(_) => {
+                    "CelesTrak couldn't be reached in time. Uplook will try again later."
+                        .to_owned()
+                }
+                _ => "Couldn't connect to CelesTrak right now. Check your internet connection — Uplook will try again later.".to_owned(),
+            };
+            (FailureKind::Connection, msg)
+        })?;
     let status = resp.status().as_u16();
     if status != 200 {
         // CelesTrak policy requires stopping immediately on any non-200 response.
-        return Err(format!(
-            "CelesTrak refused or returned an error (HTTP {status}). Uplook stopped asking and kept the saved copy."
-        ));
+        let msg = if status == 403 || status == 429 {
+            format!(
+                "CelesTrak isn't allowing downloads right now (HTTP {status}). Uplook stopped asking and kept the saved copy."
+            )
+        } else {
+            format!(
+                "CelesTrak couldn't send satellite data right now (HTTP {status}). Uplook stopped asking and kept the saved copy."
+            )
+        };
+        return Err((FailureKind::Refused, msg));
     }
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Couldn't read CelesTrak's reply ({e})."))?;
+    let body = resp.body_mut().read_to_string().map_err(|_| {
+        (
+            FailureKind::Connection,
+            "Couldn't read CelesTrak's reply. Kept the saved copy.".to_owned(),
+        )
+    })?;
     if !body.contains("NORAD_CAT_ID") {
-        return Err(
-            "CelesTrak's reply did not look like satellite data. Kept the saved copy.".into(),
-        );
+        return Err((
+            FailureKind::Refused,
+            "CelesTrak's reply did not look like satellite data. Kept the saved copy.".to_owned(),
+        ));
     }
     Ok(body)
 }
@@ -375,7 +455,7 @@ fn fetch_celestrak_csv() -> Result<String, String> {
 fn load_catalog(
     demo: bool,
     cache_folder: Option<&Path>,
-    fetch_blocked: &mut bool,
+    mem_failure: &mut Option<(f64, FailureKind, String)>,
 ) -> LoadedCatalog {
     let now_ms = Utc::now().timestamp_millis() as f64;
     if demo {
@@ -390,85 +470,107 @@ fn load_catalog(
         };
     }
 
+    let disk_meta = cache_folder.map(read_meta).unwrap_or_default();
     let cached = cache_folder.and_then(read_cache);
-    let cache_fresh = cached
-        .as_ref()
-        .and_then(|(_, ts)| *ts)
-        .is_some_and(|ts| (now_ms - ts) < CACHE_TTL_MS && (now_ms - ts) >= 0.0);
+    let cached_fetched_ms = cached.as_ref().and_then(|(_, m)| m.fetched_ms);
 
-    if cache_fresh && let Some((csv, fetched_ms)) = cached {
+    let cache_fresh =
+        cached_fetched_ms.is_some_and(|ts| (now_ms - ts) < CACHE_TTL_MS && (now_ms - ts) >= 0.0);
+
+    if cache_fresh && let Some((csv, meta)) = cached {
         let sats = parse_gp_csv(&csv);
         let epoch_ms = median_epoch_ms(&sats);
         return LoadedCatalog {
             sats,
-            fetched_ms,
+            fetched_ms: meta.fetched_ms,
             epoch_ms,
             is_demo: false,
             fetch_error: None,
         };
     }
 
-    if !*fetch_blocked {
-        match fetch_celestrak_csv() {
-            Ok(csv) => {
-                if let Some(dir) = cache_folder {
-                    save_cache(dir, &csv, now_ms);
-                }
+    // Check persisted or in-memory failure backoff (2h after connection error, 6h after refusal).
+    let disk_fail = disk_meta
+        .last_failure_ms
+        .zip(disk_meta.failure_kind)
+        .map(|(ts, kind)| (ts, kind, disk_meta.last_error.clone()));
+    let active_fail = disk_fail.or_else(|| {
+        mem_failure
+            .as_ref()
+            .map(|(ts, kind, msg)| (*ts, *kind, Some(msg.clone())))
+    });
+    if let Some((fail_ms, kind, msg)) = active_fail {
+        let wait_ms = failure_backoff_ms(kind);
+        if (now_ms - fail_ms) < wait_ms && (now_ms - fail_ms) >= 0.0 {
+            let note = msg.unwrap_or_else(|| {
+                "CelesTrak was unavailable recently; Uplook is waiting before trying again."
+                    .to_owned()
+            });
+            if let Some((csv, meta)) = cached {
                 let sats = parse_gp_csv(&csv);
                 let epoch_ms = median_epoch_ms(&sats);
                 return LoadedCatalog {
                     sats,
-                    fetched_ms: Some(now_ms),
+                    fetched_ms: meta.fetched_ms,
                     epoch_ms,
                     is_demo: false,
-                    fetch_error: None,
+                    fetch_error: Some(note),
                 };
             }
-            Err(err) => {
-                // Stop asking CelesTrak for this session (policy compliance: no retry loops).
-                *fetch_blocked = true;
-                if let Some((csv, fetched_ms)) = cached {
-                    let sats = parse_gp_csv(&csv);
-                    let epoch_ms = median_epoch_ms(&sats);
-                    return LoadedCatalog {
-                        sats,
-                        fetched_ms,
-                        epoch_ms,
-                        is_demo: false,
-                        fetch_error: Some(err),
-                    };
-                }
+            return LoadedCatalog {
+                sats: Vec::new(),
+                fetched_ms: None,
+                epoch_ms: None,
+                is_demo: false,
+                fetch_error: Some(note),
+            };
+        }
+    }
+
+    match fetch_celestrak_csv() {
+        Ok(csv) => {
+            *mem_failure = None;
+            if let Some(dir) = cache_folder {
+                save_cache(dir, &csv, now_ms);
+            }
+            let sats = parse_gp_csv(&csv);
+            let epoch_ms = median_epoch_ms(&sats);
+            LoadedCatalog {
+                sats,
+                fetched_ms: Some(now_ms),
+                epoch_ms,
+                is_demo: false,
+                fetch_error: None,
+            }
+        }
+        Err((kind, err)) => {
+            *mem_failure = Some((now_ms, kind, err.clone()));
+            if let Some(dir) = cache_folder {
+                let mut meta = read_meta(dir);
+                meta.last_failure_ms = Some(now_ms);
+                meta.failure_kind = Some(kind);
+                meta.last_error = Some(err.clone());
+                save_meta(dir, &meta);
+            }
+            if let Some((csv, meta)) = cached {
+                let sats = parse_gp_csv(&csv);
+                let epoch_ms = median_epoch_ms(&sats);
                 return LoadedCatalog {
-                    sats: Vec::new(),
-                    fetched_ms: None,
-                    epoch_ms: None,
+                    sats,
+                    fetched_ms: meta.fetched_ms,
+                    epoch_ms,
                     is_demo: false,
                     fetch_error: Some(err),
                 };
             }
+            LoadedCatalog {
+                sats: Vec::new(),
+                fetched_ms: None,
+                epoch_ms: None,
+                is_demo: false,
+                fetch_error: Some(err),
+            }
         }
-    }
-
-    if let Some((csv, fetched_ms)) = cached {
-        let sats = parse_gp_csv(&csv);
-        let epoch_ms = median_epoch_ms(&sats);
-        return LoadedCatalog {
-            sats,
-            fetched_ms,
-            epoch_ms,
-            is_demo: false,
-            fetch_error: Some(
-                "CelesTrak was unavailable earlier this session; Uplook won't retry until restarted."
-                    .into(),
-            ),
-        };
-    }
-    LoadedCatalog {
-        sats: Vec::new(),
-        fetched_ms: None,
-        epoch_ms: None,
-        is_demo: false,
-        fetch_error: Some("No satellite catalog available yet.".into()),
     }
 }
 
@@ -490,7 +592,9 @@ fn propagate_all(
 
     let mut satellites = Vec::with_capacity(catalog.sats.len());
     let mut above_horizon = 0usize;
-    let mut best_estimate: Option<(usize, f64)> = None;
+    let mut in_view_count = 0usize;
+    let mut best_in_view: Option<(usize, f64)> = None;
+    let mut best_horizon: Option<(usize, f64)> = None;
 
     for sat in &catalog.sats {
         let Ok(mins) = sat.elements.datetime_to_minutes_since_epoch(&naive_now) else {
@@ -547,8 +651,14 @@ fn propagate_all(
             } else {
                 (90.0 - elevation_deg as f64).abs() // highest elevation wins
             };
-            if best_estimate.is_none_or(|(_, best)| score < best) {
-                best_estimate = Some((idx, score));
+            if elevation_deg >= IN_VIEW_MIN_ELEVATION_DEG {
+                in_view_count += 1;
+                if best_in_view.is_none_or(|(_, best)| score < best) {
+                    best_in_view = Some((idx, score));
+                }
+            }
+            if best_horizon.is_none_or(|(_, best)| score < best) {
+                best_horizon = Some((idx, score));
             }
         }
 
@@ -567,7 +677,7 @@ fn propagate_all(
         });
     }
 
-    if let Some((idx, _)) = best_estimate {
+    if let Some((idx, _)) = best_in_view.or(best_horizon) {
         satellites[idx].is_estimate = true;
     }
 
@@ -575,6 +685,7 @@ fn propagate_all(
         total_count: satellites.len(),
         satellites,
         above_horizon,
+        in_view_count,
         fetched_ms: catalog.fetched_ms,
         epoch_ms: catalog.epoch_ms,
         is_demo: catalog.is_demo,
@@ -582,17 +693,29 @@ fn propagate_all(
     }
 }
 
+struct WorkerAliveGuard(Arc<LatestSnapshot>, Box<dyn Fn() + Send>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut dead) = self.0.worker_dead.lock() {
+            *dead = true;
+        }
+        (self.1)();
+    }
+}
+
 fn spawn_worker(
     rx: Receiver<WorkerCmd>,
-    tx_out: Sender<Arc<Snapshot>>,
-    wake: impl Fn() + Send + 'static,
+    latest: Arc<LatestSnapshot>,
+    wake: impl Fn() + Send + Clone + 'static,
 ) {
     thread::spawn(move || {
+        let _guard = WorkerAliveGuard(latest.clone(), Box::new(wake.clone()));
         let mut active = false;
         let mut observer: Option<(f64, f64)> = None;
         let mut boresight: Option<(f64, f64)> = None;
         let mut catalog: Option<LoadedCatalog> = None;
-        let mut fetch_blocked = false;
+        let mut mem_failure: Option<(f64, FailureKind, String)> = None;
         let mut last_tick = Instant::now() - Duration::from_secs(10);
 
         loop {
@@ -616,7 +739,7 @@ fn spawn_worker(
                     }
                 }
                 Ok(WorkerCmd::LoadSource { demo, cache_folder }) => {
-                    let loaded = load_catalog(demo, cache_folder.as_deref(), &mut fetch_blocked);
+                    let loaded = load_catalog(demo, cache_folder.as_deref(), &mut mem_failure);
                     catalog = Some(loaded);
                     last_tick = Instant::now() - Duration::from_secs(10);
                 }
@@ -629,7 +752,10 @@ fn spawn_worker(
                 && last_tick.elapsed() >= Duration::from_secs(1)
             {
                 let snap = propagate_all(cat, observer, boresight, Utc::now());
-                let _ = tx_out.send(Arc::new(snap));
+                // Overwrite any unread snapshot so memory stays bounded to a single snapshot.
+                if let Ok(mut slot) = latest.slot.lock() {
+                    *slot = Some(Arc::new(snap));
+                }
                 wake();
                 last_tick = Instant::now();
             }
@@ -656,13 +782,24 @@ fn format_age(ms_ago: f64) -> String {
     }
 }
 
+/// Equal-power crossfade so the canvas is never blank halfway between Overhead and Globe.
+fn crossfade_alphas(blend: f32) -> (f32, f32) {
+    let t = ((blend - 0.15) / 0.70).clamp(0.0, 1.0);
+    let angle = t * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
 /// Interactive Satellites view state.
 pub struct SatellitesView {
     cmd_tx: Option<Sender<WorkerCmd>>,
-    snap_rx: Option<Receiver<Arc<Snapshot>>>,
+    latest: Option<Arc<LatestSnapshot>>,
     snapshot: Option<Arc<Snapshot>>,
     active: bool,
+    was_open: bool,
     loaded_source: Option<(bool, Option<PathBuf>)>,
+    last_catalog_check: Option<Instant>,
+    worker_error: Option<String>,
+    initial_mode_chosen: bool,
     /// Smooth zoom blend: 0.0 = Overhead dome, 1.0 = Full 3D Globe.
     blend: f32,
     /// Target blend for smooth button transitions.
@@ -682,10 +819,14 @@ impl Default for SatellitesView {
     fn default() -> Self {
         Self {
             cmd_tx: None,
-            snap_rx: None,
+            latest: None,
             snapshot: None,
             active: false,
+            was_open: false,
             loaded_source: None,
+            last_catalog_check: None,
+            worker_error: None,
+            initial_mode_chosen: false,
             blend: 0.0,
             blend_target: 0.0,
             dome_yaw: 0.4,
@@ -725,6 +866,9 @@ pub struct SatellitesContext<'a> {
 
 impl SatellitesView {
     pub fn set_active(&mut self, active: bool) {
+        if !active {
+            self.was_open = false;
+        }
         if self.active != active {
             self.active = active;
             if let Some(tx) = &self.cmd_tx {
@@ -738,11 +882,13 @@ impl SatellitesView {
             return;
         }
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (snap_tx, snap_rx) = mpsc::channel();
+        let latest = Arc::new(LatestSnapshot::default());
         let wake_ctx = ctx.clone();
-        spawn_worker(cmd_rx, snap_tx, move || wake_ctx.request_repaint());
+        spawn_worker(cmd_rx, latest.clone(), move || wake_ctx.request_repaint());
         self.cmd_tx = Some(cmd_tx);
-        self.snap_rx = Some(snap_rx);
+        self.latest = Some(latest);
+        self.worker_error = None;
+        self.active = false;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &SatellitesContext<'_>) -> SatellitesAction {
@@ -761,22 +907,46 @@ impl SatellitesView {
         let demo_mode = *demo_mode;
         let cache_folder = cache_folder.clone();
         let mut out_action = SatellitesAction::None;
+        let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
+        let just_opened = !self.was_open;
+        self.was_open = !minimized;
         self.ensure_worker(ui.ctx());
-        self.set_active(true);
+        self.set_active(!minimized);
 
-        // Drain newest snapshot from background propagation thread.
-        if let Some(rx) = &self.snap_rx {
-            while let Ok(snap) = rx.try_recv() {
+        // Take newest snapshot from single-slot mailbox and detect if the worker stopped.
+        if let Some(latest) = &self.latest {
+            if let Ok(mut slot) = latest.slot.lock()
+                && let Some(snap) = slot.take()
+            {
                 self.snapshot = Some(snap);
                 self.loading = false;
+                self.worker_error = None;
+            }
+            if latest.worker_dead.lock().is_ok_and(|d| *d) {
+                self.loading = false;
+                self.worker_error = Some(if self.snapshot.is_some() {
+                    "Satellite updates stopped unexpectedly. Showing the last saved positions."
+                        .to_owned()
+                } else {
+                    "Couldn't load satellite positions right now. Try reopening Satellites."
+                        .to_owned()
+                });
             }
         }
 
-        // Load catalog once per mode/cache-folder (only while view is open).
+        // Check catalog age whenever the view opens, when source changes, or hourly while open.
+        // `load_catalog` still enforces the 6-hour download TTL and persisted 2h/6h failure backoff.
         let source_key = (demo_mode, if demo_mode { None } else { cache_folder });
-        if self.loaded_source.as_ref() != Some(&source_key) {
+        let source_changed = self.loaded_source.as_ref() != Some(&source_key);
+        let hourly_due = self
+            .last_catalog_check
+            .is_some_and(|t| t.elapsed() >= CACHE_RECHECK_EVERY);
+        if source_changed || just_opened || hourly_due {
             self.loaded_source = Some(source_key.clone());
-            self.loading = true;
+            self.last_catalog_check = Some(Instant::now());
+            if self.snapshot.is_none() && self.worker_error.is_none() {
+                self.loading = true;
+            }
             if let Some(tx) = &self.cmd_tx {
                 let _ = tx.send(WorkerCmd::LoadSource {
                     demo: source_key.0,
@@ -812,8 +982,10 @@ impl SatellitesView {
                 self.globe_yaw = lon.to_radians() as f32;
                 self.globe_pitch = (lat.to_radians() as f32).clamp(-1.25, 1.25);
             }
-        } else if self.blend_target < 0.5 && self.snapshot.is_some() {
-            // No dish location yet: start smoothly on the Globe so all satellites still appear.
+            self.initial_mode_chosen = true;
+        } else if !self.initial_mode_chosen && self.snapshot.is_some() {
+            // Default to Globe ONCE on first open with no location; never override clicking Overhead.
+            self.initial_mode_chosen = true;
             self.blend = 1.0;
             self.blend_target = 1.0;
         }
@@ -849,8 +1021,8 @@ impl SatellitesView {
                 ui.add_space(8.0);
                 let count_text = if location.is_some() && self.blend < 0.5 {
                     format!(
-                        "{} overhead ({} total)",
-                        snap.above_horizon, snap.total_count
+                        "{} in view of your dish ({} above horizon)",
+                        snap.in_view_count, snap.above_horizon
                     )
                 } else {
                     format!("{} satellites", snap.total_count)
@@ -859,7 +1031,7 @@ impl SatellitesView {
             }
         });
 
-        // Data age and status banner (CelesTrak refusal / demo note / missing location).
+        // Data age and status banner (CelesTrak refusal / demo note / worker stopped).
         if let Some(snap) = &self.snapshot {
             let now_ms = Utc::now().timestamp_millis() as f64;
             let mut meta_parts = Vec::new();
@@ -880,7 +1052,7 @@ impl SatellitesView {
                     .size(11.5),
             );
 
-            if let Some(err) = &snap.fetch_error {
+            if let Some(err) = self.worker_error.as_deref().or(snap.fetch_error.as_deref()) {
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(AMBER.gamma_multiply(0.12))
@@ -890,6 +1062,15 @@ impl SatellitesView {
                         ui.label(RichText::new(err).color(AMBER).size(12.0));
                     });
             }
+        } else if let Some(err) = &self.worker_error {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.12))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).color(AMBER).size(12.0));
+                });
         } else if self.loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -901,7 +1082,7 @@ impl SatellitesView {
             });
         }
 
-        if location.is_none() && self.blend < 0.5 {
+        if location.is_none() && self.blend_target < 0.5 {
             ui.add_space(4.0);
             egui::Frame::new()
                 .fill(SURFACE_ALT)
@@ -967,29 +1148,37 @@ impl SatellitesView {
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 14.0, CANVAS);
 
-            let mut hit_targets: Vec<(u64, Pos2, f32)> = Vec::new();
-            if self.blend < 0.5 {
-                let alpha = (1.0 - self.blend * 2.0).clamp(0.0, 1.0);
+            let (overhead_alpha, globe_alpha) = crossfade_alphas(self.blend);
+            let mut overhead_hits: Vec<(u64, Pos2, f32)> = Vec::new();
+            let mut globe_hits: Vec<(u64, Pos2, f32)> = Vec::new();
+
+            if globe_alpha > 0.01 {
+                self.draw_globe(
+                    &painter,
+                    rect,
+                    location,
+                    self.snapshot.as_deref(),
+                    globe_alpha,
+                    &mut globe_hits,
+                );
+            }
+            if overhead_alpha > 0.01 {
                 self.draw_overhead(
                     &painter,
                     rect,
                     obstruction_map,
                     dish_status,
                     self.snapshot.as_deref(),
-                    alpha,
-                    &mut hit_targets,
-                );
-            } else {
-                let alpha = ((self.blend - 0.5) * 2.0).clamp(0.0, 1.0);
-                self.draw_globe(
-                    &painter,
-                    rect,
-                    location,
-                    self.snapshot.as_deref(),
-                    alpha,
-                    &mut hit_targets,
+                    overhead_alpha,
+                    &mut overhead_hits,
                 );
             }
+
+            let hit_targets = if overhead_alpha >= globe_alpha {
+                &overhead_hits
+            } else {
+                &globe_hits
+            };
 
             if response.clicked()
                 && let Some(click_pos) = response.interact_pointer_pos()
@@ -1196,14 +1385,20 @@ impl SatellitesView {
                     continue;
                 };
                 let is_sel = self.selected_norad == Some(sat.norad_id);
+                let in_view = sat.elevation_deg >= IN_VIEW_MIN_ELEVATION_DEG;
                 let (color, dot_r) = if sat.is_estimate {
                     (GOOD.gamma_multiply(alpha), 6.0)
                 } else if is_sel {
                     (PRIMARY.gamma_multiply(alpha), 5.5)
+                } else if in_view {
+                    (
+                        Color32::from_rgb(190, 215, 255).gamma_multiply(0.94 * alpha),
+                        3.8,
+                    )
                 } else {
                     (
-                        Color32::from_rgb(190, 215, 255).gamma_multiply(0.92 * alpha),
-                        3.8,
+                        Color32::from_rgb(148, 165, 192).gamma_multiply(0.32 * alpha),
+                        2.8,
                     )
                 };
                 if sat.is_estimate || is_sel {

@@ -314,6 +314,8 @@ pub struct DishRules {
     pub needs_empty_confirm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_confirm_router_id: Option<String>,
+    #[serde(default)]
+    pub notified_empty_confirm: bool,
 }
 
 /// Top-level `rules.json` file shared between the app and background recorder.
@@ -968,6 +970,7 @@ pub fn confirm_router_empty_ok(
         };
         dish.needs_empty_confirm = false;
         dish.empty_confirm_router_id = None;
+        dish.notified_empty_confirm = false;
         for own in dish.ownership.values_mut() {
             if own
                 .last_error
@@ -989,6 +992,7 @@ pub fn decline_router_empty_ok(folder: &Path, dish_id: &str) -> Result<(), Strin
         };
         dish.needs_empty_confirm = false;
         dish.empty_confirm_router_id = None;
+        dish.notified_empty_confirm = false;
     })
 }
 
@@ -1737,6 +1741,7 @@ pub fn evaluate_and_apply_dish(
                     if let Some(d) = f.dishes.get_mut(dish_id) {
                         d.needs_empty_confirm = false;
                         d.empty_confirm_router_id = None;
+                        d.notified_empty_confirm = false;
                         if let Some(own) = d.ownership.get_mut(&ck) {
                             own.in_doubt = false;
                             own.rule_paused = true;
@@ -1770,11 +1775,17 @@ pub fn evaluate_and_apply_dish(
                 );
             }
             DeviceWriteOutcome::NeedsConfirmEmpty { .. } => {
-                // Ask the user once per router on the Rules page instead of burning attempts.
+                // Ask the user once per router on the Rules page instead of burning attempts,
+                // and send one notification so it isn't missed while Uplook is closed.
+                let mut should_notify = false;
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(dish_id) {
                         d.needs_empty_confirm = true;
                         d.empty_confirm_router_id = Some(router_id.to_owned());
+                        if !d.notified_empty_confirm {
+                            d.notified_empty_confirm = true;
+                            should_notify = true;
+                        }
                         if let Some(own) = d.ownership.get_mut(&ck) {
                             own.in_doubt = false;
                             own.last_attempt_ms = Some(now_ms);
@@ -1786,6 +1797,12 @@ pub fn evaluate_and_apply_dish(
                         }
                     }
                 });
+                if should_notify {
+                    notify::rule_notice(
+                        "Network rule waiting for your answer",
+                        "Open Rules to confirm whether any device on this router has been renamed, paused or given a schedule.",
+                    );
+                }
             }
             ref other if is_unreachable_outcome(other) => {
                 // Item 2: unreachable dish does NOT count as a failed try!
