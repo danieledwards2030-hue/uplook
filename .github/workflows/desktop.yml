@@ -194,8 +194,6 @@ jobs:
             echo
             echo "Record in the background on only one computer."
             echo
-            echo "Based on [Dishylink](https://github.com/DaveyHert/dishylink) by DaveyHert, MIT licensed."
-            echo
             echo "SHA-256:"
             echo '```'
             cat "$RUNNER_TEMP/sums"
