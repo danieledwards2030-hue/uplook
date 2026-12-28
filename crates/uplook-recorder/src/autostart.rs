@@ -1,7 +1,8 @@
 //! Has the system start the recorder at login and keep it going.
 //! - Mac App Store builds (`app-store` on macOS): uses `SMAppService.agent` for the bundled
 //!   `UplookRecorder.app` inside `Contents/Library/LoginItems/`, OFF until the user turns it on.
-//! - Standard builds: uses a LaunchAgent plist on macOS or a desktop entry on Linux.
+//! - Standard builds: uses a LaunchAgent plist on macOS, a desktop entry on Linux, or the
+//!   user's `Run` registry key on Windows.
 
 #[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
 use crate::record::is_running;
@@ -9,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
 use std::process::{Command, Stdio};
-#[cfg(all(target_os = "macos", not(feature = "app-store")))]
+#[cfg(any(windows, all(target_os = "macos", not(feature = "app-store"))))]
 use std::time::Duration;
 
 /// The argument that makes the app record instead of opening a window.
@@ -22,6 +23,9 @@ const AGENT_PLIST: &str = "net.etherealpulse.uplook.recorder.plist";
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 const ON_FILE: &str = "recording-on";
 const STOP_FLAG: &str = "stop-flag";
+/// What Windows starts for this user at sign-in.
+#[cfg(windows)]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 const SM_STATUS_ENABLED: isize = 1;
@@ -35,8 +39,8 @@ const SM_ERROR_ALREADY_REGISTERED: isize = 12;
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 const SYSTEM_SETTINGS_DISABLED_MSG: &str = "Background recording is turned off in System Settings (General → Login Items). Turn it back on there to resume.";
 
-/// macOS keeps it running. Linux starts it at login. Elsewhere it is not set up yet.
-pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
+/// macOS keeps it running. Linux and Windows start it at login. Elsewhere it is not set up.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 fn off_file(folder: &Path) -> PathBuf {
     folder.join("recording-off")
@@ -277,7 +281,11 @@ pub fn turn_on(folder: &Path) -> Result<(), String> {
         {
             start_with_desktop(&app, folder)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            start_with_registry(&app, folder)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = (app, folder);
             Err("Recording in the background is not set up for this system yet.".into())
@@ -326,17 +334,22 @@ pub fn remove() {
 
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
 pub(crate) fn remove_entry(label: &str) {
-    if cfg!(target_os = "macos")
-        && let Ok(domain) = domain()
+    #[cfg(windows)]
+    crate::windows_registry::remove(RUN_KEY, label);
+    #[cfg(unix)]
     {
-        let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
-    }
-    if let Some(entry) = entry(label) {
-        let _ = fs::remove_file(entry);
+        if cfg!(target_os = "macos")
+            && let Ok(domain) = domain()
+        {
+            let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
+        }
+        if let Some(entry) = entry(label) {
+            let _ = fs::remove_file(entry);
+        }
     }
 }
 
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 fn entry(label: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         Some(dirs::home_dir()?.join(format!("Library/LaunchAgents/{label}.plist")))
@@ -346,7 +359,7 @@ fn entry(label: &str) -> Option<PathBuf> {
 }
 
 /// Writes the entry the system reads at login.
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 fn write_entry(content: &str) -> Result<PathBuf, String> {
     let entry = entry(LABEL).ok_or("this system names no home folder")?;
     let folder = entry.parent().expect("it is inside a folder");
@@ -356,7 +369,7 @@ fn write_entry(content: &str) -> Result<PathBuf, String> {
     Ok(entry)
 }
 
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 fn launchctl(arguments: &[&str]) -> Result<bool, String> {
     let run = Command::new("/bin/launchctl")
         .args(arguments)
@@ -367,7 +380,7 @@ fn launchctl(arguments: &[&str]) -> Result<bool, String> {
         .map_err(|error| error.to_string())
 }
 
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 fn domain() -> Result<String, String> {
     let id = Command::new("/usr/bin/id").arg("-u").output();
     let id = id.map_err(|error| error.to_string())?.stdout;
@@ -429,7 +442,7 @@ fn start_with_launchd(app: &Path) -> Result<(), String> {
     Err("macOS did not accept the background recorder.".into())
 }
 
-#[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
+#[cfg(all(target_os = "linux", not(feature = "app-store")))]
 fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
     let quoted = app.display().to_string().replace('\\', "\\\\");
     let quoted = quoted.replace('"', "\\\"").replace('%', "%%");
@@ -437,14 +450,50 @@ fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
         "[Desktop Entry]\nType=Application\nName=Uplook recorder\nExec=\"{quoted}\" {ARGUMENT}\n"
     ))?;
     if !is_running(folder) {
-        let start = Command::new(app)
-            .arg(ARGUMENT)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = start.map_err(|error| error.to_string())?;
-        std::thread::spawn(move || child.wait());
+        start(app)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
+fn start(app: &Path) -> Result<(), String> {
+    let started = Command::new(app)
+        .arg(ARGUMENT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = started.map_err(|error| error.to_string())?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Windows cannot replace a program while it runs, so a new version is usually opened from
+/// another folder. The recorder of the old one then makes way for this one's.
+#[cfg(windows)]
+fn start_with_registry(app: &Path, folder: &Path) -> Result<(), String> {
+    use crate::windows_registry::{get, set};
+    let wanted = format!("\"{}\" {ARGUMENT}", app.display());
+    let moved = get(RUN_KEY, LABEL).is_some_and(|known| known != wanted);
+    set(RUN_KEY, LABEL, &wanted)?;
+    if !is_running(folder) {
+        return start(app);
+    }
+    if moved {
+        fs::write(stop_flag_path(folder), "").map_err(|error| error.to_string())?;
+        let (app, folder) = (app.to_owned(), folder.to_owned());
+        std::thread::spawn(move || {
+            // It looks for the flag every few seconds, but can be in the middle of a read.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_secs(1));
+                if !is_running(&folder) {
+                    if !is_off_by_files(&folder) {
+                        let _ = start(&app);
+                    }
+                    return;
+                }
+            }
+        });
     }
     Ok(())
 }

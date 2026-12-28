@@ -48,8 +48,8 @@ only while that page is showing.
 
 On GitHub, run **Actions → Ubuntu and Windows**, or tick the boxes when running
 **TestFlight (Mac App Store)**. The files are under **Artifacts** on the finished run.
-The Windows build has no background recording or notifications yet, so history and rules
-do not run there.
+Unzip a newer Windows version into a new folder and open it there: Windows cannot replace
+a program that is running, and the recorder moves over by itself.
 
 ### History
 
@@ -58,7 +58,7 @@ no window or icon. The system starts it when you log in to your computer. It rea
 dish through your account every five minutes, which loses nothing because the dish
 remembers fifteen, and its obstruction map every hour. It also reads your router's device
 list every five minutes, to count what each device uses in a month. The History page shows how it is
-doing and turns it off. macOS and Linux only for now.
+doing and turns it off.
 
 Your login is kept encrypted, with its key in the system's keychain. Signing out deletes
 it, stops the recorder and keeps the history. Both live in `~/Library/Application

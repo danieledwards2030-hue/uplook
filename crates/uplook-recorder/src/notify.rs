@@ -4,7 +4,7 @@
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-#[cfg(not(all(target_os = "macos", feature = "app-store")))]
+#[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 use std::process::Command;
 use std::sync::LazyLock;
 use uplook_core::alert_definitions::AlertSource;
@@ -291,7 +291,54 @@ pub fn detect_support() -> (bool, Option<String>) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows shows a notification only from an app it knows by an id like this.
+#[cfg(windows)]
+const APP_ID: &str = "net.etherealpulse.uplook";
+
+#[cfg(windows)]
+fn toast_notifier() -> windows::core::Result<windows::UI::Notifications::ToastNotifier> {
+    use windows::UI::Notifications::ToastNotificationManager;
+    static KNOWN: std::sync::Once = std::sync::Once::new();
+    KNOWN.call_once(|| {
+        let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+        let _ = crate::windows_registry::set(&key, "DisplayName", "Uplook");
+    });
+    ToastNotificationManager::CreateToastNotifierWithId(&APP_ID.into())
+}
+
+#[cfg(windows)]
+fn show_toast(title: &str, body: &str) -> windows::core::Result<()> {
+    use windows::UI::Notifications::{
+        ToastNotification, ToastNotificationManager, ToastTemplateType,
+    };
+    let page = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
+    // Set as text, so a device's name cannot add markup.
+    let lines = page.GetElementsByTagName(&"text".into())?;
+    for (at, text) in [title, body].into_iter().enumerate() {
+        let text = page.CreateTextNode(&text.into())?;
+        lines.Item(at as u32)?.AppendChild(&text)?;
+    }
+    toast_notifier()?.Show(&ToastNotification::CreateToastNotification(&page)?)
+}
+
+#[cfg(windows)]
+pub fn detect_support() -> (bool, Option<String>) {
+    use windows::UI::Notifications::NotificationSetting;
+    // Windows may not know the setting until the first notification.
+    let setting = toast_notifier().and_then(|notifier| notifier.Setting());
+    if setting.is_ok_and(|setting| setting != NotificationSetting::Enabled) {
+        return (
+            false,
+            Some(
+                "Notifications are turned off for Uplook in Windows Settings (System → Notifications)."
+                    .into(),
+            ),
+        );
+    }
+    (true, None)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn detect_support() -> (bool, Option<String>) {
     (
         false,
@@ -392,7 +439,11 @@ fn send_os_notification(title: String, body: String) {
                 .args(["--", &title, &body])
                 .status();
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            let _ = show_toast(&title, &body);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = (title, body);
         }

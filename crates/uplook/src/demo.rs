@@ -78,6 +78,7 @@ impl Drop for DemoData {
 /// A new folder only this user can open. Never one that is already there: the system's
 /// temp folder can be shared, and somebody else may have put it there.
 fn private_folder(now_ms: f64) -> PathBuf {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut make = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);

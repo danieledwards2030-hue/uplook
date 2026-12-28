@@ -15,6 +15,8 @@ pub mod setup_state;
 mod shared_json;
 mod store;
 mod usage;
+#[cfg(windows)]
+mod windows_registry;
 
 pub use file_cache::FileCache;
 pub use former::carry_over;

@@ -22,7 +22,10 @@ fn lock_file_in(folder: &Path) -> PathBuf {
 }
 
 fn turn(folder: &Path) -> std::io::Result<File> {
-    let file = File::create(lock_file_in(folder))?;
+    // Not truncated: Windows can refuse that while another process holds the lock.
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    let file = options.open(lock_file_in(folder))?;
     file.lock()?;
     Ok(file)
 }

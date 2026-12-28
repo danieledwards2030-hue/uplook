@@ -5,6 +5,7 @@
 //! No new Starlink requests, no map tile requests, and no coordinates written to logs
 //! or debug snapshots.
 
+use crate::device_prefs::HOST_THIS_LOWER;
 use crate::look::{
     AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE_ALT, TEXT, card, outlined_button,
     primary_button, text_button,
@@ -22,7 +23,7 @@ pub const LOCATIONS_FILE: &str = "dish-locations.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationSource {
-    /// Entered by the user for this dish (stored only on this Mac).
+    /// Entered by the user for this dish (stored only on this computer).
     Manual,
     /// Decoded from Starlink's `H3CellId` telemetry column (hexagonal area, not exact GPS).
     H3Cell { resolution: u8 },
@@ -42,7 +43,7 @@ impl DishLocation {
     pub fn source_note(&self) -> String {
         match self.source {
             LocationSource::Manual => {
-                "Your entered location (approximate — stored only on this Mac).".to_owned()
+                format!("Your entered location (approximate — stored only on {HOST_THIS_LOWER}).")
             }
             LocationSource::H3Cell { resolution } => {
                 let r = h3_cell_approx_radius_km(resolution);
@@ -311,7 +312,7 @@ impl LocationPanel {
         card(ui, "Location", |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Approximate location for {dish_name}. Stays on this Mac; Uplook never loads map tiles."
+                    "Approximate location for {dish_name}. Stays on {HOST_THIS_LOWER}; Uplook never loads map tiles."
                 ))
                 .color(MUTED)
                 .size(12.0),
@@ -402,7 +403,7 @@ impl LocationPanel {
                                             self.editing = false;
                                             self.status = Some((
                                                 false,
-                                                "Saved on this Mac.".into(),
+                                                format!("Saved on {HOST_THIS_LOWER}."),
                                             ));
                                         }
                                     }

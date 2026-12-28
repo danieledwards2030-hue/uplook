@@ -27,7 +27,12 @@ pub(crate) fn update<T, R>(
 where
     T: Serialize + DeserializeOwned + Default,
 {
-    let lock = File::create(folder.join(lock_name)).map_err(|e| e.to_string())?;
+    // Not truncated: Windows can refuse that while another process holds the lock.
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    let lock = options
+        .open(folder.join(lock_name))
+        .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     // Damaged is put aside, not lost. One that cannot be read just now is left alone.
     let mut data = match fs::read_to_string(folder.join(name)) {

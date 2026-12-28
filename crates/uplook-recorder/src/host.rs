@@ -225,7 +225,8 @@ pub fn is_host_client(
     chosen_host == Some(key) || client_matches_host(client, auto_host)
 }
 
-/// Detect local IP and MAC addresses of this computer via `getifaddrs` (no `ifconfig` subprocess).
+/// Detect local IP and MAC addresses of this computer via `getifaddrs`, or
+/// `GetAdaptersAddresses` on Windows (no subprocess).
 /// Ignores `02:00:00:00:00:00`, `00:00:00:00:00:00`, loopback, unspecified, and link-local addresses.
 /// Shared by both the desktop app and the background recorder. Never reads or logs credentials.
 pub fn detect_host_identity() -> HostNetworkIdentity {
@@ -239,12 +240,84 @@ pub fn detect_host_identity() -> HostNetworkIdentity {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     read_getifaddrs(&mut macs, &mut ips);
+    #[cfg(windows)]
+    read_adapters(&mut macs, &mut ips);
 
     sanitize_host_identity(HostNetworkIdentity {
         mac_addresses: macs,
         ip_addresses: ips,
         client_id: None,
     })
+}
+
+#[cfg(windows)]
+fn read_adapters(macs: &mut Vec<String>, ips: &mut Vec<String>) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    const TOO_SMALL: u32 = 111;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut bytes = 16 * 1024u32;
+    // In `u64`s, because the entries need aligning. The size can grow between two calls.
+    let mut room = Vec::new();
+    let mut done = TOO_SMALL;
+    for _ in 0..4 {
+        room = vec![0u64; bytes.div_ceil(8) as usize];
+        let first = room.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        done = unsafe {
+            GetAdaptersAddresses(AF_UNSPEC.0.into(), flags, None, Some(first), &raw mut bytes)
+        };
+        if done != TOO_SMALL {
+            break;
+        }
+    }
+    if done != 0 {
+        return;
+    }
+    let mut next = room.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while let Some(adapter) = unsafe { next.as_ref() } {
+        next = adapter.Next;
+        if adapter.OperStatus != IfOperStatusUp || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        if adapter.PhysicalAddressLength == 6 {
+            let b = &adapter.PhysicalAddress[..6];
+            let mac = format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                b[0], b[1], b[2], b[3], b[4], b[5],
+            );
+            if !is_ignored_mac(&mac) {
+                macs.push(mac);
+            }
+        }
+        let mut unicast = adapter.FirstUnicastAddress;
+        while let Some(address) = unsafe { unicast.as_ref() } {
+            unicast = address.Next;
+            let socket = address.Address.lpSockaddr;
+            let Some(family) = (unsafe { socket.as_ref() }).map(|a| a.sa_family) else {
+                continue;
+            };
+            let ip = if family == AF_INET {
+                let raw = unsafe { (*socket.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr };
+                Ipv4Addr::from(u32::from_be(raw)).to_string()
+            } else if family == AF_INET6 {
+                let raw = unsafe { (*socket.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte };
+                Ipv6Addr::from(raw).to_string()
+            } else {
+                continue;
+            };
+            if !is_ignored_ip(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

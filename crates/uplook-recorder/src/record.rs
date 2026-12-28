@@ -119,7 +119,9 @@ struct Kit {
 }
 
 fn claim(folder: &Path) -> Option<File> {
-    let lock = File::create(folder.join("recorder.lock")).ok()?;
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    let lock = options.open(folder.join("recorder.lock")).ok()?;
     lock.try_lock().ok().map(|()| lock)
 }
 
