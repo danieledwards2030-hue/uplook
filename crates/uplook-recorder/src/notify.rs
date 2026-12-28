@@ -387,7 +387,10 @@ fn send_os_notification(title: String, body: String) {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = Command::new("notify-send").args([&title, &body]).status();
+            // After "--", a device named like an option is still only text.
+            let _ = Command::new("notify-send")
+                .args(["--", &title, &body])
+                .status();
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {

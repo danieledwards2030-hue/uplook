@@ -45,9 +45,7 @@ pub struct DemoData {
 
 impl DemoData {
     pub fn build(now_ms: f64) -> Self {
-        let folder = std::env::temp_dir().join("uplook-demo");
-        let _ = fs::remove_dir_all(&folder);
-        let _ = fs::create_dir_all(&folder);
+        let folder = private_folder(now_ms);
 
         let router = build_router(now_ms);
         seed_demo_folder(&folder, &router.clients, now_ms);
@@ -67,6 +65,29 @@ impl DemoData {
                 up_typical: Some(24.6),
             },
             compared: build_compared(now_ms),
+        }
+    }
+}
+
+impl Drop for DemoData {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// A new folder only this user can open. Never one that is already there: the system's
+/// temp folder can be shared, and somebody else may have put it there.
+fn private_folder(now_ms: f64) -> PathBuf {
+    let mut make = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    let name = format!("uplook-demo-{}-{}", std::process::id(), now_ms as u64);
+    let mut at = 0_u32;
+    loop {
+        let folder = std::env::temp_dir().join(format!("{name}-{at}"));
+        match make.create(&folder) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => at += 1,
+            _ => return folder,
         }
     }
 }
