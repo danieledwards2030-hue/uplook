@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Uplook
+Comment=Unofficial monitor for your Starlink dish
+Exec=uplook
+Icon=uplook
+Terminal=false
+Categories=Network;Monitor;
+StartupWMClass=uplook

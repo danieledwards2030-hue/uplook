@@ -18,6 +18,16 @@ on:
         required: true
         default: false
         type: boolean
+      ubuntu:
+        description: "Also build for Ubuntu (.deb)"
+        required: true
+        default: false
+        type: boolean
+      windows:
+        description: "Also build for Windows (.exe)"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,6 +37,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Separate machines with no access to the Apple secrets. TestFlight does not wait for them.
+  desktop:
+    name: Desktop
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.ubuntu || inputs.windows)
+    uses: ./.github/workflows/desktop.yml
+    with:
+      short_version: ${{ inputs.short_version }}
+      ubuntu: ${{ inputs.ubuntu }}
+      windows: ${{ inputs.windows }}
+
   testflight-app:
     name: Build, sign, validate, and optionally upload Uplook (Apple silicon)
     runs-on: macos-26

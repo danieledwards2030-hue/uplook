@@ -44,6 +44,13 @@ That checks recording and the 3D view on your own system, and saves a screenshot
 The Network page adds your router and the devices on it, read every fifteen seconds and
 only while that page is showing.
 
+### Downloads for Ubuntu and Windows
+
+On GitHub, run **Actions → Ubuntu and Windows**, or tick the boxes when running
+**TestFlight (Mac App Store)**. The files are under **Artifacts** on the finished run.
+The Windows build has no background recording or notifications yet, so history and rules
+do not run there.
+
 ### History
 
 Once you are signed in, a second copy of the app keeps history in the background, with

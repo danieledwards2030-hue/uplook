@@ -231,7 +231,8 @@ pub fn is_off(folder: &Path) -> bool {
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
-        off_file(folder).exists()
+        // Where there is no recorder, nothing may read as if one were running.
+        !SUPPORTED || off_file(folder).exists()
     }
 }
 
