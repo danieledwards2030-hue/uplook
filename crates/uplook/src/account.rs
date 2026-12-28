@@ -2333,16 +2333,21 @@ impl Worker {
             }
             return self.read_history(&id);
         }
-        // The list can come back in another order, so hold on to the dish itself.
+        // The list can come back in another order, so hold on to the dish itself, and keep
+        // the dishes in the same places on screen.
         let wanted = asked.dish.as_ref();
         let mut dishes = self.account.devices()?;
         dishes.retain(|device| device.kind == DeviceKind::Dish);
-        dishes.sort_by(|a, b| b.reported_ms.total_cmp(&a.reported_ms));
+        dishes.sort_by(|a, b| a.id.cmp(&b.id));
         self.dishes = dishes;
-        let chosen = self
-            .dishes
-            .iter()
-            .position(|dish| Some(&dish.id) == wanted)
+        let place = |id: Option<&String>| self.dishes.iter().position(|d| Some(&d.id) == id);
+        let newest = || {
+            let dishes = self.dishes.iter().enumerate();
+            dishes.max_by(|a, b| a.1.reported_ms.total_cmp(&b.1.reported_ms))
+        };
+        let chosen = place(wanted)
+            .or_else(|| place(self.showing.as_ref()))
+            .or_else(|| newest().map(|(at, _)| at))
             .unwrap_or(0);
         let Some(dish) = self.dishes.get(chosen).cloned() else {
             return Err(CloudError::Unreadable("your account lists no dish"));

@@ -74,6 +74,8 @@ pub struct RuleForm {
     pub is_group: bool,
     pub editing_group_id: Option<String>,
     pub editing_existing_rule: bool,
+    /// A new rule as it was before picking a device loaded that device's own rule.
+    before_loading: Option<Box<RuleForm>>,
     /// Kept as it was, so that editing a rule that is off leaves it off.
     enabled: bool,
     pub group_name: String,
@@ -110,6 +112,7 @@ impl RuleForm {
             is_group: false,
             editing_group_id: None,
             editing_existing_rule: false,
+            before_loading: None,
             group_name: String::new(),
             group_mode: GroupAllowance::Pooled,
             selected_members: HashSet::new(),
@@ -1329,7 +1332,18 @@ impl RulesPanel {
                                         );
                                         continue;
                                     }
-                                    if ui.selectable_label(form.client_key == ck, nm).clicked() {
+                                    let is_picked = form.client_key == ck;
+                                    if ui.selectable_label(is_picked, nm).clicked()
+                                        && !(is_picked && form.editing_existing_rule)
+                                    {
+                                        // A rule that was loaded belongs to the device it
+                                        // came from, and so do its limits and its off state.
+                                        if form.editing_existing_rule {
+                                            form = form
+                                                .before_loading
+                                                .take()
+                                                .map_or_else(RuleForm::base, |form| *form);
+                                        }
                                         form.client_key = ck.clone();
                                         form.client_id = c["clientId"].as_u64();
                                         form.label = nm.to_owned();
@@ -1340,6 +1354,7 @@ impl RulesPanel {
                                         if let Some(existing) =
                                             dish_rules.rules.iter().find(|r| r.key() == rk)
                                         {
+                                            let before = Box::new(form.clone());
                                             form = RuleForm::from_existing_rule(
                                                 existing,
                                                 nm,
@@ -1347,6 +1362,7 @@ impl RulesPanel {
                                                 form.mac_address.clone(),
                                                 dish_rules.meta.get(&rk).is_none_or(|m| m.enabled),
                                             );
+                                            form.before_loading = Some(before);
                                         }
                                     }
                                 }

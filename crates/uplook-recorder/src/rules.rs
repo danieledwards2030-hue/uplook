@@ -326,14 +326,40 @@ pub struct SteadyCounter {
     pub last_tx: f64,
     pub total_rx: f64,
     pub total_tx: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ms: Option<f64>,
 }
 
-/// A small step back is the app and the recorder reading moments apart, not a restart.
+/// A small step back can be the app and the recorder reading moments apart.
 const STALE_READ_BYTES: f64 = 200e6;
+/// The same when the router does not say whether the device has just joined.
+const STALE_READ_SHARE: f64 = 0.1;
 
 impl SteadyCounter {
-    fn advance(&mut self, rx: f64, tx: f64) {
-        let stale = |now: f64, last: f64| now > last / 2.0 && last - now < STALE_READ_BYTES;
+    /// `joined_ms` is when the device's connection began, and `oldest_ms` when the oldest
+    /// on this router did.
+    fn advance(
+        &mut self,
+        (rx, tx): (f64, f64),
+        joined_ms: Option<f64>,
+        oldest_ms: Option<f64>,
+        now_ms: f64,
+    ) {
+        let is_since = |at: f64| self.last_ms.map(|last| at > last);
+        // A wired device has no time of its own. If all the others have only just joined,
+        // the router has restarted. If not, it can still have been unplugged.
+        let has_joined = joined_ms.and_then(is_since).or_else(|| {
+            let all_new = oldest_ms.and_then(is_since)?;
+            all_new.then_some(true)
+        });
+        let stale = |now: f64, last: f64| {
+            let back = last - now;
+            match has_joined {
+                Some(true) => false,
+                Some(false) => now > last / 2.0 && back < STALE_READ_BYTES,
+                None => back <= last * STALE_READ_SHARE && back < STALE_READ_BYTES,
+            }
+        };
         if rx >= self.last_rx && tx >= self.last_tx {
             self.total_rx += rx - self.last_rx;
             self.total_tx += tx - self.last_tx;
@@ -345,6 +371,7 @@ impl SteadyCounter {
         }
         self.last_rx = rx;
         self.last_tx = tx;
+        self.last_ms = Some(now_ms);
     }
 }
 
@@ -378,6 +405,7 @@ impl DishRules {
                     last_tx: start_tx,
                     total_rx: start_rx,
                     total_tx: start_tx,
+                    last_ms: None,
                 }
             })
     }
@@ -714,6 +742,20 @@ fn client_counters(clients: &[Value]) -> BTreeMap<String, (f64, f64)> {
             Some((key, (rx, tx)))
         })
         .collect()
+}
+
+/// When each device's connection began, where the router says, and the oldest of them.
+fn joined_times(clients: &[Value], now_ms: f64) -> (HashMap<String, f64>, Option<f64>) {
+    let joined: HashMap<String, f64> = clients
+        .iter()
+        .filter_map(|c| {
+            let connected_s = uplook_cloud::number(&c["associatedTimeS"]).filter(|s| *s > 0.0)?;
+            let key = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+            Some((key, now_ms - connected_s * 1000.0))
+        })
+        .collect();
+    let oldest = joined.values().copied().reduce(f64::min);
+    (joined, oldest)
 }
 
 /// Add or replace a single device rule in `rules.json`.
@@ -1338,10 +1380,12 @@ pub fn evaluate_and_apply_dish(
         let metered: HashSet<String> = dish.rules.iter().map(|r| r.client_key.clone()).collect();
         dish.counters.retain(|key, _| metered.contains(key));
         let mut readings: Vec<MeterReading> = Vec::new();
+        let (joined, oldest) = joined_times(fresh_clients.unwrap_or_default(), now_ms);
         for (key, (rx, tx)) in client_counters(fresh_clients.unwrap_or_default()) {
             if metered.contains(&key) {
+                let joined_ms = joined.get(&key).copied();
                 let counter = dish.steady_counter(&key, rx, tx);
-                counter.advance(rx, tx);
+                counter.advance((rx, tx), joined_ms, oldest, now_ms);
                 readings.push(MeterReading {
                     client_key: key,
                     lifetime_rx: counter.total_rx,

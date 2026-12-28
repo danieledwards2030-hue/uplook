@@ -225,16 +225,26 @@ pub struct Spell {
     pub ping_loss_pct: Option<f64>,
 }
 
+/// The most seconds a one-minute row can hold.
+const MINUTE_SAMPLES: f64 = 60.0;
+
+/// Old history is kept as one row an hour, with more in it than a minute can hold. A
+/// dropout anywhere in that hour counts.
 pub fn spell(
     energy: &[MinuteBucket],
     latency: &[LatencyMinuteBucket],
     events: &[OutageEvent],
 ) -> Spell {
-    let kept: HashSet<i64> = energy
-        .iter()
-        .filter(|minute| minute.samples > 0.0)
-        .map(|minute| minute.minute)
-        .collect();
+    let mut kept = HashSet::new();
+    let mut kept_hours = HashSet::new();
+    for row in energy.iter().filter(|row| row.samples > 0.0) {
+        kept.insert(row.minute);
+        if row.samples > MINUTE_SAMPLES {
+            kept_hours.insert(row.minute.div_euclid(3_600));
+        }
+    }
+    let is_kept =
+        |minute: i64| kept.contains(&minute) || kept_hours.contains(&minute.div_euclid(3_600));
     let recorded_s: f64 = energy.iter().map(|minute| minute.samples).sum();
     let mut totals = LatencyTotals::default();
     for minute in latency {
@@ -242,7 +252,7 @@ pub fn spell(
     }
     let dropouts: Vec<_> = events
         .iter()
-        .filter(|event| is_dropout(event) && kept.contains(&minute_of(event.start_ms)))
+        .filter(|event| is_dropout(event) && is_kept(minute_of(event.start_ms)))
         .collect();
     let per_day = |amount: f64| {
         if recorded_s > 0.0 {
