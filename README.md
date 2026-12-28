@@ -7,6 +7,8 @@ A desktop app that watches over your Starlink, written in Rust with
 
 Unofficial. Not affiliated with, or approved by, SpaceX or Starlink.
 
+![The Home page: live speed, latency, power and obstructions, with charts and a 3D view of the sky](docs/screenshots/home.png)
+
 ## What it does
 
 - Live download, upload, latency, power use and obstructions
@@ -18,6 +20,25 @@ Unofficial. Not affiliated with, or approved by, SpaceX or Starlink.
   limit or after a set time
 - Alerts, speed tests, a setup helper, and settings for your dish and router
 - A demo mode with sample data, which needs no account
+
+## Screenshots
+
+All with sample data.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/satellites-globe.png" alt="A globe with Starlink satellites and the dish"><br>Starlink satellites around the globe</td>
+<td width="50%"><img src="docs/screenshots/satellites-overhead.png" alt="Satellites above the dish, one marked as likely connected"><br>Satellites over your dish, with an estimate of the one in use</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/before-after-move.png" alt="A table comparing dropouts and latency before and after a move"><br>Before and after moving your dish</td>
+<td width="50%"><img src="docs/screenshots/dropouts-by-hour.png" alt="A chart of dropouts by hour of the day"><br>What time of day dropouts happen</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/compare-dishes.png" alt="Live and daily figures for two dishes"><br>Two dishes side by side</td>
+<td width="50%"><img src="docs/screenshots/devices.png" alt="A list of connected devices with pause buttons"><br>Devices on your router, with rules to pause them</td>
+</tr>
+</table>
 
 ## Your data
 
