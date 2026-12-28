@@ -1,7 +1,8 @@
 name: Ubuntu and Windows
 
-# Run by hand, or from the TestFlight workflow's checkboxes. Uses no secrets and publishes
-# nothing: the finished files wait under "Artifacts" on the run's page.
+# Run by hand, or from the TestFlight workflow's checkboxes. Uses no secrets. The
+# finished files wait under "Artifacts" on the run's page, and are published on the
+# repository's Releases page, seen by whoever can see the repository, only when asked.
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +21,11 @@ on:
         required: true
         default: true
         type: boolean
+      publish:
+        description: "Publish them on the Releases page"
+        required: true
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       short_version:
@@ -32,6 +38,10 @@ on:
         type: boolean
       windows:
         description: "Build for Windows (.exe)"
+        required: true
+        type: boolean
+      publish:
+        description: "Publish them on the Releases page"
         required: true
         type: boolean
 
@@ -142,3 +152,54 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    name: Publish a release
+    needs: [ubuntu, windows]
+    # Whatever was asked for has to have been built. What was not asked for is skipped.
+    if: inputs.publish && (inputs.ubuntu || inputs.windows) && !cancelled() && !contains(needs.*.result, 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHORT_VERSION: ${{ inputs.short_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SHORT_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "The version must be numbers and dots, such as 0.1.0" >&2
+            exit 1
+          fi
+          gh run download "$GITHUB_RUN_ID" --dir got
+          mkdir files
+          if [ -d got/Uplook-Windows ]; then
+            (cd got/Uplook-Windows && zip -r "$OLDPWD/files/Uplook-$SHORT_VERSION-Windows.zip" Uplook)
+          fi
+          if [ -d got/Uplook-Ubuntu ]; then
+            cp got/Uplook-Ubuntu/*.deb files/
+          fi
+          (cd files && sha256sum -- * | tee "$RUNNER_TEMP/sums")
+          {
+            echo "Unofficial monitor for your Starlink. Not affiliated with SpaceX or Starlink."
+            echo
+            echo "**Windows:** unzip the whole folder and open \`uplook.exe\`. The app is not signed, so Windows may warn you: choose More info, then Run anyway. To update, unzip into a new folder and open it there."
+            echo
+            echo "**Ubuntu 24.04 or newer (Intel or AMD):** \`sudo apt install ./uplook_${SHORT_VERSION}_amd64.deb\`"
+            echo
+            echo "Record in the background on only one computer."
+            echo
+            echo "Based on [Dishylink](https://github.com/DaveyHert/dishylink) by DaveyHert, MIT licensed."
+            echo
+            echo "SHA-256:"
+            echo '```'
+            cat "$RUNNER_TEMP/sums"
+            echo '```'
+          } > notes.md
+          gh release create "v$SHORT_VERSION-build.$GITHUB_RUN_NUMBER" files/* \
+            --target "$GITHUB_SHA" --title "Uplook $SHORT_VERSION (build $GITHUB_RUN_NUMBER)" --notes-file notes.md

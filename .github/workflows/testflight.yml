@@ -28,6 +28,11 @@ on:
         required: true
         default: false
         type: boolean
+      publish:
+        description: "Publish the Ubuntu and Windows files on the Releases page"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -41,11 +46,16 @@ jobs:
   desktop:
     name: Desktop
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.ubuntu || inputs.windows)
+    # Used only by its publishing step.
+    permissions:
+      contents: write
+      actions: read
     uses: ./.github/workflows/desktop.yml
     with:
       short_version: ${{ inputs.short_version }}
       ubuntu: ${{ inputs.ubuntu }}
       windows: ${{ inputs.windows }}
+      publish: ${{ inputs.publish }}
 
   testflight-app:
     name: Build, sign, validate, and optionally upload Uplook (Apple silicon)

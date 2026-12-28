@@ -48,6 +48,7 @@ only while that page is showing.
 
 On GitHub, run **Actions → Ubuntu and Windows**, or tick the boxes when running
 **TestFlight (Mac App Store)**. The files are under **Artifacts** on the finished run.
+Ticking **Publish** also puts them on the Releases page.
 Unzip a newer Windows version into a new folder and open it there: Windows cannot replace
 a program that is running, and the recorder moves over by itself.
 
