@@ -167,6 +167,13 @@ jobs:
             exit 1
           fi
 
+          # Apple's tools print the certificate holder's name. Keep it out of the log.
+          for id in "$APP_SIGN_ID" "$PKG_SIGN_ID"; do
+            echo "::add-mask::$id"
+            holder="${id#*: }"
+            echo "::add-mask::${holder% (*}"
+          done
+
           # Strictly validate both provisioning profiles: team ID, bundle ID, app group, expiry, and signing cert match.
           python3 - "$WORKDIR/app-profile.plist" "$WORKDIR/rec-profile.plist" "$APP_SIGN_SHA1" <<'PY'
           import datetime, hashlib, plistlib, sys
