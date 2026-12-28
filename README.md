@@ -129,6 +129,11 @@ the app. Correctness is judged by the validator, which is never written from the
 
 What is done and what is next: [ROADMAP.md](ROADMAP.md).
 
+## Contributing
+
+Bug reports and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+Report security problems privately: see [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE), whose copyright notice has to stay with every copy.

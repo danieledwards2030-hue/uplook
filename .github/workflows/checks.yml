@@ -1,7 +1,12 @@
 name: Checks
 
+# Pull requests from forks run with a read-only token and no secrets. Keep it that way:
+# never use `pull_request_target` here.
 on:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
 
