@@ -200,6 +200,7 @@ pub struct RouterSettingsPage {
     write_target: Option<WriteTarget>,
     write_banner_target: Option<WriteTarget>,
     write_banner_dish: Option<String>,
+    write_banner_dish_id: Option<String>,
     write_banner: Option<Banner>,
     write_banner_seen: bool,
 
@@ -273,6 +274,7 @@ impl RouterSettingsPage {
             self.write_banner = None;
             self.write_banner_target = None;
             self.write_banner_dish = None;
+            self.write_banner_dish_id = None;
             self.write_banner_seen = false;
         }
         if self.read_rx.is_none() && self.write_rx.is_none() {
@@ -394,6 +396,7 @@ impl RouterSettingsPage {
                         self.clear_wifi_secrets();
                     }
                     self.write_banner_dish = Some(dish_name.clone());
+                    self.write_banner_dish_id = Some(dish_id);
                     self.write_banner = Some(Banner::Ok(format!("{dish_name}: {message}")));
                 }
                 RouterConfigWriteOutcome::NeedsConfirmMissingMesh {
@@ -424,6 +427,7 @@ impl RouterSettingsPage {
                         });
                     } else {
                         self.write_banner_dish = Some(dish_name.clone());
+                        self.write_banner_dish_id = Some(dish_id);
                         self.write_banner = Some(Banner::Warn(format!(
                             "{dish_name}: {message} Because you switched dishes, nothing was sent."
                         )));
@@ -443,6 +447,7 @@ impl RouterSettingsPage {
                         self.read_error = None;
                     }
                     self.write_banner_dish = Some(dish_name.clone());
+                    self.write_banner_dish_id = Some(dish_id);
                     self.write_banner = Some(Banner::Warn(format!("{dish_name}: {message}")));
                 }
                 RouterConfigWriteOutcome::Unconfirmed {
@@ -461,6 +466,7 @@ impl RouterSettingsPage {
                         self.read_error = None;
                     }
                     self.write_banner_dish = Some(dish_name.clone());
+                    self.write_banner_dish_id = Some(dish_id);
                     self.write_banner = Some(Banner::Warn(format!("{dish_name}: {message}")));
                 }
                 RouterConfigWriteOutcome::Refused {
@@ -469,20 +475,22 @@ impl RouterSettingsPage {
                     message,
                 } => {
                     let label = if dish_name.is_empty() {
-                        dish_id
+                        dish_id.clone()
                     } else {
                         dish_name
                     };
                     self.write_banner_dish = Some(label.clone());
+                    self.write_banner_dish_id = Some(dish_id);
                     self.write_banner = Some(Banner::Err(format!("{label}: {message}")));
                 }
                 RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name } => {
                     let label = if dish_name.is_empty() {
-                        dish_id
+                        dish_id.clone()
                     } else {
                         dish_name
                     };
                     self.write_banner_dish = Some(label.clone());
+                    self.write_banner_dish_id = Some(dish_id);
                     self.write_banner = Some(Banner::Warn(format!(
                         "{label}: Cancelled because you switched dishes."
                     )));
@@ -634,9 +642,10 @@ impl RouterSettingsPage {
         let can_write = can_write_bypass && !is_bypass;
 
         let banner_is_other_dish = self
-            .write_banner_dish
+            .write_banner_dish_id
             .as_deref()
-            .is_some_and(|d| d != self.dish_name);
+            .zip(self.dish_id.as_deref())
+            .is_some_and(|(banner_id, cur_id)| banner_id != cur_id);
 
         egui::ScrollArea::vertical()
             .id_salt("router_settings_scroll")
@@ -1160,6 +1169,7 @@ impl RouterSettingsPage {
                                             self.write_banner = None;
                                             self.write_banner_target = None;
                                             self.write_banner_dish = None;
+                                            self.write_banner_dish_id = None;
                                             self.write_banner_seen = false;
                                             self.write_target = Some(WriteTarget::Mesh);
                                             let (tx, rx) = channel();
@@ -1253,6 +1263,7 @@ impl RouterSettingsPage {
                                     self.write_banner = None;
                                     self.write_banner_target = None;
                                     self.write_banner_dish = None;
+                                    self.write_banner_dish_id = None;
                                     self.write_banner_seen = false;
                                     self.write_target = Some(WriteTarget::Dns);
                                     let (tx, rx) = channel();
@@ -1824,6 +1835,7 @@ impl RouterSettingsPage {
                 self.write_banner = None;
                 self.write_banner_target = None;
                 self.write_banner_dish = None;
+                self.write_banner_dish_id = None;
                 self.write_banner_seen = false;
                 self.write_target = Some(WriteTarget::Wifi);
                 let (tx, rx) = channel();
@@ -2111,6 +2123,7 @@ impl RouterSettingsPage {
                 self.write_banner = None;
                 self.write_banner_target = None;
                 self.write_banner_dish = None;
+                self.write_banner_dish_id = None;
                 self.write_banner_seen = false;
                 self.write_target = Some(WriteTarget::Bypass);
                 let (tx, rx) = channel();
@@ -2264,7 +2277,8 @@ fn build_pending_wifi(
             }
             let subnet_opt = (!form.subnet.is_empty()).then(|| form.subnet.clone());
             let sub_changed = subnet_opt != *original_subnet && subnet_opt.is_some();
-            if sub_changed && let Some(ref sub) = subnet_opt {
+            let changed_subnet = sub_changed.then_some(subnet_opt).flatten();
+            if let Some(ref sub) = changed_subnet {
                 summary.push(format!("Change subnet to {sub}"));
             }
             summary.push("Apply the password you entered for this network".into());
@@ -2278,7 +2292,7 @@ fn build_pending_wifi(
                 domain: domain.clone(),
                 options: opts,
                 password: form.new_password.clone(),
-                subnet: subnet_opt.clone(),
+                subnet: changed_subnet.clone(),
             };
             let mut j = json!({
                 "action": "edit",
@@ -2289,7 +2303,7 @@ fn build_pending_wifi(
                 "mode": form.mode,
                 "password": form.new_password,
             });
-            if let Some(sub) = subnet_opt {
+            if let Some(sub) = changed_subnet {
                 j["subnet"] = json!(sub);
             }
             (c, j, true, sub_changed)
@@ -2311,6 +2325,20 @@ fn build_pending_wifi(
             NetworkChange::Remove { .. } => {}
         }
         return Err(wifi_refusal_message(key, &[]));
+    }
+    if let Err(err) =
+        uplook_core::router_networks::build_networks_write(&form.opened_networks, &update)
+    {
+        let mut tmp = update;
+        zeroize_value_passwords(&mut tmp);
+        let mut chg = change;
+        match &mut chg {
+            NetworkChange::Edit { password, .. } | NetworkChange::Add { password, .. } => {
+                zeroize_string(password);
+            }
+            NetworkChange::Remove { .. } => {}
+        }
+        return Err(wifi_refusal_message(err.key, &err.vars));
     }
 
     Ok(PendingWifi {

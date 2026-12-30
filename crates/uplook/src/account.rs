@@ -897,7 +897,10 @@ impl AccountFeed {
         {
             return left;
         }
-        let dish = overview.dish.clone();
+        let dish = overview
+            .requested_dish_id
+            .clone()
+            .or_else(|| overview.dish.clone());
         overview.busy = self
             .load
             .send(WorkerMsg::Load(Load {
@@ -1418,6 +1421,12 @@ impl Worker {
             Err(CloudError::Http {
                 status: 502..=504, ..
             }) => Some("The connection timed out waiting for a reply."),
+            Err(CloudError::Rejected(why)) => {
+                return DishConfigWriteOutcome::Refused {
+                    dish_id,
+                    message: format!("{why}. Nothing was sent."),
+                };
+            }
             Err(CloudError::Http { .. }) => {
                 return DishConfigWriteOutcome::Refused {
                     dish_id,
@@ -1585,6 +1594,16 @@ impl Worker {
         } else {
             None
         };
+        if let MaintenanceAction::RebootRouter { ref router_id } = action
+            && self.main_router.as_deref() != Ok(router_id.as_str())
+        {
+            return MaintenanceOutcome::Refused {
+                dish_name,
+                message:
+                    "This dish's main router changed. Refresh and try again. Nothing was sent."
+                        .into(),
+            };
+        }
 
         // Re-check dish selection after waiting for lock.
         if !self.dish_still_selected(&dish_id) {
@@ -1706,6 +1725,13 @@ impl Worker {
                     message: "Starlink doesn't allow this through your account.".into(),
                 }
             }
+            Err(CloudError::Rejected(why)) => {
+                clear_pending(self);
+                MaintenanceOutcome::Refused {
+                    dish_name,
+                    message: format!("{why}. Nothing was sent."),
+                }
+            }
             Err(CloudError::Device(_)) | Err(CloudError::Http { .. }) => {
                 clear_pending(self);
                 MaintenanceOutcome::Refused {
@@ -1810,6 +1836,7 @@ impl Worker {
             Err(CloudError::Http {
                 status: 502..=504, ..
             }) => Ok(Some("The connection timed out waiting for a reply.")),
+            Err(CloudError::Rejected(why)) => Err((false, format!("{why}. Nothing was sent."))),
             Err(CloudError::Http { .. }) => Err((
                 false,
                 "Couldn't apply this change right now. Nothing was saved to send later.".into(),
@@ -1850,6 +1877,15 @@ impl Worker {
         };
         if !self.dish_still_selected(&dish_id) {
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        if self.main_router.as_deref() != Ok(router_id.as_str()) {
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message:
+                    "This dish's main router changed. Refresh and try again. Nothing was sent."
+                        .into(),
+            };
         }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
@@ -2173,6 +2209,15 @@ impl Worker {
         if !self.dish_still_selected(&dish_id) {
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
+        if self.main_router.as_deref() != Ok(router_id.as_str()) {
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message:
+                    "This dish's main router changed. Refresh and try again. Nothing was sent."
+                        .into(),
+            };
+        }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
         {
@@ -2341,8 +2386,8 @@ impl Worker {
             scrub_secrets(&mut update, &mut change);
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
-        let _lock = match self.acquire_router_settings_lock() {
-            Ok(g) => g,
+        let mut lock_guard = match self.acquire_router_settings_lock() {
+            Ok(g) => Some(g),
             Err(message) => {
                 scrub_secrets(&mut update, &mut change);
                 return RouterConfigWriteOutcome::Refused {
@@ -2355,6 +2400,16 @@ impl Worker {
         if !self.dish_still_selected(&dish_id) {
             scrub_secrets(&mut update, &mut change);
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        if self.main_router.as_deref() != Ok(router_id.as_str()) {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message:
+                    "This dish's main router changed. Refresh and try again. Nothing was sent."
+                        .into(),
+            };
         }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
@@ -2469,7 +2524,8 @@ impl Worker {
             uplook_recorder::rules::mark_subnet_changed(folder, &dish_id);
         }
 
-        // Losing the reply is normal when WiFi restarts: wait 45 seconds without contacting the router.
+        // Release router-write.lock while waiting 45 seconds without contacting the router.
+        drop(lock_guard.take());
         for _ in 0..90 {
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -2500,6 +2556,20 @@ impl Worker {
                 message: format!("{base}{notes}"),
             };
         }
+
+        let _lock = match self.acquire_router_settings_lock() {
+            Ok(g) => g,
+            Err(message) => {
+                return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: None,
+                    message: format!(
+                        "Sent, but Uplook couldn't confirm the result ({message}).{notes}"
+                    ),
+                };
+            }
+        };
 
         // Single check afterward.
         let check = self.account.router_config(&router_id);
@@ -2596,8 +2666,8 @@ impl Worker {
         if !self.dish_still_selected(&dish_id) {
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
-        let _lock = match self.acquire_router_settings_lock() {
-            Ok(g) => g,
+        let mut lock_guard = match self.acquire_router_settings_lock() {
+            Ok(g) => Some(g),
             Err(message) => {
                 return RouterConfigWriteOutcome::Refused {
                     dish_id,
@@ -2663,8 +2733,9 @@ impl Worker {
             }
         };
 
-        // If the reply was lost/timed out, wait briefly for the router to finish restarting.
+        // If the reply was lost/timed out, release the lock while waiting briefly for restart.
         if write_err.is_some() {
+            drop(lock_guard.take());
             for _ in 0..30 {
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -2686,6 +2757,23 @@ impl Worker {
                 message: msg,
             };
         }
+
+        let _lock_after = match lock_guard {
+            Some(g) => g,
+            None => match self.acquire_router_settings_lock() {
+                Ok(g) => g,
+                Err(message) => {
+                    return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_id,
+                        dish_name,
+                        read_back: None,
+                        message: format!(
+                            "Sent, but Uplook couldn't confirm the result ({message})."
+                        ),
+                    };
+                }
+            },
+        };
 
         let check = self.account.router_config(&router_id);
         let label = if enabled { "On" } else { "Off" };

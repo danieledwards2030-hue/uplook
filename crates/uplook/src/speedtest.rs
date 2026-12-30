@@ -692,12 +692,17 @@ impl SpeedTest {
     pub fn show(&mut self, ui: &mut egui::Ui, account: &AccountFeed) {
         let (dish_id, dish_label, main_router, loading) = {
             let ov = account.overview();
+            let idx = ov
+                .dish
+                .as_deref()
+                .and_then(|id| ov.dish_ids.iter().position(|d| d == id))
+                .unwrap_or(ov.chosen);
             let label = ov
                 .dish_names
-                .get(ov.chosen)
+                .get(idx)
                 .and_then(|n| n.as_deref())
                 .map(str::to_owned)
-                .or_else(|| ov.dish.as_ref().map(|_| format!("Dish {}", ov.chosen + 1)));
+                .or_else(|| ov.dish.as_ref().map(|_| format!("Dish {}", idx + 1)));
             (ov.dish.clone(), label, ov.main_router.clone(), ov.loading)
         };
         self.sync_dish(dish_id.as_deref());

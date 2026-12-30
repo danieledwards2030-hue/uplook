@@ -119,8 +119,22 @@ fn palette() -> &'static Palette {
     }
 }
 
-/// Fixed dark space backdrop used behind the 3D sky dome and satellite globe.
+/// Fixed dark space backdrop and matching foreground tokens for the 3D sky dome and satellite globe.
 pub const SPACE_BG: Color32 = Color32::from_rgb(18, 19, 22);
+#[allow(dead_code)]
+pub const SPACE_SURFACE: Color32 = Color32::from_rgb(27, 28, 31);
+#[allow(dead_code)]
+pub const SPACE_TRACK: Color32 = Color32::from_rgb(56, 59, 66);
+pub const SPACE_OUTLINE: Color32 = Color32::from_rgb(66, 70, 78);
+pub const SPACE_MUTED: Color32 = Color32::from_rgb(154, 160, 166);
+#[allow(dead_code)]
+pub const SPACE_TEXT: Color32 = Color32::from_rgb(227, 227, 227);
+pub const SPACE_PRIMARY: Color32 = Color32::from_rgb(168, 199, 250);
+pub const SPACE_AMBER: Color32 = Color32::from_rgb(253, 214, 99);
+#[allow(dead_code)]
+pub const SPACE_CRITICAL: Color32 = Color32::from_rgb(242, 139, 130);
+#[allow(dead_code)]
+pub const SPACE_GOOD: Color32 = Color32::from_rgb(129, 201, 149);
 
 pub fn canvas() -> Color32 {
     palette().canvas

@@ -435,17 +435,20 @@ fn terminal(ui: &mut egui::Ui, status: &Value) {
         (Some("CONSUMER"), _) => "residential".into(),
         _ => words(&status["classOfService"], ""),
     };
-    let waiting: Vec<&str> = status["readyStates"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(_, ready)| *ready != true)
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let (parts, parts_color) = if waiting.is_empty() {
-        ("all ready".into(), good())
-    } else {
-        (format!("waiting for {}", waiting.join(", ")), amber())
+    const READY_KEYS: [&str; 6] = ["cady", "scp", "l1l2", "xphy", "aap", "rf"];
+    let (parts, parts_color) = match status["readyStates"].as_object() {
+        Some(states) => {
+            let waiting: Vec<&str> = READY_KEYS
+                .into_iter()
+                .filter(|k| states.get(*k) != Some(&Value::Bool(true)))
+                .collect();
+            if waiting.is_empty() {
+                ("all ready".into(), good())
+            } else {
+                (format!("waiting for {}", waiting.join(", ")), amber())
+            }
+        }
+        None => ("not reported".into(), muted()),
     };
     let (fix, fix_color) = if gps["gpsValid"] == true {
         let seen = number(&gps["gpsSats"]).unwrap_or(0.0);

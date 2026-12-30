@@ -509,10 +509,21 @@ pub fn describe_outage(event: &OutageEvent) -> String {
     }
 }
 
+fn is_non_recorder_app_store() -> bool {
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    {
+        !IS_RECORDER.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(all(target_os = "macos", feature = "app-store")))]
+    {
+        false
+    }
+}
+
 /// Tells of an outage that is still news. When not `live` it is only noted as told.
 /// Never notifies for scheduled sleep (`OUTAGE_SLEEPING`).
 pub fn outage(store: &Store, dish: &str, event: &OutageEvent, live: bool, now_ms: f64) {
-    if !outage_is_news(event, now_ms) {
+    if is_non_recorder_app_store() || !outage_is_news(event, now_ms) {
         return;
     }
     let prefix = format!("outage-{dish}:");
@@ -539,6 +550,9 @@ pub fn sleep_wake_overdue(
     is_stale: bool,
     now_ms: f64,
 ) -> bool {
+    if is_non_recorder_app_store() {
+        return false;
+    }
     let wake_key = format!("sleep-wake-overdue-{dish}-{wake_ms}");
     let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
     let pending_key = format!("sleep-wake-pending-{dish}");
@@ -568,6 +582,9 @@ pub fn sleep_wake_overdue(
 /// Atomically releases `sleep-wake-pending-{dish}` and `system:dishUnreachable` so app and recorder
 /// send at most ONE `"Dish is back"` notification (and no duplicate `"Dish is answering"` notice).
 pub fn dish_back_after_sleep(store: &Store, dish: &str) -> bool {
+    if is_non_recorder_app_store() {
+        return false;
+    }
     let pending_key = format!("sleep-wake-pending-{dish}");
     if !store.release_notice(&pending_key).unwrap_or(false) {
         return false;
@@ -586,6 +603,9 @@ pub fn dish_back_after_sleep(store: &Store, dish: &str) -> bool {
 
 /// Tells of an alert that began or ended. When not `live` it is only noted as told.
 pub fn alert(store: &Store, dish: &str, transition: &AlertTransition, live: bool, now_ms: f64) {
+    if is_non_recorder_app_store() {
+        return;
+    }
     let Some(notice) = describe_transition(transition, &|key, vars| {
         translate_alert(key, vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     }) else {
@@ -604,6 +624,9 @@ pub fn alert(store: &Store, dish: &str, transition: &AlertTransition, live: bool
 
 /// Forgets alerts that ended unseen, so that they are told when they come back.
 pub fn settle(store: &Store, dish: &str, source: AlertSource, active: &[&str]) {
+    if is_non_recorder_app_store() {
+        return;
+    }
     let prefix = alert_prefix(dish, source);
     for key in store.notices(&prefix).unwrap_or_default() {
         if !active.contains(&key.as_str()) {
@@ -614,6 +637,9 @@ pub fn settle(store: &Store, dish: &str, source: AlertSource, active: &[&str]) {
 
 /// Sends a one-shot rule notification when notifications are enabled.
 pub fn rule_notice(title: &str, body: &str) {
+    if is_non_recorder_app_store() {
+        return;
+    }
     if wanted() {
         send_os_notification(title.to_owned(), body.to_owned());
     }

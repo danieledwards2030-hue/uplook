@@ -117,7 +117,7 @@ impl Plan {
                 RichText::new(gb(used))
                     .size(28.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(text()),
             );
             if let Some(lim) = limit
                 && lim >= UNLIMITED_GB

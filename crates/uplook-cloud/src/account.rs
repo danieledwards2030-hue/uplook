@@ -58,6 +58,8 @@ pub enum CloudError {
     },
     Unreachable(String),
     Unreadable(&'static str),
+    /// Rejected before anything was sent to Starlink (e.g. invalid input or encoding error).
+    Rejected(&'static str),
 }
 
 impl std::fmt::Display for CloudError {
@@ -74,6 +76,7 @@ impl std::fmt::Display for CloudError {
             Self::Http { step, status } => write!(f, "{step}: HTTP {status}"),
             Self::Unreachable(why) => write!(f, "could not reach Starlink: {why}"),
             Self::Unreadable(step) => write!(f, "{step}: unreadable reply"),
+            Self::Rejected(why) => write!(f, "{why}"),
         }
     }
 }
@@ -90,7 +93,7 @@ impl CloudError {
                     || device.grpc_status == 4.0
                     || matches!(device.http_status, Some(500..=599))
             }
-            Self::SignedOut => false,
+            Self::SignedOut | Self::Rejected(_) => false,
         }
     }
 }
@@ -416,7 +419,16 @@ impl Account {
                 Err(CloudError::SignedOut) => Err(CloudError::SignedOut),
                 Err(_) => Ok(Value::Null),
             };
+            let safe_segment = |s: &str| {
+                !s.is_empty()
+                    && !s.contains("..")
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            };
             let read = lines.map(|(number, line)| {
+                if !safe_segment(number) || !safe_segment(line) {
+                    return Err(CloudError::Rejected("invalid service line identifier"));
+                }
                 Ok(ServiceLine {
                     plan: content(
                         "reading the plan",
@@ -679,10 +691,10 @@ impl Account {
                 mesh_configs: mesh_configs.clone(),
             },
         )
-        .map_err(|_| CloudError::Unreadable("mesh node rename request could not be built"))?;
+        .map_err(|_| CloudError::Rejected("mesh node rename request could not be built"))?;
         self.mint(false)?;
         let mut reply = self.relay_json(&body)?;
-        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
     }
 
     /// Set custom DNS nameservers (up to 4 valid IP addresses) or turn custom DNS off
@@ -700,10 +712,10 @@ impl Account {
             },
             &uplook_core::router_config::RouterConfigContext::default(),
         )
-        .map_err(|_| CloudError::Unreadable("invalid DNS server address"))?;
+        .map_err(|_| CloudError::Rejected("invalid DNS server address"))?;
         self.mint(false)?;
         let mut reply = self.relay_json(&body)?;
-        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
     }
 
     /// Replace the router's WiFi networks list via `wifiSetConfig`, validated by
@@ -723,10 +735,10 @@ impl Account {
                 mesh_configs: serde_json::Map::new(),
             },
         )
-        .map_err(|_| CloudError::Unreadable("WiFi network change could not be built"))?;
+        .map_err(|_| CloudError::Rejected("WiFi network change could not be built"))?;
         self.mint(false)?;
         let mut reply = self.relay_json(&body)?;
-        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
     }
 
     /// Turn router bypass mode on or off via `wifiSetConfig`. Sends only `bypassMode` and
@@ -737,10 +749,10 @@ impl Account {
             &uplook_core::router_config::RouterConfigUpdate::Bypass { enabled },
             &uplook_core::router_config::RouterConfigContext::default(),
         )
-        .map_err(|_| CloudError::Unreadable("bypass mode request could not be built"))?;
+        .map_err(|_| CloudError::Rejected("bypass mode request could not be built"))?;
         self.mint(false)?;
         let mut reply = self.relay_json(&body)?;
-        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+        Ok(reply["wifiSetConfig"]["updatedWifiConfig"].take())
     }
 
     /// Ensure a fresh auth token exists before sending a user-initiated write so we can
@@ -758,7 +770,7 @@ impl Account {
         let message = self
             .schema
             .encode_request(body)
-            .map_err(|_| CloudError::Unreadable("the request"))?;
+            .map_err(|_| CloudError::Rejected("the request could not be encoded"))?;
         let url = format!("{}/SpaceX.API.Device.Device/Handle", self.api_url);
         let mut reply = self
             .http

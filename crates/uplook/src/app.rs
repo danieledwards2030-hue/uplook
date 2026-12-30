@@ -319,13 +319,21 @@ impl App {
         }
     }
 
+    fn dish_index(ov: &crate::account::Overview) -> usize {
+        ov.dish
+            .as_deref()
+            .and_then(|id| ov.dish_ids.iter().position(|d| d == id))
+            .unwrap_or(ov.chosen)
+    }
+
     fn current_dish_name(account: &AccountFeed) -> String {
         let ov = account.overview();
+        let idx = Self::dish_index(&ov);
         ov.dish_names
-            .get(ov.chosen)
+            .get(idx)
             .and_then(|n| n.as_deref())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1))
+            .unwrap_or_else(|| format!("Dish {}", idx + 1))
     }
 
     fn active_dish_name(&self) -> String {
@@ -917,12 +925,13 @@ impl App {
                     )
                 } else if let Some(account) = &self.account {
                     let ov = account.overview();
+                    let idx = Self::dish_index(&ov);
                     let raw = ov
                         .dish_names
-                        .get(ov.chosen)
+                        .get(idx)
                         .and_then(|n| n.as_deref())
                         .filter(|s| !s.is_empty());
-                    let name = format_dish_label(raw, ov.chosen);
+                    let name = format_dish_label(raw, idx);
                     (
                         ov.dish.clone(),
                         name,
@@ -994,12 +1003,13 @@ impl App {
                         None
                     };
                     let not_answering = ov.dish_quiet || ov.dish_unreachable || ov.error.is_some();
+                    let dish_idx = Self::dish_index(&ov);
                     let dish_name = ov
                         .dish_names
-                        .get(ov.chosen)
+                        .get(dish_idx)
                         .and_then(|n| n.as_deref())
                         .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                        .unwrap_or_else(|| format!("Dish {}", dish_idx + 1));
                     (ov.dish.clone(), dish_name, off, not_answering)
                 } else {
                     (
@@ -1113,12 +1123,13 @@ impl App {
                     };
                     let not_answering =
                         ov.internet_unreachable || ov.dish_quiet || ov.dish_unreachable;
+                    let dish_idx = Self::dish_index(&ov);
                     let dish_name = ov
                         .dish_names
-                        .get(ov.chosen)
+                        .get(dish_idx)
                         .and_then(|n| n.as_deref())
                         .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Dish {}", ov.chosen + 1));
+                        .unwrap_or_else(|| format!("Dish {}", dish_idx + 1));
                     let bypass = ov
                         .main_router
                         .as_ref()
@@ -1220,12 +1231,13 @@ impl App {
                         )
                     } else if let Some(account) = &self.account {
                         let ov = account.overview();
+                        let idx = Self::dish_index(&ov);
                         let raw = ov
                             .dish_names
-                            .get(ov.chosen)
+                            .get(idx)
                             .and_then(|n| n.as_deref())
                             .filter(|s| !s.is_empty());
-                        let name = format_dish_label(raw, ov.chosen);
+                        let name = format_dish_label(raw, idx);
                         (
                             ov.dish.clone(),
                             name,
@@ -1309,12 +1321,13 @@ impl App {
                         .enumerate()
                         .map(|(i, (id, n))| (id.clone(), format_dish_label(n.as_deref(), i)))
                         .collect();
+                    let idx = Self::dish_index(&ov);
                     let raw = ov
                         .dish_names
-                        .get(ov.chosen)
+                        .get(idx)
                         .and_then(|n| n.as_deref())
                         .filter(|s| !s.is_empty());
-                    let name = format_dish_label(raw, ov.chosen);
+                    let name = format_dish_label(raw, idx);
                     let bypass = ov
                         .main_router
                         .as_ref()
@@ -1471,8 +1484,9 @@ impl eframe::App for App {
                 let ov = account.overview();
                 let has_dish = !ov.reported_ms.is_empty();
                 let dish_label = has_dish.then(|| {
-                    let raw = ov.dish_names.get(ov.chosen).and_then(|n| n.as_deref());
-                    format_dish_label(raw, ov.chosen)
+                    let idx = Self::dish_index(&ov);
+                    let raw = ov.dish_names.get(idx).and_then(|n| n.as_deref());
+                    format_dish_label(raw, idx)
                 });
                 let bypass = ov
                     .main_router

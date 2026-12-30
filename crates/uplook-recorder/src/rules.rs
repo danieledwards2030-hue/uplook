@@ -883,6 +883,9 @@ pub fn upsert_device_rule(
             own.last_error = None;
             own.next_retry_ms = None;
         }
+        if let Some(pause) = dish.pauses.get_mut(client_key) {
+            pause.overridden = None;
+        }
         written
     })
 }
@@ -1026,6 +1029,9 @@ pub fn upsert_group_rule(
                 own.last_error = None;
                 own.next_retry_ms = None;
             }
+            if let Some(pause) = dish.pauses.get_mut(ck) {
+                pause.overridden = None;
+            }
         }
         group_id
     })
@@ -1087,7 +1093,9 @@ pub fn restart_group(
                 own.last_error = None;
                 own.next_retry_ms = None;
             }
-            dish.pauses.shift_remove(&ck);
+            if holding_rule_keys(&dish.rules, &dish.meta, &ck).is_empty() {
+                dish.pauses.shift_remove(&ck);
+            }
         }
     })
 }
@@ -1165,7 +1173,9 @@ pub fn restart_rule(
                 own.last_error = None;
                 own.next_retry_ms = None;
             }
-            dish.pauses.shift_remove(&ck);
+            if holding_rule_keys(&dish.rules, &dish.meta, &ck).is_empty() {
+                dish.pauses.shift_remove(&ck);
+            }
         }
     })
 }
@@ -1201,6 +1211,7 @@ pub fn set_rule_enabled(
 
 /// Reset failed pause attempts so the user can retry pausing after "Stopped trying to pause after 3 attempts".
 pub fn retry_rule_pause(folder: &Path, dish_id: &str, client_key: &str) -> Result<(), String> {
+    let now_ms = crate::now_ms();
     update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return;
@@ -1209,7 +1220,7 @@ pub fn retry_rule_pause(folder: &Path, dish_id: &str, client_key: &str) -> Resul
             own.pause_attempts = 0;
             own.notified_pause_stopped = false;
             own.last_error = None;
-            own.next_retry_ms = None;
+            own.next_retry_ms = Some(now_ms);
         }
     })
 }
@@ -1408,6 +1419,11 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
         {
             continue;
         }
+        let awaits_empty = dish.awaits_empty_answer(
+            &SavedRouterConfigs::load(Some(folder.to_path_buf())),
+            dish.router_id.as_deref().unwrap_or(""),
+            now_ms,
+        );
         for rule in &dish.rules {
             let enabled = dish.meta.get(&rule.key()).is_none_or(|m| m.enabled);
             if !enabled {
@@ -1422,6 +1438,29 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             {
                 return true;
             }
+            if rule.acted_this_cycle && now_ms >= rule.period_end_ms {
+                return true;
+            }
+        }
+        for ck in dish.rules.iter().map(|r| r.client_key.as_str()) {
+            let holding = holding_rule_keys(&dish.rules, &dish.meta, ck);
+            if holding.is_empty() {
+                continue;
+            }
+            let pause = dish.pauses.get(ck);
+            let overridden = pause.is_some_and(|p| p.overridden == Some(true));
+            let own = dish.ownership.get(ck);
+            let blocked_by_state = own.is_some_and(|o| {
+                o.rule_paused
+                    || o.by_hand
+                    || o.pause_stopped()
+                    || o.in_doubt
+                    || o.waiting_reconnect
+                    || o.next_retry_ms.is_some_and(|next| now_ms < next)
+            });
+            if dish.router_id.is_some() && !awaits_empty && !overridden && !blocked_by_state {
+                return true;
+            }
         }
         for own in dish.ownership.values() {
             if let Some(next) = own.next_retry_ms
@@ -1431,7 +1470,7 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             }
             if dish.router_id.is_some()
                 && !own.by_hand
-                && own.rule_paused
+                && (own.rule_paused || own.still_paused)
                 && own.client_id.is_some()
                 && own.next_retry_ms.is_none()
                 && holding_rule_keys(&dish.rules, &dish.meta, &own.client_key).is_empty()
@@ -1646,7 +1685,13 @@ pub fn evaluate_and_apply_dish(
             }
         }
 
-        clear_settled_overrides(&mut dish.pauses, &dish.rules);
+        let enabled_rules: Vec<MeterRule> = dish
+            .rules
+            .iter()
+            .filter(|r| enabled_keys.contains(&r.key()))
+            .cloned()
+            .collect();
+        clear_settled_overrides(&mut dish.pauses, &enabled_rules);
         let waits_for_answer = dish.awaits_empty_answer(&saved_configs, router_id, now_ms);
 
         let mut notices: Vec<(String, String, String)> = Vec::new();
@@ -2545,8 +2590,39 @@ pub fn release_devices_now(
                 })
             });
 
-        struct BatchReleaseHooks;
-        impl WriteHooks for BatchReleaseHooks {
+        struct BatchReleaseHooks<'a> {
+            router_id: &'a str,
+            client_id: u64,
+            live_clients: &'a [Value],
+        }
+        impl WriteHooks for BatchReleaseHooks<'_> {
+            fn settled(&mut self, before: &Value, saved: &mut SavedRouterConfigs) -> Settled {
+                let none = Vec::new();
+                let entries = before["clientConfigs"].as_array().unwrap_or(&none);
+                let entry = entries
+                    .iter()
+                    .find(|e| e["clientId"].as_u64() == Some(self.client_id));
+                if let Some(entry) = entry {
+                    return if is_permanently_blocked(entry) {
+                        Settled::No
+                    } else {
+                        Settled::Yes
+                    };
+                }
+                let (router, live) = (self.router_id, self.live_clients);
+                if saved.empty_means_only_uplook_unpaused(router, before, entries, live) {
+                    saved.remove_uplook_pause(router, self.client_id);
+                    return Settled::Yes;
+                }
+                if list_is_complete_for_release(before, entries, live, saved, router) {
+                    Settled::Yes
+                } else {
+                    Settled::Unknown(
+                        "The router's device list was missing or incomplete, so Uplook couldn't confirm release."
+                            .into(),
+                    )
+                }
+            }
             fn still_valid(&self) -> Result<(), String> {
                 Ok(())
             }
@@ -2567,10 +2643,15 @@ pub fn release_devices_now(
             lock_folder: Some(folder),
             lock_timeout: LOCK_TIMEOUT,
         };
-        let mut hooks = BatchReleaseHooks;
+        let mut hooks = BatchReleaseHooks {
+            router_id,
+            client_id,
+            live_clients: &live_clients,
+        };
         match execute_device_write(account, &mut saved_configs, &req, &mut hooks) {
             DeviceWriteOutcome::Confirmed { .. }
-            | DeviceWriteOutcome::ConfirmedWithWarning { .. } => {
+            | DeviceWriteOutcome::ConfirmedWithWarning { .. }
+            | DeviceWriteOutcome::AlreadySet => {
                 result.released.push(dev.label.clone());
                 let _ = update_rules(folder, |f| {
                     if let Some(d) = f.dishes.get_mut(&dev.dish_id) {

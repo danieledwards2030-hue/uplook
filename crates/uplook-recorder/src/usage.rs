@@ -83,12 +83,14 @@ pub(crate) fn count(
         totals.load(kept);
     }
     let prev_by_key: std::collections::HashMap<String, (f64, f64, f64)> = totals
-        .totals()
+        .snapshot()
+        .totals
         .into_iter()
+        .filter(|d| d.last_poll_ms > 0.0)
         .map(|d| {
             (
                 uplook_core::client_rates::usage_key(d.client_id, Some(&d.mac_address)),
-                (d.last_seen_ms, d.rx_bytes, d.tx_bytes),
+                (d.last_poll_ms, d.prev_rx, d.prev_tx),
             )
         })
         .collect();

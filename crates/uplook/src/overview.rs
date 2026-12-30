@@ -370,7 +370,7 @@ impl Overview {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     for (label, color) in [
-                        ("Clear", Color32::from_rgb(232, 234, 237)),
+                        ("Clear", text()),
                         ("Partial", amber()),
                         ("Blocked", critical()),
                     ] {

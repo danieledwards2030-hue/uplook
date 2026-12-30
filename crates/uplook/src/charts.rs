@@ -187,7 +187,7 @@ impl Chart<'_> {
             });
         });
         ui.scope(|ui| {
-            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = outline();
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = muted();
             let y_axis = AxisHints::new_y()
                 .formatter(|mark, _| plain(mark.value))
