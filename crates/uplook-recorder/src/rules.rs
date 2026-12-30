@@ -791,6 +791,7 @@ pub fn upsert_device_rule(
             .map_or((0.0, 0.0), |c| (c.total_rx, c.total_tx));
         let rk = uplook_core::data_meter::rule_key(client_key, None);
         let existing = dish.rules.iter().find(|r| r.key() == rk);
+        let cycle_changed = existing.is_some_and(|prev| prev.cycle != cycle);
         let terms = MeterRuleTerms {
             client_key: client_key.to_owned(),
             allocation_bytes,
@@ -806,6 +807,15 @@ pub fn upsert_device_rule(
             charged_bytes: None,
         };
         let mut written = terms.upsert(existing);
+        if written.allocation_bytes <= 0.0 {
+            written.acted_this_cycle = false;
+        } else if cycle_changed {
+            written.anchor_rx = lifetime_rx;
+            written.anchor_tx = lifetime_tx;
+            written.observed_rx = lifetime_rx;
+            written.observed_tx = lifetime_tx;
+            written.acted_this_cycle = false;
+        }
         written.updated_ms = Some(now_ms);
         if let Some(slot) = dish.rules.iter_mut().find(|r| r.key() == rk) {
             *slot = written.clone();
@@ -875,6 +885,12 @@ pub fn upsert_group_rule(
             .filter(|r| r.group_id.as_deref() == Some(&group_id))
             .map(MeterRule::key)
             .collect();
+        let old_cycles: HashMap<String, MeterCycle> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(&group_id))
+            .map(|r| (r.key(), r.cycle))
+            .collect();
         let group = DeviceGroup {
             group_id: group_id.clone(),
             name: name.to_owned(),
@@ -908,6 +924,27 @@ pub fn upsert_group_rule(
             })
             .collect();
         dish.rules = project_group_rules(&dish.groups, &dish.rules, &counters, now_ms);
+        for r in &mut dish.rules {
+            if r.group_id.as_deref() != Some(&group_id) {
+                continue;
+            }
+            if r.allocation_bytes <= 0.0 {
+                r.acted_this_cycle = false;
+            } else if old_cycles
+                .get(&r.key())
+                .is_some_and(|prev| *prev != r.cycle)
+            {
+                let (rx, tx) = dish
+                    .counters
+                    .get(&r.client_key)
+                    .map_or((0.0, 0.0), |c| (c.total_rx, c.total_tx));
+                r.anchor_rx = rx;
+                r.anchor_tx = tx;
+                r.observed_rx = rx;
+                r.observed_tx = tx;
+                r.acted_this_cycle = false;
+            }
+        }
         let new_group_rule_keys: HashSet<String> = member_keys
             .iter()
             .map(|ck| uplook_core::data_meter::rule_key(ck, Some(&group_id)))
@@ -1225,6 +1262,25 @@ pub fn delete_rule(
     })
 }
 
+/// Hand over all rule-owned pauses across all dishes as paused by hand (`by_hand = true`)
+/// so the recorder never auto-releases devices the user chose to keep paused.
+pub fn hand_over_rule_paused_to_by_hand(folder: &Path) -> Result<(), String> {
+    update_rules(folder, |file| {
+        for dish in file.dishes.values_mut() {
+            for own in dish.ownership.values_mut() {
+                if !own.by_hand && (own.rule_paused || own.in_doubt || own.still_paused) {
+                    own.by_hand = true;
+                    own.rule_paused = false;
+                    own.in_doubt = false;
+                    own.still_paused = false;
+                    own.rule_keys.clear();
+                    own.next_retry_ms = None;
+                }
+            }
+        }
+    })
+}
+
 /// Item 6 host protection check shared by the recorder and manual pause:
 /// - If user picked This Mac for this dish, that counts as known even when disconnected.
 /// - Protect the pick, anything auto-detected, and any record joined with either.
@@ -1327,6 +1383,15 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             {
                 return true;
             }
+            if dish.router_id.is_some()
+                && !own.by_hand
+                && own.rule_paused
+                && own.client_id.is_some()
+                && own.next_retry_ms.is_none()
+                && holding_rule_keys(&dish.rules, &dish.meta, &own.client_key).is_empty()
+            {
+                return true;
+            }
         }
     }
     false
@@ -1377,6 +1442,11 @@ pub fn evaluate_and_apply_dish(
         let mut unpaused_by_hand_cids: Vec<u64> = Vec::new();
         let dish = file.dishes.entry(dish_id.to_owned()).or_default();
         dish.router_id = Some(router_id.to_owned());
+        for r in &mut dish.rules {
+            if r.allocation_bytes <= 0.0 && r.acted_this_cycle {
+                r.acted_this_cycle = false;
+            }
+        }
         let metered: HashSet<String> = dish.rules.iter().map(|r| r.client_key.clone()).collect();
         dish.counters.retain(|key, _| metered.contains(key));
         let mut readings: Vec<MeterReading> = Vec::new();

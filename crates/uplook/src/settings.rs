@@ -547,6 +547,13 @@ impl Settings {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
+                                    if !paused_now.is_empty()
+                                        && let Some(folder) = &self.folder
+                                    {
+                                        let _ = uplook_recorder::rules::hand_over_rule_paused_to_by_hand(
+                                            folder,
+                                        );
+                                    }
                                     action = SettingsAction::SignOutConfirmed;
                                     close = true;
                                 }
@@ -689,6 +696,12 @@ impl Settings {
                                 );
                             }
                             if outlined_button(ui, "Keep paused").clicked() {
+                                if let Some(folder) = &self.folder {
+                                    let _ =
+                                        uplook_recorder::rules::hand_over_rule_paused_to_by_hand(
+                                            folder,
+                                        );
+                                }
                                 match intent {
                                     ReleaseIntent::SignOut => {
                                         sign_out = true;
