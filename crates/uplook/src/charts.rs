@@ -1,6 +1,6 @@
 //! Time charts of the dish's readings.
 
-use crate::look::{Metric, critical, dot, muted, segmented_control, text};
+use crate::look::{Metric, critical, dot, muted, outline, segmented_control, text};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{
     AxisHints, Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Span,
@@ -355,7 +355,7 @@ pub fn bar_chart(
 
     let plot_resp = ui
         .scope(|ui| {
-            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
+            ui.visuals_mut().widgets.noninteractive.bg_stroke.color = outline();
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = muted();
             let mut plot = Plot::new(id)
                 .height(height)

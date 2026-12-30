@@ -4,7 +4,7 @@
 use crate::events::local;
 use crate::look::{
     amber, bell_icon, chip, critical, dot, good, muted, on_primary, outline, outlined_button,
-    primary, surface, surface_alt, time_since,
+    primary, raised, surface, surface_alt, time_since, track,
 };
 use crate::text::text;
 use eframe::egui::{
@@ -12,10 +12,11 @@ use eframe::egui::{
 };
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::mpsc::{self, Sender};
 use uplook_core::alert_definitions::{AlertFlags, AlertSource, AlertState};
 use uplook_core::alert_engine::{
-    AlertEngine, AlertObservation, DishReading, NotificationState, RouterReading, SystemReading,
-    TransitionKind,
+    AlertEngine, AlertObservation, AlertTransition, DishReading, NotificationState, RouterReading,
+    SystemReading, TransitionKind,
 };
 use uplook_core::router_presence::router_presence;
 use uplook_core::telemetry::{
@@ -26,6 +27,68 @@ use uplook_recorder::{Store, notify};
 const MAX_HISTORY: usize = 50;
 /// Router alerts older than this are shown as stale and excluded from the active badge count.
 const ROUTER_STALE_MS: f64 = 3.0 * 60_000.0;
+
+enum NotifyJob {
+    DishBackAfterSleep {
+        dish: String,
+    },
+    Alert {
+        dish: String,
+        transition: AlertTransition,
+        live: bool,
+        now_ms: f64,
+    },
+    Settle {
+        dish: String,
+        source: AlertSource,
+        active: Vec<String>,
+    },
+    Outage {
+        dish: String,
+        event: OutageEvent,
+        now_ms: f64,
+    },
+}
+
+fn spawn_notify_worker(folder: std::path::PathBuf) -> Sender<NotifyJob> {
+    let (tx, rx) = mpsc::channel::<NotifyJob>();
+    std::thread::spawn(move || {
+        let Ok(store) = Store::open(&folder) else {
+            return;
+        };
+        while let Ok(job) = rx.recv() {
+            match job {
+                NotifyJob::DishBackAfterSleep { dish } => {
+                    notify::dish_back_after_sleep(&store, &dish);
+                }
+                NotifyJob::Alert {
+                    dish,
+                    transition,
+                    live,
+                    now_ms,
+                } => {
+                    notify::alert(&store, &dish, &transition, live, now_ms);
+                }
+                NotifyJob::Settle {
+                    dish,
+                    source,
+                    active,
+                } => {
+                    let refs: Vec<&str> = active.iter().map(String::as_str).collect();
+                    notify::settle(&store, &dish, source, &refs);
+                }
+                NotifyJob::Outage {
+                    dish,
+                    event,
+                    now_ms,
+                } => {
+                    notify::outage(&store, &dish, &event, true, now_ms);
+                }
+            }
+        }
+    });
+    tx
+}
 
 #[derive(Clone)]
 struct TransitionEntry {
@@ -39,7 +102,7 @@ struct TransitionEntry {
 pub struct Alerts {
     engine: AlertEngine,
     notifications: NotificationState,
-    store: Option<Store>,
+    notify_tx: Option<Sender<NotifyJob>>,
     history: Vec<TransitionEntry>,
     open: bool,
     opened_just_now: bool,
@@ -67,10 +130,8 @@ impl Alerts {
         } else {
             Some(false)
         };
-        let store = if persist_prefs {
-            uplook_recorder::folder()
-                .ok()
-                .and_then(|f| Store::open(&f).ok())
+        let notify_tx = if persist_prefs {
+            uplook_recorder::folder().ok().map(spawn_notify_worker)
         } else {
             None
         };
@@ -82,7 +143,7 @@ impl Alerts {
                 deliverable,
                 reason,
             },
-            store,
+            notify_tx,
             history: Vec::new(),
             open: false,
             opened_just_now: false,
@@ -237,14 +298,17 @@ impl Alerts {
             .or(dish_status["deviceInfo"]["id"].as_str())
             .unwrap_or(feed_key);
         // Samples and expired snapshots are not live news.
-        let store = self
-            .store
-            .take_if(|_| feed_key != "demo" && feed_key != "expired");
+        let notify_tx = self
+            .notify_tx
+            .clone()
+            .filter(|_| feed_key != "demo" && feed_key != "expired");
 
         if changed {
             let answers = dish_status.is_object() && dish_unreachable == Some(false);
-            if answers && let Some(store) = &store {
-                notify::dish_back_after_sleep(store, dish);
+            if answers && let Some(tx) = &notify_tx {
+                let _ = tx.send(NotifyJob::DishBackAfterSleep {
+                    dish: dish.to_owned(),
+                });
             }
             let transitions = self.engine.update(&observation);
             let had_dish = observation.dish.is_some();
@@ -272,12 +336,17 @@ impl Alerts {
                     message,
                 });
 
-                if let Some(store) = &store {
-                    notify::alert(store, dish, &transition, notify_live, now_ms);
+                if let Some(tx) = &notify_tx {
+                    let _ = tx.send(NotifyJob::Alert {
+                        dish: dish.to_owned(),
+                        transition,
+                        live: notify_live,
+                        now_ms,
+                    });
                 }
             }
 
-            if let Some(store) = &store {
+            if let Some(tx) = &notify_tx {
                 let active = self.engine.active_alerts();
                 // Only a real dish reply may settle/release a claimed dishUnreachable notice.
                 let answers = dish_status.is_object() && dish_unreachable == Some(false);
@@ -288,8 +357,13 @@ impl Alerts {
                 ] {
                     if read {
                         let of_it = active.iter().filter(|alert| alert.source == source);
-                        let keys: Vec<_> = of_it.map(|alert| alert.spec.key.as_ref()).collect();
-                        notify::settle(store, dish, source, &keys);
+                        let keys: Vec<String> =
+                            of_it.map(|alert| alert.spec.key.to_string()).collect();
+                        let _ = tx.send(NotifyJob::Settle {
+                            dish: dish.to_owned(),
+                            source,
+                            active: keys,
+                        });
                     }
                 }
             }
@@ -305,14 +379,13 @@ impl Alerts {
         }
 
         if feed_key != "expired" {
-            self.observe_outages(store.as_ref(), dish, events, now_ms);
+            self.observe_outages(notify_tx.as_ref(), dish, events, now_ms);
         }
-        self.store = self.store.take().or(store);
     }
 
     fn observe_outages(
         &mut self,
-        store: Option<&Store>,
+        notify_tx: Option<&Sender<NotifyJob>>,
         dish: &str,
         events: &[OutageEvent],
         now_ms: f64,
@@ -339,11 +412,15 @@ impl Alerts {
         for event in outages {
             let key = outage_key(event);
             // It may be seen while short, and grow into news.
-            if let Some(store) = store
+            if let Some(tx) = notify_tx
                 && notify::outage_is_news(event, now_ms)
                 && self.told_outages.insert(key.clone())
             {
-                notify::outage(store, dish, event, true, now_ms);
+                let _ = tx.send(NotifyJob::Outage {
+                    dish: dish.to_owned(),
+                    event: event.clone(),
+                    now_ms,
+                });
             }
             if !self.seen_outages.insert(key.clone()) {
                 continue;
@@ -423,7 +500,7 @@ impl Alerts {
         let bg = if self.open {
             surface()
         } else if hovered {
-            Color32::from_rgb(43, 45, 50)
+            raised()
         } else {
             Color32::TRANSPARENT
         };
@@ -829,7 +906,7 @@ fn toggle_pill(ui: &mut egui::Ui, on: &mut bool) -> bool {
     let (track_fill, thumb_fill, thumb_x) = if *on {
         (primary(), on_primary(), rect.right() - 12.0)
     } else {
-        (Color32::from_rgb(56, 59, 66), muted(), rect.left() + 12.0)
+        (track(), muted(), rect.left() + 12.0)
     };
     p.rect_filled(rect, CornerRadius::same(99), track_fill);
     if !*on {

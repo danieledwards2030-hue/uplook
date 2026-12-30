@@ -3,7 +3,11 @@
 
 use crate::account::AccountFeed;
 use crate::alerts::Alerts;
-use crate::export::{ExportDataset, ExportFormat, build_export, save_export};
+#[cfg(not(target_os = "macos"))]
+use crate::export::save_export;
+use crate::export::{ExportDataset, ExportFormat, build_export};
+#[cfg(target_os = "macos")]
+use crate::export::{pick_save_path, suggested_filename, write_export_to_path};
 use crate::look::{
     ThemeMode, amber, card, critical, fact, good, muted, outline, outlined_button, primary_button,
     sample_data_note, save_theme_mode, segmented_control, status_text, surface, text, text_button,
@@ -24,6 +28,11 @@ pub enum SettingsAction {
     SignOutConfirmed,
     EnterDemo,
     ExitDemo,
+}
+
+enum ExportMsg {
+    Copied { content: String, count: usize },
+    Status { ok: bool, message: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,6 +57,8 @@ pub struct Settings {
     export_dataset: ExportDataset,
     export_format: ExportFormat,
     export_status: Option<(bool, String)>,
+    export_rx: Option<Receiver<ExportMsg>>,
+    export_busy: bool,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
@@ -81,7 +92,9 @@ impl Settings {
         self.checking = Some(checking);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let report = Store::open(&folder).ok().map(|store| Report::read(&store));
+            let report = Store::open_readonly(&folder)
+                .ok()
+                .map(|store| Report::read(&store));
             let _ = send.send((report, uplook_recorder::is_running(&folder)));
             ctx.request_repaint();
         });
@@ -103,6 +116,30 @@ impl Settings {
         account: Option<&AccountFeed>,
     ) -> SettingsAction {
         self.refresh_recorder(ui.ctx());
+        if let Some(rx) = &self.export_rx {
+            match rx.try_recv() {
+                Ok(ExportMsg::Copied { content, count }) => {
+                    ui.ctx().copy_text(content);
+                    self.export_status =
+                        Some((true, format!("Copied {count} row(s) to clipboard.")));
+                    self.export_rx = None;
+                    self.export_busy = false;
+                }
+                Ok(ExportMsg::Status { ok, message }) => {
+                    self.export_status = Some((ok, message));
+                    self.export_rx = None;
+                    self.export_busy = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.export_status = Some((false, "Export failed unexpectedly.".into()));
+                    self.export_rx = None;
+                    self.export_busy = false;
+                }
+            }
+        }
         let mut action = SettingsAction::None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -479,62 +516,120 @@ impl Settings {
                     });
                 });
                 ui.add_space(8.0);
-                let can_export = dish_id.is_some() && history_folder.is_some();
+                let can_export = dish_id.is_some() && history_folder.is_some() && !self.export_busy;
+                let save_label = if cfg!(target_os = "macos") {
+                    "Save to file…"
+                } else {
+                    "Save to Downloads"
+                };
                 ui.add_enabled_ui(can_export, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if outlined_button(ui, "Copy").clicked()
                             && let (Some(did), Some(folder)) = (dish_id, history_folder)
                         {
-                            let dname = dish_name.unwrap_or("Dish");
-                            match build_export(
-                                folder,
-                                did,
-                                dname,
-                                self.export_dataset,
-                                self.export_format,
-                            ) {
-                                Ok((_, content, count)) => {
-                                    ui.ctx().copy_text(content);
-                                    self.export_status = Some((
-                                        true,
-                                        format!("Copied {count} row(s) to clipboard."),
-                                    ));
-                                }
-                                Err(err) => {
-                                    self.export_status = Some((false, err));
-                                }
-                            }
+                            let did = did.to_owned();
+                            let dname = dish_name.unwrap_or("Dish").to_owned();
+                            let folder = folder.to_path_buf();
+                            let dataset = self.export_dataset;
+                            let format = self.export_format;
+                            let (tx, rx) = channel();
+                            let ctx = ui.ctx().clone();
+                            self.export_rx = Some(rx);
+                            self.export_busy = true;
+                            self.export_status = None;
+                            std::thread::spawn(move || {
+                                let msg =
+                                    match build_export(&folder, &did, &dname, dataset, format) {
+                                        Ok((_, content, count)) => {
+                                            ExportMsg::Copied { content, count }
+                                        }
+                                        Err(message) => ExportMsg::Status { ok: false, message },
+                                    };
+                                let _ = tx.send(msg);
+                                ctx.request_repaint();
+                            });
                         }
-                        if primary_button(ui, "Save to file…").clicked()
+                        if primary_button(ui, save_label).clicked()
                             && let (Some(did), Some(folder)) = (dish_id, history_folder)
                         {
-                            let dname = dish_name.unwrap_or("Dish");
-                            match build_export(
-                                folder,
-                                did,
-                                dname,
-                                self.export_dataset,
-                                self.export_format,
-                            )
-                            .and_then(|(name, content, count)| {
-                                save_export(&name, &content).map(|p| (p, count))
-                            }) {
-                                Ok((Some(path), count)) => {
-                                    self.export_status = Some((
-                                        true,
-                                        format!("Saved {count} row(s) to {}.", path.display()),
-                                    ));
+                            #[cfg(target_os = "macos")]
+                            let dest = {
+                                let suggested = suggested_filename(
+                                    dish_name.unwrap_or("Dish"),
+                                    self.export_dataset,
+                                    self.export_format,
+                                );
+                                match pick_save_path(&suggested) {
+                                    Ok(Some(path)) => Some(path),
+                                    Ok(None) => None,
+                                    Err(message) => {
+                                        self.export_status = Some((false, message));
+                                        None
+                                    }
                                 }
-                                Ok((None, _)) => {}
-                                Err(err) => {
-                                    self.export_status = Some((false, err));
-                                }
+                            };
+                            #[cfg(target_os = "macos")]
+                            let should_spawn = dest.is_some();
+                            #[cfg(not(target_os = "macos"))]
+                            let should_spawn = true;
+
+                            if should_spawn {
+                                let did = did.to_owned();
+                                let dname = dish_name.unwrap_or("Dish").to_owned();
+                                let folder = folder.to_path_buf();
+                                let dataset = self.export_dataset;
+                                let format = self.export_format;
+                                let (tx, rx) = channel();
+                                let ctx = ui.ctx().clone();
+                                self.export_rx = Some(rx);
+                                self.export_busy = true;
+                                self.export_status = None;
+                                std::thread::spawn(move || {
+                                    let msg = match build_export(
+                                        &folder, &did, &dname, dataset, format,
+                                    ) {
+                                        Ok((name, content, count)) => {
+                                            #[cfg(target_os = "macos")]
+                                            let res = {
+                                                let path = dest.expect("checked above");
+                                                write_export_to_path(&path, &content)
+                                                    .map(|()| Some(path))
+                                            };
+                                            #[cfg(not(target_os = "macos"))]
+                                            let res = save_export(&name, &content);
+                                            let _ = name;
+                                            match res {
+                                                Ok(Some(path)) => ExportMsg::Status {
+                                                    ok: true,
+                                                    message: format!(
+                                                        "Saved {count} row(s) to {}.",
+                                                        path.display()
+                                                    ),
+                                                },
+                                                Ok(None) => ExportMsg::Status {
+                                                    ok: true,
+                                                    message: String::new(),
+                                                },
+                                                Err(message) => {
+                                                    ExportMsg::Status { ok: false, message }
+                                                }
+                                            }
+                                        }
+                                        Err(message) => ExportMsg::Status { ok: false, message },
+                                    };
+                                    let _ = tx.send(msg);
+                                    ctx.request_repaint();
+                                });
                             }
+                        }
+                        if self.export_busy {
+                            ui.spinner();
+                            ui.label(RichText::new("Exporting…").color(muted()).size(12.0));
                         }
                     });
                 });
-                if !can_export {
+                if dish_id.is_none() || history_folder.is_none() {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Sign in or enter demo mode to export dish history.")
@@ -542,7 +637,9 @@ impl Settings {
                             .size(12.0),
                     );
                 }
-                if let Some((ok, msg)) = &self.export_status {
+                if let Some((ok, msg)) = &self.export_status
+                    && !msg.is_empty()
+                {
                     ui.add_space(6.0);
                     status_text(ui, if *ok { good() } else { critical() }, msg);
                 }

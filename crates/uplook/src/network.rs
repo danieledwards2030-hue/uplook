@@ -103,6 +103,8 @@ pub struct Network {
     open_settings: bool,
     speed_history_hours: u64,
     speed_history_cache: Option<SpeedHistoryCache>,
+    speed_history_rx: Option<Receiver<SpeedHistoryCache>>,
+    speed_history_loading: Option<(String, String, u64)>,
 }
 
 struct SpeedHistoryCache {
@@ -162,6 +164,8 @@ impl Default for Network {
             open_settings: false,
             speed_history_hours: 6,
             speed_history_cache: None,
+            speed_history_rx: None,
+            speed_history_loading: None,
         }
     }
 }
@@ -1488,7 +1492,7 @@ impl Network {
                     0 => {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            words(ui, shown_name.into(), Color32::WHITE);
+                            words(ui, shown_name.into(), text());
                             if paused {
                                 chip(ui, amber(), "Paused");
                             } else if is_host {
@@ -2344,13 +2348,31 @@ impl Network {
 
         let now = crate::feed::now_ms();
         let hours = self.speed_history_hours;
+        if let Some(rx) = &self.speed_history_rx {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    self.speed_history_cache = Some(loaded);
+                    self.speed_history_rx = None;
+                    self.speed_history_loading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.speed_history_rx = None;
+                    self.speed_history_loading = None;
+                }
+            }
+        }
         let fresh = self.speed_history_cache.as_ref().is_some_and(|c| {
             c.dish == dish
                 && c.client_key == client_key
                 && c.hours == hours
                 && now - c.loaded_ms < 60_000.0
         });
-        if !fresh {
+        let req_key = (dish.clone(), client_key.to_owned(), hours);
+        let loading_this = self.speed_history_loading.as_ref() == Some(&req_key);
+        if !fresh && !loading_this {
             let mut keys = vec![client_key.to_owned()];
             for (from, _) in joined {
                 if resolve_joined_key(joined, from) == client_key && !keys.contains(from) {
@@ -2358,23 +2380,44 @@ impl Network {
                 }
             }
             let since_ms = (now - hours as f64 * 3_600_000.0) as i64;
-            let points = uplook_recorder::Store::open(&folder)
-                .ok()
-                .and_then(|store| store.client_speeds(&dish, &keys, since_ms).ok())
-                .unwrap_or_default();
-            self.speed_history_cache = Some(SpeedHistoryCache {
-                dish,
-                client_key: client_key.to_owned(),
-                hours,
-                loaded_ms: now,
-                points,
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.speed_history_rx = Some(rx);
+            self.speed_history_loading = Some(req_key);
+            let ctx = ui.ctx().clone();
+            let dish_bg = dish.clone();
+            let key_bg = client_key.to_owned();
+            std::thread::spawn(move || {
+                let points = uplook_recorder::Store::open_readonly(&folder)
+                    .ok()
+                    .and_then(|store| store.client_speeds(&dish_bg, &keys, since_ms).ok())
+                    .unwrap_or_default();
+                let _ = tx.send(SpeedHistoryCache {
+                    dish: dish_bg,
+                    client_key: key_bg,
+                    hours,
+                    loaded_ms: now,
+                    points,
+                });
+                ctx.request_repaint();
             });
         }
 
-        let points = self
+        let cache_matches = self
             .speed_history_cache
             .as_ref()
-            .map_or(&[][..], |c| c.points.as_slice());
+            .filter(|c| c.dish == dish && c.client_key == client_key && c.hours == hours);
+        let Some(cache) = cache_matches else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading speed history…")
+                        .color(muted())
+                        .size(12.0),
+                );
+            });
+            return;
+        };
+        let points = cache.points.as_slice();
         if points.is_empty() {
             ui.label(
                 RichText::new(
@@ -2393,12 +2436,23 @@ impl Network {
             .map(|p| p.down_mbps.max(p.up_mbps))
             .fold(1.0_f64, f64::max)
             * 1.12;
-        let down_pts: egui_plot::PlotPoints = points
-            .iter()
-            .map(|p| [to_x(p.at_ms), p.down_mbps])
-            .collect();
-        let up_pts: egui_plot::PlotPoints =
-            points.iter().map(|p| [to_x(p.at_ms), p.up_mbps]).collect();
+        let mut down_vec = Vec::with_capacity(points.len());
+        let mut up_vec = Vec::with_capacity(points.len());
+        let mut prev_ms: Option<i64> = None;
+        for p in points {
+            if let Some(prev) = prev_ms
+                && p.at_ms.saturating_sub(prev) > 600_000
+            {
+                down_vec.push([f64::NAN, f64::NAN]);
+                up_vec.push([f64::NAN, f64::NAN]);
+            }
+            let x = to_x(p.at_ms);
+            down_vec.push([x, p.down_mbps]);
+            up_vec.push([x, p.up_mbps]);
+            prev_ms = Some(p.at_ms);
+        }
+        let down_pts = egui_plot::PlotPoints::new(down_vec);
+        let up_pts = egui_plot::PlotPoints::new(up_vec);
         let x_span_min = hours as f64 * 60.0;
 
         egui_plot::Plot::new(("device_speed_history", client_key, hours))

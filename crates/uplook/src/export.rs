@@ -237,6 +237,22 @@ fn read_daily_and_archived(
     Ok((daily_rows, archived_months))
 }
 
+pub fn suggested_filename(dish_name: &str, dataset: ExportDataset, format: ExportFormat) -> String {
+    let effective_format = if dataset == ExportDataset::AllJson {
+        ExportFormat::Json
+    } else {
+        format
+    };
+    let date_stamp = Local::now().format("%Y-%m-%d").to_string();
+    format!(
+        "uplook-{}-{}-{}.{}",
+        safe_file_slug(dish_name),
+        dataset.slug(),
+        date_stamp,
+        effective_format.ext()
+    )
+}
+
 /// Build an export string from local `history.db`.
 /// Returns `(suggested_filename, contents, row_count)`.
 pub fn build_export(
@@ -246,20 +262,14 @@ pub fn build_export(
     dataset: ExportDataset,
     format: ExportFormat,
 ) -> Result<(String, String, usize), String> {
-    let store = Store::open(folder).map_err(|e| format!("Could not open history database: {e}"))?;
+    let store = Store::open_readonly(folder)
+        .map_err(|e| format!("Could not open history database: {e}"))?;
     let effective_format = if dataset == ExportDataset::AllJson {
         ExportFormat::Json
     } else {
         format
     };
-    let date_stamp = Local::now().format("%Y-%m-%d").to_string();
-    let filename = format!(
-        "uplook-{}-{}-{}.{}",
-        safe_file_slug(dish_name),
-        dataset.slug(),
-        date_stamp,
-        effective_format.ext()
-    );
+    let filename = suggested_filename(dish_name, dataset, format);
 
     match dataset {
         ExportDataset::DailySummary => {
@@ -434,7 +444,7 @@ fn write_private_file(path: &Path, contents: &str, must_be_new: bool) -> Result<
 }
 
 #[cfg(target_os = "macos")]
-pub fn save_export(suggested_name: &str, contents: &str) -> Result<Option<PathBuf>, String> {
+pub fn pick_save_path(suggested_name: &str) -> Result<Option<PathBuf>, String> {
     use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
     use objc2_foundation::{MainThreadMarker, NSString};
 
@@ -451,9 +461,12 @@ pub fn save_export(suggested_name: &str, contents: &str) -> Result<Option<PathBu
     let path_str = url
         .path()
         .ok_or_else(|| "Selected destination is not a local file path.".to_owned())?;
-    let path = PathBuf::from(path_str.to_string());
-    write_private_file(&path, contents, false)?;
-    Ok(Some(path))
+    Ok(Some(PathBuf::from(path_str.to_string())))
+}
+
+#[cfg(target_os = "macos")]
+pub fn write_export_to_path(path: &Path, contents: &str) -> Result<(), String> {
+    write_private_file(path, contents, false)
 }
 
 #[cfg(not(target_os = "macos"))]

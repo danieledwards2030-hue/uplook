@@ -427,11 +427,21 @@ impl LocationPanel {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if let Some(loc) = &resolved
-                    && outlined_button(ui, "Open in Apple Maps").clicked()
-                {
-                    let url = apple_maps_url(loc, dish_name);
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                if let Some(loc) = &resolved {
+                    let (map_label, map_url) = if cfg!(target_os = "macos") {
+                        ("Open in Apple Maps", apple_maps_url(loc, dish_name))
+                    } else {
+                        (
+                            "Open in OpenStreetMap",
+                            format!(
+                                "https://www.openstreetmap.org/?mlat={:.5}&mlon={:.5}#map=12/{:.5}/{:.5}",
+                                loc.lat, loc.lon, loc.lat, loc.lon
+                            ),
+                        )
+                    };
+                    if outlined_button(ui, map_label).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(map_url));
+                    }
                 }
                 if !self.editing && outlined_button(ui, "Enter location").clicked() {
                     if let Some(loc) = &resolved {

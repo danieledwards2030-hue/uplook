@@ -165,6 +165,7 @@ pub fn run() -> Result<u8, String> {
     // The login Starlink last refused. Nothing is asked with it until the next try.
     let mut refused: Option<Session> = None;
     let mut last_tick_ms = now_ms();
+    let mut missing_exe_checks: u8 = 0;
     loop {
         if autostart::stop_flag_path(&folder).exists() {
             let _ = fs::remove_file(autostart::stop_flag_path(&folder));
@@ -175,6 +176,14 @@ pub fn run() -> Result<u8, String> {
         }
         notify::process_pending_auth_request(&folder);
         let built = built_at(&app);
+        if started_as.is_some() && built.is_none() {
+            missing_exe_checks = missing_exe_checks.saturating_add(1);
+            if missing_exe_checks >= 2 {
+                return Ok(0);
+            }
+        } else {
+            missing_exe_checks = 0;
+        }
         let settled = built
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age > LOOK_EVERY);

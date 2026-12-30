@@ -68,7 +68,7 @@ impl Default for Activity {
 
 fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
     let why = |error| format!("Your history could not be read: {error}");
-    let store = Store::open(folder).map_err(why)?;
+    let store = Store::open_readonly(folder).map_err(why)?;
     let now = now_ms() as i64;
     let bounds = range.bounds(now);
     let (energy, latency) = store

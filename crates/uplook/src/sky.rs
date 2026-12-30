@@ -1,7 +1,7 @@
 //! The obstruction dome, drawn with OpenGL inside egui. The shaders and geometry
 //! come from the original's WebGL view, styled for a Material 3 dark surface.
 
-use crate::look::{SPACE_BG, muted, outline, primary};
+use crate::look::{SPACE_BG, SPACE_MUTED, SPACE_OUTLINE, SPACE_PRIMARY};
 use eframe::glow::{self, HasContext};
 use eframe::{egui, egui_glow};
 use serde_json::Value;
@@ -166,6 +166,7 @@ struct Dome {
 pub struct Sky {
     dome: Arc<Mutex<Dome>>,
     drawn: Option<Arc<Value>>,
+    last_boresight_az: Option<f32>,
     yaw: f32,
     pitch: f32,
     distance: f32,
@@ -216,6 +217,7 @@ impl Sky {
             Ok(Self {
                 dome,
                 drawn: None,
+                last_boresight_az: None,
                 yaw: DEFAULT_YAW,
                 pitch: DEFAULT_PITCH,
                 distance: DEFAULT_DISTANCE,
@@ -253,13 +255,17 @@ impl Sky {
             self.distance = zoomed.clamp(*DISTANCE.start(), *DISTANCE.end());
         }
 
+        let azimuth = status["boresightAzimuthDeg"].as_f64().unwrap_or(0.0) as f32;
+        let az_changed = self
+            .last_boresight_az
+            .is_none_or(|prev| (azimuth - prev).abs() > 0.01);
         let changed = match (map, &self.drawn) {
-            (Some(new), Some(old)) => !Arc::ptr_eq(new, old),
+            (Some(new), Some(old)) => !Arc::ptr_eq(new, old) || az_changed,
             (new, old) => new.is_some() != old.is_some(),
         };
         let upload = changed.then(|| {
             self.drawn = map.cloned();
-            let azimuth = status["boresightAzimuthDeg"].as_f64().unwrap_or(0.0) as f32;
+            self.last_boresight_az = Some(azimuth);
             map.map_or_else(Vec::new, |map| dome_points(map, azimuth))
         });
 
@@ -314,9 +320,12 @@ impl Sky {
             }
         }
         if pts.len() >= 2 {
-            painter.line(pts, egui::Stroke::new(1.0, outline().gamma_multiply(0.55)));
+            painter.line(
+                pts,
+                egui::Stroke::new(1.0, SPACE_OUTLINE.gamma_multiply(0.55)),
+            );
         }
-        let axis_stroke = egui::Stroke::new(1.0, outline().gamma_multiply(0.3));
+        let axis_stroke = egui::Stroke::new(1.0, SPACE_OUTLINE.gamma_multiply(0.3));
         for (a, b) in [
             ([0.0, y, -ring_r], [0.0, y, ring_r]),
             ([-ring_r, y, 0.0], [ring_r, y, 0.0]),
@@ -334,7 +343,11 @@ impl Sky {
             let bearing = index as f32 * PI / 2.0;
             let world = [bearing.sin() * 1.24, y, -bearing.cos() * 1.24];
             if let Some(on_screen) = project(rect, mvp, world) {
-                let color = if index == 0 { primary() } else { muted() };
+                let color = if index == 0 {
+                    SPACE_PRIMARY
+                } else {
+                    SPACE_MUTED
+                };
                 painter.text(
                     on_screen,
                     egui::Align2::CENTER_CENTER,

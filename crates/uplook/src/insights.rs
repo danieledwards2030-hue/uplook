@@ -92,7 +92,7 @@ fn open() -> Result<Store, String> {
 }
 
 fn open_in(folder: &Path) -> Result<Store, String> {
-    Store::open(folder).map_err(unread)
+    Store::open_readonly(folder).map_err(unread)
 }
 
 fn unread(error: impl std::fmt::Display) -> String {

@@ -231,11 +231,11 @@ fn demo_client(
         "role": "CLIENT",
         "signalStrength": signal_dbm,
         "rxStats": {
-            "throughputMbps": rx_mbps,
+            "throughputMbpsLast15sAvg": rx_mbps,
             "bytes": (rx_mbps * 125_000_000.0) as u64
         },
         "txStats": {
-            "throughputMbps": tx_mbps,
+            "throughputMbpsLast15sAvg": tx_mbps,
             "bytes": (tx_mbps * 60_000_000.0) as u64
         }
     });
@@ -246,10 +246,17 @@ fn demo_client(
 }
 
 fn build_router(now_ms: f64) -> Router {
+    let host_label = if cfg!(target_os = "macos") {
+        "This Mac (Demo)"
+    } else if cfg!(windows) {
+        "This PC (Demo)"
+    } else {
+        "This Computer (Demo)"
+    };
     let clients = vec![
         demo_client(
             101,
-            "This Mac (Demo)",
+            host_label,
             "A4:83:E7:10:00:01",
             "192.168.1.42",
             "WIFI_5GHZ",

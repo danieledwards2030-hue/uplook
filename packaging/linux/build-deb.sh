@@ -10,6 +10,7 @@ if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
   exit 1
 fi
 
+out="$(realpath -m "$out")"
 cd "$(dirname "$0")/../.."
 arch="$(dpkg --print-architecture)"
 # Dated by commit, so that a newer build installs over an older one.

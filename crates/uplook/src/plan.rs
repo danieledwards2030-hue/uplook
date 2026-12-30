@@ -6,7 +6,7 @@ use crate::look::{
     amber, card, chip, down, fact, good, muted, outlined_button, segmented_control, text, track,
 };
 use chrono::{Days, NaiveDate};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use serde_json::Value;
 use uplook_cloud::{ServiceLine, number};
 
@@ -113,12 +113,7 @@ impl Plan {
         let used = number(&cycle["totalAmountGB"]).unwrap_or(0.0);
         let limit = number(&usage["servicePlan"]["usageLimitGB"]);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(gb(used))
-                    .size(28.0)
-                    .strong()
-                    .color(text()),
-            );
+            ui.label(RichText::new(gb(used)).size(28.0).strong().color(text()));
             if let Some(lim) = limit
                 && lim >= UNLIMITED_GB
             {

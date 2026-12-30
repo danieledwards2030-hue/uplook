@@ -157,7 +157,7 @@ jobs:
     name: Publish a release
     needs: [ubuntu, windows]
     # Whatever was asked for has to have been built. What was not asked for is skipped.
-    if: inputs.publish && (inputs.ubuntu || inputs.windows) && !cancelled() && !contains(needs.*.result, 'failure')
+    if: inputs.publish && (inputs.ubuntu || inputs.windows) && github.ref == 'refs/heads/main' && !cancelled() && !contains(needs.*.result, 'failure')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -187,10 +187,14 @@ jobs:
           (cd files && sha256sum -- * | tee "$RUNNER_TEMP/sums")
           {
             echo "Unofficial monitor for your Starlink. Not affiliated with SpaceX or Starlink."
-            echo
-            echo "**Windows:** unzip the whole folder and open \`uplook.exe\`. The app is not signed, so Windows may warn you: choose More info, then Run anyway. To update, unzip into a new folder and open it there."
-            echo
-            echo "**Ubuntu 24.04 or newer (Intel or AMD):** \`sudo apt install ./uplook_${SHORT_VERSION}_amd64.deb\`"
+            if [ -d got/Uplook-Windows ]; then
+              echo
+              echo "**Windows:** unzip the whole folder and open \`uplook.exe\`. The app is not signed, so Windows may warn you: choose More info, then Run anyway. To update, unzip into a new folder and open it there."
+            fi
+            if [ -d got/Uplook-Ubuntu ]; then
+              echo
+              echo "**Ubuntu 24.04 or newer (Intel or AMD):** \`sudo apt install ./uplook_${SHORT_VERSION}_amd64.deb\`"
+            fi
             echo
             echo "Record in the background on only one computer."
             echo

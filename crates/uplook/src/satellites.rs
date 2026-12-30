@@ -12,8 +12,9 @@
 use crate::globe_map::{GlobeView, full_radius, outlined_text, unit};
 use crate::location::DishLocation;
 use crate::look::{
-    SPACE_BG, amber, critical, good, muted, outline, outlined_button, primary, surface,
-    surface_alt, text, text_button,
+    SPACE_AMBER, SPACE_BG, SPACE_GOOD, SPACE_MUTED, SPACE_OUTLINE, SPACE_PRIMARY, amber, critical,
+    good, muted, on_primary, outline, outlined_button, primary, surface, surface_alt, text,
+    text_button,
 };
 use crate::satellite_icon::SatelliteIcon;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -179,7 +180,7 @@ fn gmst_radians(now: DateTime<Utc>) -> f64 {
 /// Parse CelesTrak OMM/GP CSV (supports 6-digit and larger `NORAD_CAT_ID`s).
 fn parse_gp_csv(text: &str) -> Vec<PreparedSat> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let Some(header_line) = lines.next() else {
+    let Some(header_line) = lines.next().map(|l| l.trim_start_matches('\u{FEFF}')) else {
         return Vec::new();
     };
     let cols: HashMap<&str, usize> = split_csv_line(header_line)
@@ -1037,7 +1038,7 @@ impl SatellitesView {
                 RichText::new(format!("Satellites · {dish_name}"))
                     .size(18.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(text()),
             );
             ui.add_space(6.0);
             let overhead_active = self.blend_target < 0.5;
@@ -1371,7 +1372,10 @@ impl SatellitesView {
             }
             let ring_alpha = if el_deg == 0.0 { 0.55 } else { 0.25 } * alpha;
             if pts.len() >= 2 {
-                painter.line(pts, Stroke::new(1.0, outline().gamma_multiply(ring_alpha)));
+                painter.line(
+                    pts,
+                    Stroke::new(1.0, SPACE_OUTLINE.gamma_multiply(ring_alpha)),
+                );
             }
         }
 
@@ -1415,7 +1419,7 @@ impl SatellitesView {
                         let col_rgb = if lost <= 0.005 {
                             Color32::from_rgba_unmultiplied(232, 234, 237, (28.0 * alpha) as u8)
                         } else if lost <= 0.25 {
-                            amber().gamma_multiply(0.32 * alpha)
+                            SPACE_AMBER.gamma_multiply(0.32 * alpha)
                         } else {
                             critical().gamma_multiply(0.42 * alpha)
                         };
@@ -1433,7 +1437,7 @@ impl SatellitesView {
         for (i, label) in ["N", "E", "S", "W"].into_iter().enumerate() {
             let a = i as f32 * std::f32::consts::FRAC_PI_2;
             if let Some((p, _)) = project_enu(a.sin() * 1.14, a.cos() * 1.14, 0.0) {
-                let c = if i == 0 { primary() } else { muted() }.gamma_multiply(alpha);
+                let c = if i == 0 { SPACE_PRIMARY } else { SPACE_MUTED }.gamma_multiply(alpha);
                 painter.text(
                     p,
                     Align2::CENTER_CENTER,
@@ -1468,7 +1472,7 @@ impl SatellitesView {
                 () => (16.0, 0.3),
             };
             if is_sel {
-                let ring = Stroke::new(1.5, primary().gamma_multiply(0.8 * alpha));
+                let ring = Stroke::new(1.5, SPACE_PRIMARY.gamma_multiply(0.8 * alpha));
                 painter.circle_stroke(p, width * 0.62, ring);
             }
             if sat.is_estimate {
@@ -1481,7 +1485,7 @@ impl SatellitesView {
         batch.draw(painter);
         let dish = project_enu(0.0, 0.0, 0.0).map(|(p, _)| p);
         if let (Some(dish), Some(link)) = (dish, link) {
-            self.draw_link(painter, dish, link, alpha);
+            self.draw_link(painter, Some(dish), link, alpha);
         }
         if let Some(dish) = dish
             && has_location
@@ -1494,7 +1498,7 @@ impl SatellitesView {
                 Align2::CENTER_TOP,
                 "Your dish",
                 11.5,
-                amber(),
+                SPACE_AMBER,
                 alpha,
             );
         }
@@ -1504,19 +1508,21 @@ impl SatellitesView {
     fn draw_link(
         &mut self,
         painter: &egui::Painter,
-        dish: Pos2,
+        dish: Option<Pos2>,
         (sat, heading, width): (Pos2, egui::Vec2, f32),
         alpha: f32,
     ) {
-        let glow = Stroke::new(6.0, good().gamma_multiply(0.16 * alpha));
-        painter.line_segment([dish, sat], glow);
-        let line = Stroke::new(2.0, good().gamma_multiply(alpha));
-        painter.extend(egui::Shape::dashed_line(&[dish, sat], line, 7.0, 4.0));
-        painter.circle_filled(sat, width * 0.62, good().gamma_multiply(0.14 * alpha));
+        if let Some(dish) = dish {
+            let glow = Stroke::new(6.0, SPACE_GOOD.gamma_multiply(0.16 * alpha));
+            painter.line_segment([dish, sat], glow);
+            let line = Stroke::new(2.0, SPACE_GOOD.gamma_multiply(alpha));
+            painter.extend(egui::Shape::dashed_line(&[dish, sat], line, 7.0, 4.0));
+        }
+        painter.circle_filled(sat, width * 0.62, SPACE_GOOD.gamma_multiply(0.14 * alpha));
         painter.circle_stroke(
             sat,
             width * 0.62,
-            Stroke::new(1.5, good().gamma_multiply(0.8 * alpha)),
+            Stroke::new(1.5, SPACE_GOOD.gamma_multiply(0.8 * alpha)),
         );
         let mut batch = self.icon.batch(painter.ctx());
         batch.add(sat, width, heading, Color32::WHITE.gamma_multiply(alpha));
@@ -1527,7 +1533,7 @@ impl SatellitesView {
             Align2::CENTER_BOTTOM,
             "Likely connected (estimate)",
             11.5,
-            good(),
+            SPACE_GOOD,
             alpha,
         );
     }
@@ -1570,7 +1576,7 @@ impl SatellitesView {
                 link = Some((pos, heading, (width * 1.6).max(22.0)));
             } else if is_sel {
                 let wide = (width * 1.5).max(20.0);
-                let ring = Stroke::new(1.5, primary().gamma_multiply(0.8 * alpha));
+                let ring = Stroke::new(1.5, SPACE_PRIMARY.gamma_multiply(0.8 * alpha));
                 painter.circle_stroke(pos, wide * 0.62, ring);
                 batch.add(pos, wide, heading, Color32::WHITE.gamma_multiply(alpha));
             } else {
@@ -1587,14 +1593,14 @@ impl SatellitesView {
         let dish = location
             .map(|loc| view.project(unit(loc.lat, loc.lon)))
             .filter(|(_, depth)| *depth >= 0.0);
+        if let Some(link) = link {
+            self.draw_link(painter, dish.map(|(p, _)| p), link, alpha);
+            let (sat, _, wide) = link;
+            let label = sat - vec2(0.0, wide * 0.62 + 10.0);
+            taken.push(egui::Rect::from_center_size(label, vec2(160.0, 18.0)));
+            taken.push(egui::Rect::from_center_size(sat, vec2(wide, wide) * 1.3));
+        }
         if let Some((pos, _)) = dish {
-            if let Some(link) = link {
-                self.draw_link(painter, pos, link, alpha);
-                let (sat, _, wide) = link;
-                let label = sat - vec2(0.0, wide * 0.62 + 10.0);
-                taken.push(egui::Rect::from_center_size(label, vec2(160.0, 18.0)));
-                taken.push(egui::Rect::from_center_size(sat, vec2(wide, wide) * 1.3));
-            }
             draw_dish(painter, pos, alpha);
             let at = pos + vec2(0.0, 12.0);
             let below = Align2::CENTER_TOP;
@@ -1604,7 +1610,7 @@ impl SatellitesView {
                 below,
                 "Dish (approx.)",
                 11.5,
-                amber(),
+                SPACE_AMBER,
                 alpha,
             ));
         }
@@ -1613,14 +1619,14 @@ impl SatellitesView {
 }
 
 fn draw_dish(painter: &egui::Painter, at: Pos2, alpha: f32) {
-    let ring = Stroke::new(1.5, amber().gamma_multiply(0.8 * alpha));
+    let ring = Stroke::new(1.5, SPACE_AMBER.gamma_multiply(0.8 * alpha));
     painter.circle_stroke(at, 8.0, ring);
-    painter.circle_filled(at, 3.6, amber().gamma_multiply(alpha));
+    painter.circle_filled(at, 3.6, SPACE_AMBER.gamma_multiply(alpha));
 }
 
 fn view_toggle_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (fill, text_color, stroke) = if active {
-        (primary(), Color32::from_rgb(18, 20, 26), Stroke::NONE)
+        (primary(), on_primary(), Stroke::NONE)
     } else {
         (
             surface_alt(),

@@ -114,7 +114,8 @@ impl SkySnapshot {
             Some(clear) if clear >= 0.0 => (clear.min(1.0) * FULL).round() as u8,
             _ => UNSEEN,
         };
-        (size > 0 && cells.len() == size * size).then(|| Self {
+        let expected_len = size.checked_mul(size)?;
+        (size > 0 && cells.len() == expected_len).then(|| Self {
             taken_ms,
             size,
             max_theta: map["maxThetaDeg"].as_f64(),
@@ -159,6 +160,22 @@ impl Store {
                 }
             }
         }
+        Ok(Self(store))
+    }
+
+    /// Open `history.db` read-only without running schema DDL or acquiring write locks.
+    pub fn open_readonly(folder: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let db_path = folder.join("history.db");
+        let store = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        store.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+            false,
+        )?;
+        store.busy_timeout(Duration::from_secs(5))?;
         Ok(Self(store))
     }
 
@@ -276,10 +293,10 @@ impl Store {
         rows.collect()
     }
 
-    /// Replace each old hour's minutes with one row for the hour. All or none of a week.
+    /// Replace each old 15-minute span's minutes with one row so local time zones stay accurate.
     pub(crate) fn summarize_old_minutes(&mut self, dish: &str, now_ms: f64) -> Result<()> {
-        let hour = |sec: i64| sec.div_euclid(3_600) * 3_600;
-        let keep_from = hour(((now_ms - MINUTES_KEPT_MS) / 1000.0) as i64);
+        let bucket = |sec: i64| sec.div_euclid(900) * 900;
+        let keep_from = bucket(((now_ms - MINUTES_KEPT_MS) / 1000.0) as i64);
         let mark = format!("{SUMMARIZED_TO}{dish}");
         let from: Option<i64> = match self.noted(&mark)?.and_then(|text| text.parse().ok()) {
             Some(done) => Some(done),
@@ -289,7 +306,7 @@ impl Store {
                 |row| row.get(0),
             )?,
         };
-        let Some(from) = from.map(hour) else {
+        let Some(from) = from.map(bucket) else {
             return Ok(());
         };
         let to = keep_from.min(from + SUMMARIZED_AT_ONCE_SEC);
@@ -303,9 +320,9 @@ impl Store {
             params![dish, from, to],
         )?;
         let rows: Vec<_> = energy.iter().zip(&latency).collect();
-        for rows in rows.chunk_by(|a, b| hour(a.0.minute) == hour(b.0.minute)) {
+        for rows in rows.chunk_by(|a, b| bucket(a.0.minute) == bucket(b.0.minute)) {
             let mut sum = MinuteBucket {
-                minute: hour(rows[0].0.minute),
+                minute: bucket(rows[0].0.minute),
                 watt_seconds: 0.0,
                 samples: 0.0,
                 downlink_bits: None,

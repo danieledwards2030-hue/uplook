@@ -98,13 +98,13 @@ jobs:
 
       - name: Run clippy on App Store build (aarch64-apple-darwin)
         run: |
-          cargo clippy --target aarch64-apple-darwin \
+          cargo clippy --locked --target aarch64-apple-darwin \
             --no-default-features --features app-store \
             -p uplook -p uplook-recorder -- -D warnings
 
       - name: Build Uplook and UplookRecorder (aarch64-apple-darwin release, app-store)
         run: |
-          cargo build --release --target aarch64-apple-darwin \
+          cargo build --locked --release --target aarch64-apple-darwin \
             --no-default-features --features app-store \
             -p uplook -p uplook-recorder
 
@@ -132,7 +132,7 @@ jobs:
             echo "ERROR: GITHUB_RUN_ATTEMPT ($RUN_ATTEMPT) >= 100; bump build_offset instead" >&2
             exit 1
           fi
-          BUILD_NUMBER=$(( (GITHUB_RUN_NUMBER * 100) + RUN_ATTEMPT + BUILD_OFFSET ))
+          BUILD_NUMBER=$(( (GITHUB_RUN_NUMBER * 100) + RUN_ATTEMPT + 10#$BUILD_OFFSET ))
           echo "Build number: $BUILD_NUMBER (run $GITHUB_RUN_NUMBER, attempt $RUN_ATTEMPT, offset $BUILD_OFFSET)"
 
           WORKDIR="$RUNNER_TEMP/uplook-tf"
@@ -227,6 +227,10 @@ jobs:
           APP_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$WORKDIR/app-profile.plist")"
           REC_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$WORKDIR/rec-profile.plist")"
 
+          # Record profile UUIDs before copying so the always() cleanup deletes them even if a later step fails.
+          echo "APP_UUID=$APP_UUID" >> "$GITHUB_ENV"
+          echo "REC_UUID=$REC_UUID" >> "$GITHUB_ENV"
+
           PROFILES_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$PROFILES_DIR"
           cp "$APP_PROFILE" "$PROFILES_DIR/${APP_UUID}.provisionprofile"
@@ -262,7 +266,8 @@ jobs:
             "$APP/Contents/MacOS" \
             "$APP/Contents/Resources" \
             "$APP/Contents/Library/LaunchAgents" \
-            "$REC_APP/Contents/MacOS"
+            "$REC_APP/Contents/MacOS" \
+            "$REC_APP/Contents/Resources"
 
           cp "$WORKDIR/Info.plist" "$APP/Contents/Info.plist"
           cp macos/app-store/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
@@ -271,6 +276,7 @@ jobs:
           cp macos/app-store/Recorder.plist "$APP/Contents/Library/LaunchAgents/net.etherealpulse.uplook.recorder.plist"
 
           cp "$WORKDIR/Recorder.Info.plist" "$REC_APP/Contents/Info.plist"
+          cp macos/app-store/PrivacyInfo.xcprivacy "$REC_APP/Contents/Resources/PrivacyInfo.xcprivacy"
           cp "$REC_PROFILE" "$REC_APP/Contents/embedded.provisionprofile"
 
           TARGET_DIR="target/aarch64-apple-darwin/release"
@@ -301,8 +307,6 @@ jobs:
             "$PKG"
 
           echo "PKG_PATH=$PKG" >> "$GITHUB_ENV"
-          echo "APP_UUID=$APP_UUID" >> "$GITHUB_ENV"
-          echo "REC_UUID=$REC_UUID" >> "$GITHUB_ENV"
 
       - name: Validate package with Apple altool
         env:
@@ -328,7 +332,6 @@ jobs:
         env:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
         run: |
           set -euo pipefail
           KEY_DIR="$RUNNER_TEMP/asc-keys"

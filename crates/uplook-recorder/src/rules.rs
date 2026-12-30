@@ -482,9 +482,40 @@ pub fn read_rules(folder: &Path) -> Result<RulesFile, String> {
     Ok(parsed)
 }
 
-/// Load `rules.json` without modifying it. For showing only: empty if it is unreadable.
+type RulesCacheEntry = (Option<std::time::SystemTime>, Option<u64>, RulesFile);
+static RULES_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, RulesCacheEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn rules_stat(folder: &Path) -> (Option<std::time::SystemTime>, Option<u64>) {
+    match fs::metadata(folder.join(RULES_FILE)) {
+        Ok(m) => (m.modified().ok(), Some(m.len())),
+        Err(_) => (None, None),
+    }
+}
+
+fn invalidate_rules_cache(folder: &Path) {
+    if let Ok(mut cache) = RULES_CACHE.lock() {
+        cache.remove(folder);
+    }
+}
+
+/// Load `rules.json` without modifying it. Cached by `(path, mtime, len)` so UI frames
+/// do not re-read and parse JSON repeatedly. Empty if it is unreadable.
 pub fn load_rules(folder: &Path) -> RulesFile {
-    read_rules(folder).unwrap_or_default()
+    let (mtime, len) = rules_stat(folder);
+    if let Ok(cache) = RULES_CACHE.lock()
+        && let Some((c_mtime, c_len, c_file)) = cache.get(folder)
+        && *c_mtime == mtime
+        && *c_len == len
+    {
+        return c_file.clone();
+    }
+    let loaded = read_rules(folder).unwrap_or_default();
+    if let Ok(mut cache) = RULES_CACHE.lock() {
+        cache.insert(folder.to_path_buf(), (mtime, len, loaded.clone()));
+    }
+    loaded
 }
 
 /// Put an unreadable `rules.json` aside, on the user's word, and begin with no rules.
@@ -494,12 +525,16 @@ pub fn set_unreadable_rules_aside(folder: &Path) -> Result<(), String> {
         return Ok(());
     }
     let aside = format!("{RULES_FILE}.unreadable-{:.0}", crate::now_ms());
-    fs::rename(folder.join(RULES_FILE), folder.join(aside)).map_err(|e| e.to_string())
+    let res = fs::rename(folder.join(RULES_FILE), folder.join(aside)).map_err(|e| e.to_string());
+    invalidate_rules_cache(folder);
+    res
 }
 
 /// Atomically save `rules.json` with `0600` permissions.
 pub fn save_rules(folder: &Path, rules: &RulesFile) -> Result<(), String> {
-    write_private_json(folder, RULES_FILE, rules).map_err(|e| e.to_string())
+    let res = write_private_json(folder, RULES_FILE, rules).map_err(|e| e.to_string());
+    invalidate_rules_cache(folder);
+    res
 }
 
 /// Read-modify-write `rules.json` under the short state lock so app and recorder never clobber each other (item 8).

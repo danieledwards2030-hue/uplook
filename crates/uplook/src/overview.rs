@@ -13,7 +13,7 @@ use crate::plan::gb;
 use crate::sky::Sky;
 use crate::speedtest::SpeedTestSummary;
 use chrono::{DateTime, NaiveDate};
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Sense};
 use serde_json::Value;
 use std::sync::Arc;
 use uplook_cloud::{ServiceLine, number};
