@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       short_version:
-        description: "Version (e.g. 0.1.0)"
+        description: "Version (e.g. 0.2.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.0"
         type: string
       ubuntu:
         description: "Build for Ubuntu (.deb)"
@@ -29,7 +29,7 @@ on:
   workflow_call:
     inputs:
       short_version:
-        description: "Version (e.g. 0.1.0)"
+        description: "Version (e.g. 0.2.0)"
         required: true
         type: string
       ubuntu:

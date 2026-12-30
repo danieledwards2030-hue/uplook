@@ -34,7 +34,11 @@ use uplook_cloud::write_private_json;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const CELESTRAK_URL: &str = "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=csv";
-const USER_AGENT: &str = "Uplook/0.1.0 (https://etherealpulse.net/uplook)";
+const USER_AGENT: &str = concat!(
+    "Uplook/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://etherealpulse.net/uplook)"
+);
 const CACHE_CSV_FILE: &str = "satellites-starlink.csv";
 const CACHE_META_FILE: &str = "satellites-meta.json";
 /// Download at most once every 6 hours (CelesTrak updates ~every 2 hours).

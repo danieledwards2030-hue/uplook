@@ -440,7 +440,7 @@ impl Settings {
 
             // About
             card(ui, "About", |ui| {
-                fact(ui, "App", "Uplook 0.1.0", TEXT);
+                fact(ui, "App", concat!("Uplook ", env!("CARGO_PKG_VERSION")), TEXT);
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
