@@ -7,8 +7,8 @@
 
 use crate::account::{AccountFeed, SpeedTestOutcome, SpeedTestReply};
 use crate::look::{
-    AMBER, CANVAS, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, PRIMARY, SURFACE_ALT, TEXT, TRACK, UP,
-    card, card_header, chip, duration, kpi_box, outlined_button, primary_button, status_text,
+    amber, canvas, card, card_header, chip, critical, down, duration, good, kpi_box, muted,
+    outline, outlined_button, primary, primary_button, status_text, surface_alt, text, track, up,
     warning_icon,
 };
 use eframe::egui::{
@@ -672,15 +672,15 @@ impl SpeedTest {
                     RichText::new(
                         "Sample router speed test result. Demo mode contacts nothing on the network.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(13.0),
                 );
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(12.0);
-                    kpi_box(ui, "Download", &format!("{down_val:.1} Mbps"), DOWN);
-                    kpi_box(ui, "Upload", &format!("{up_val:.1} Mbps"), UP);
-                    kpi_box(ui, "Latency", "26 ms", GOOD);
+                    kpi_box(ui, "Download", &format!("{down_val:.1} Mbps"), down());
+                    kpi_box(ui, "Upload", &format!("{up_val:.1} Mbps"), up());
+                    kpi_box(ui, "Latency", "26 ms", good());
                 });
                 ui.add_space(10.0);
                 ui.add_enabled(false, egui::Button::new("Run speed test (disabled in demo)"));
@@ -718,7 +718,7 @@ impl SpeedTest {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Top data-use warning banner
             egui::Frame::new()
-                .fill(AMBER.gamma_multiply(0.11))
+                .fill(amber().gamma_multiply(0.11))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
@@ -727,12 +727,12 @@ impl SpeedTest {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let (icon_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        warning_icon(ui.painter(), icon_rect, AMBER);
+                        warning_icon(ui.painter(), icon_rect, amber());
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("Uses a few hundred MB of data")
                                     .strong()
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(13.0),
                             );
                             ui.label(
@@ -740,7 +740,7 @@ impl SpeedTest {
                                     "A speed test runs on your Starlink router against the internet \
                                      and can consume a few hundred MB of your plan allowance.",
                                 )
-                                .color(TEXT)
+                                .color(text())
                                 .size(12.5),
                             );
                         });
@@ -779,22 +779,22 @@ impl SpeedTest {
                         if let Some(name) = &dish_label {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                ui.label(RichText::new("Dish").color(MUTED).size(12.5));
-                                ui.label(RichText::new(name).color(TEXT).strong().size(12.5));
+                                ui.label(RichText::new("Dish").color(muted()).size(12.5));
+                                ui.label(RichText::new(name).color(text()).strong().size(12.5));
                             });
                         }
                         match &main_router {
                             Ok(_) => {
-                                status_text(ui, GOOD, "Main router ready");
+                                status_text(ui, good(), "Main router ready");
                             }
                             Err(_) if is_bypass => {
-                                status_text(ui, AMBER, "Bypass mode");
+                                status_text(ui, amber(), "Bypass mode");
                             }
                             Err(_) if loading => {
-                                status_text(ui, MUTED, "Checking dish…");
+                                status_text(ui, muted(), "Checking dish…");
                             }
                             Err(_) => {
-                                status_text(ui, AMBER, "No main router");
+                                status_text(ui, amber(), "No main router");
                             }
                         }
                     });
@@ -806,10 +806,10 @@ impl SpeedTest {
                                 "Router is in bypass mode",
                                 "Starlink's router cannot run a speed test while bypass mode is enabled. \
                                  Run a test from a device behind your own router instead.",
-                                AMBER,
+                                amber(),
                             )
                         } else {
-                            ("No main router available", reason.as_str(), MUTED)
+                            ("No main router available", reason.as_str(), muted())
                         };
                         egui::Frame::new()
                             .fill(color.gamma_multiply(0.10))
@@ -818,7 +818,7 @@ impl SpeedTest {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(RichText::new(title).strong().color(color).size(12.5));
-                                ui.label(RichText::new(body).color(TEXT).size(12.5));
+                                ui.label(RichText::new(body).color(text()).size(12.5));
                             });
                     }
                 },
@@ -837,7 +837,7 @@ impl SpeedTest {
                 Phase::Idle { note } => {
                     card(ui, "Ready", |ui| {
                         if let Some(note) = note {
-                            ui.label(RichText::new(note).color(AMBER).size(12.5));
+                            ui.label(RichText::new(note).color(amber()).size(12.5));
                             ui.add_space(6.0);
                         }
                         ui.label(
@@ -846,7 +846,7 @@ impl SpeedTest {
                                  from your Starlink router. Uplook checks whether a test is already \
                                  running first, then reports typical (median) and best (peak) throughput.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(13.0),
                         );
                     });
@@ -860,7 +860,7 @@ impl SpeedTest {
                                     "Checking whether a speed test is already running ({}).",
                                     duration(started_at.elapsed().as_secs_f64())
                                 ))
-                                .color(TEXT)
+                                .color(text())
                                 .size(13.0),
                             );
                         });
@@ -877,7 +877,7 @@ impl SpeedTest {
                                     "Asking the router to begin ({}).",
                                     duration(started_at.elapsed().as_secs_f64())
                                 ))
-                                .color(TEXT)
+                                .color(text())
                                 .size(13.0),
                             );
                         });
@@ -901,17 +901,17 @@ impl SpeedTest {
                             painted_spinner(ui);
                             ui.label(
                                 RichText::new(format!("Elapsed {}", duration(elapsed)))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.5),
                             );
                         },
                         |ui| {
                             if let Some(note) = info_note {
-                                ui.label(RichText::new(note).color(PRIMARY).size(12.5));
+                                ui.label(RichText::new(note).color(primary()).size(12.5));
                                 ui.add_space(6.0);
                             }
                             if let Some(note) = retry_note {
-                                ui.label(RichText::new(note).color(AMBER).size(12.5));
+                                ui.label(RichText::new(note).color(amber()).size(12.5));
                                 ui.add_space(6.0);
                             }
                             let approx_frac = (elapsed / 30.0).clamp(0.08, 0.96) as f32;
@@ -929,10 +929,10 @@ impl SpeedTest {
                         "Speed test results",
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            chip(ui, GOOD, "Complete");
+                            chip(ui, good(), "Complete");
                             ui.label(
                                 RichText::new(duration(result.elapsed_s))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                             );
                         },
@@ -942,7 +942,7 @@ impl SpeedTest {
                                     RichText::new(
                                         "Followed a speed test that was already running on this router (did not start a second test).",
                                     )
-                                    .color(PRIMARY)
+                                    .color(primary())
                                     .size(12.5),
                                 );
                                 ui.add_space(8.0);
@@ -951,7 +951,7 @@ impl SpeedTest {
                             if result.down.err.is_some() || result.up.err.is_some() {
                                 ui.add_space(10.0);
                                 let msg = format_errors(&result.down.err, &result.up.err);
-                                ui.label(RichText::new(msg).color(AMBER).size(12.5));
+                                ui.label(RichText::new(msg).color(amber()).size(12.5));
                             }
                             ui.add_space(14.0);
                             sample_bars_card(ui, &result.down, &result.up);
@@ -964,7 +964,7 @@ impl SpeedTest {
                             if let Some(id) = result.id {
                                 meta.push_str(&format!(" · Run #{id}"));
                             }
-                            ui.label(RichText::new(meta).color(MUTED).size(11.5));
+                            ui.label(RichText::new(meta).color(muted()).size(11.5));
                         },
                     );
                 }
@@ -977,16 +977,16 @@ impl SpeedTest {
                         ui,
                         "Speed test failed",
                         |ui| {
-                            chip(ui, CRITICAL, "Error");
+                            chip(ui, critical(), "Error");
                         },
                         |ui| {
                             egui::Frame::new()
-                                .fill(CRITICAL.gamma_multiply(0.12))
+                                .fill(critical().gamma_multiply(0.12))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(RichText::new(message).color(TEXT).size(13.0));
+                                    ui.label(RichText::new(message).color(text()).size(13.0));
                                     if *elapsed_s > 0.0 {
                                         ui.add_space(4.0);
                                         ui.label(
@@ -994,7 +994,7 @@ impl SpeedTest {
                                                 "Stopped after {}.",
                                                 duration(*elapsed_s)
                                             ))
-                                            .color(MUTED)
+                                            .color(muted())
                                             .size(11.5),
                                         );
                                     }
@@ -1028,8 +1028,8 @@ fn painted_spinner(ui: &mut egui::Ui) {
         })
         .collect();
     ui.painter()
-        .circle_stroke(center, r, Stroke::new(1.8, TRACK));
-    ui.painter().line(pts, Stroke::new(2.0, PRIMARY));
+        .circle_stroke(center, r, Stroke::new(1.8, track()));
+    ui.painter().line(pts, Stroke::new(2.0, primary()));
     ui.ctx().request_repaint();
 }
 
@@ -1042,11 +1042,26 @@ fn kpi_row(ui: &mut egui::Ui, down: &DirectionResult, up: &DirectionResult) {
                 &mut cols[0],
                 "Download · Typical",
                 &fmt(down.typical()),
-                DOWN,
+                crate::look::down(),
             );
-            kpi_box(&mut cols[1], "Download · Best", &fmt(down.best()), DOWN);
-            kpi_box(&mut cols[2], "Upload · Typical", &fmt(up.typical()), UP);
-            kpi_box(&mut cols[3], "Upload · Best", &fmt(up.best()), UP);
+            kpi_box(
+                &mut cols[1],
+                "Download · Best",
+                &fmt(down.best()),
+                crate::look::down(),
+            );
+            kpi_box(
+                &mut cols[2],
+                "Upload · Typical",
+                &fmt(up.typical()),
+                crate::look::up(),
+            );
+            kpi_box(
+                &mut cols[3],
+                "Upload · Best",
+                &fmt(up.best()),
+                crate::look::up(),
+            );
         });
     });
 }
@@ -1054,13 +1069,13 @@ fn kpi_row(ui: &mut egui::Ui, down: &DirectionResult, up: &DirectionResult) {
 fn progress_bar(ui: &mut egui::Ui, frac: f32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(99), TRACK);
+    p.rect_filled(rect, CornerRadius::same(99), track());
     let fill_w = (rect.width() * frac.clamp(0.0, 1.0)).max(6.0);
     let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
     p.rect_filled(
         fill_rect,
         CornerRadius::same(99),
-        if active { PRIMARY } else { GOOD },
+        if active { primary() } else { good() },
     );
 }
 
@@ -1072,9 +1087,14 @@ fn sample_bars_card(ui: &mut egui::Ui, down: &DirectionResult, up: &DirectionRes
                 &mut cols[0],
                 "Download samples (Mbps)",
                 &down.samples_mbps,
-                DOWN,
+                crate::look::down(),
             );
-            direction_bars(&mut cols[1], "Upload samples (Mbps)", &up.samples_mbps, UP);
+            direction_bars(
+                &mut cols[1],
+                "Upload samples (Mbps)",
+                &up.samples_mbps,
+                crate::look::up(),
+            );
         });
     });
 }
@@ -1083,27 +1103,27 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
     let max_raw = samples.iter().copied().fold(0.0_f64, f64::max);
     let max_val = max_raw.max(10.0);
     egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).color(MUTED).size(12.0).strong());
+                ui.label(RichText::new(title).color(muted()).size(12.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let meta = if samples.is_empty() {
                         "waiting".into()
                     } else {
                         format!("max {max_raw:.1} · {} pts", samples.len())
                     };
-                    ui.label(RichText::new(meta).color(MUTED).size(11.0));
+                    ui.label(RichText::new(meta).color(muted()).size(11.0));
                 });
             });
             ui.add_space(6.0);
             let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(rect, CornerRadius::same(8), CANVAS);
+            p.rect_filled(rect, CornerRadius::same(8), canvas());
 
             if samples.is_empty() {
                 p.text(
@@ -1111,7 +1131,7 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
                     Align2::CENTER_CENTER,
                     "No samples yet",
                     FontId::proportional(12.0),
-                    MUTED,
+                    muted(),
                 );
                 return;
             }
@@ -1123,7 +1143,7 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
                 p.hline(
                     plot.x_range(),
                     y,
-                    Stroke::new(1.0, OUTLINE.gamma_multiply(0.28)),
+                    Stroke::new(1.0, outline().gamma_multiply(0.28)),
                 );
             }
 
@@ -1174,7 +1194,7 @@ fn direction_bars(ui: &mut egui::Ui, title: &str, samples: &[f64], color: Color3
                     ui.label(
                         RichText::new(format!("Sample #{}", idx + 1))
                             .strong()
-                            .color(TEXT)
+                            .color(text())
                             .size(11.5),
                     );
                     ui.label(

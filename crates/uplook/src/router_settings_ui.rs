@@ -11,8 +11,8 @@ use crate::account::{
 };
 use crate::debug_data::build_debug_json;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, fact, outlined_button,
-    primary_button, status_text, text_button,
+    amber, card, critical, fact, good, muted, outline, outlined_button, primary_button,
+    status_text, surface, text, text_button,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use serde_json::{Value, json};
@@ -225,9 +225,9 @@ impl Drop for RouterSettingsPage {
 
 fn draw_banner(ui: &mut egui::Ui, banner: &Banner) {
     let (color, msg) = match banner {
-        Banner::Ok(m) => (GOOD, m.as_str()),
-        Banner::Warn(m) => (AMBER, m.as_str()),
-        Banner::Err(m) => (CRITICAL, m.as_str()),
+        Banner::Ok(m) => (good(), m.as_str()),
+        Banner::Warn(m) => (amber(), m.as_str()),
+        Banner::Err(m) => (critical(), m.as_str()),
     };
     status_text(ui, color, msg);
     ui.add_space(8.0);
@@ -624,12 +624,12 @@ impl RouterSettingsPage {
                         RichText::new(format!("Router settings — {}", self.dish_name))
                             .size(18.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     if self.read_rx.is_some() {
                         ui.add_space(6.0);
                         ui.spinner();
-                        ui.label(RichText::new("Reading settings…").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Reading settings…").color(muted()).size(12.5));
                     }
                 });
                 ui.add_space(6.0);
@@ -637,35 +637,35 @@ impl RouterSettingsPage {
                 if login_expired {
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         "Your Starlink login expired. Sign in again to manage router settings.",
                     );
                     ui.add_space(10.0);
                 } else if self.demo_mode {
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         "Demo mode — showing sample router settings. Changes are disabled because demo mode contacts nothing on the network.",
                     );
                     ui.add_space(10.0);
                 } else if !signed_in {
                     status_text(
                         ui,
-                        MUTED,
+                        muted(),
                         "Sign in to your Starlink account to view or change router settings.",
                     );
                     ui.add_space(10.0);
                 } else if is_bypass {
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         "This router is in bypass mode, so Starlink router settings (mesh names, custom DNS, and reboot) do not apply here.",
                     );
                     ui.add_space(10.0);
                 } else if let Some(why) = dish_off_reason {
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         &format!(
                             "Router settings can't be changed right now: {why} Uplook never saves changes to send later."
                         ),
@@ -680,7 +680,7 @@ impl RouterSettingsPage {
                 }
 
                 if let Some(err) = &self.read_error {
-                    status_text(ui, AMBER, err);
+                    status_text(ui, amber(), err);
                     ui.add_space(10.0);
                 }
 
@@ -700,15 +700,15 @@ impl RouterSettingsPage {
                                 .filter(|s| !s.trim().is_empty())
                         })
                         .unwrap_or("Unknown");
-                    fact(ui, "Firmware", fw, TEXT);
-                    fact(ui, "Country", country, TEXT);
+                    fact(ui, "Firmware", fw, text());
+                    fact(ui, "Country", country, text());
                     if router_id.is_none() && signed_in && !login_expired && !is_bypass {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
                                 "Main router is not known yet. Open Network or wait for the next check.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.0),
                         );
                     }
@@ -735,14 +735,14 @@ impl RouterSettingsPage {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(AMBER),
+                                    RichText::new("Waiting for a rule to finish…").color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else if self.write_rx.is_some() {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Saving mesh node name…").color(MUTED));
+                                ui.label(RichText::new("Saving mesh node name…").color(muted()));
                             });
                             ui.add_space(6.0);
                         }
@@ -760,7 +760,7 @@ impl RouterSettingsPage {
                             if map.is_empty() {
                                 ui.label(
                                     RichText::new("No mesh nodes are connected to this router.")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(12.5),
                                 );
                             } else {
@@ -772,14 +772,14 @@ impl RouterSettingsPage {
                                         ui.label(
                                             RichText::new(&node.display_name)
                                                 .strong()
-                                                .color(TEXT)
+                                                .color(text())
                                                 .size(13.5),
                                         );
                                         let trust_color = match node.auth_label.as_str() {
-                                            "Trusted" => GOOD,
-                                            "Not trusted" => CRITICAL,
-                                            "New (not yet trusted)" => AMBER,
-                                            _ => MUTED,
+                                            "Trusted" => good(),
+                                            "Not trusted" => critical(),
+                                            "New (not yet trusted)" => amber(),
+                                            _ => muted(),
                                         };
                                         ui.label(
                                             RichText::new(&node.auth_label)
@@ -843,7 +843,7 @@ impl RouterSettingsPage {
                                         });
                                         if let Some(err) = &self.mesh_error {
                                             ui.label(
-                                                RichText::new(err).color(CRITICAL).size(12.0),
+                                                RichText::new(err).color(critical()).size(12.0),
                                             );
                                         }
                                     }
@@ -853,14 +853,14 @@ impl RouterSettingsPage {
                         } else {
                             ui.label(
                                 RichText::new("Unknown — your router did not list its mesh nodes.")
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.5),
                             );
                         }
                     } else if self.read_rx.is_some() {
-                        ui.label(RichText::new("Loading mesh nodes…").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Loading mesh nodes…").color(muted()).size(12.5));
                     } else {
-                        ui.label(RichText::new("Unknown").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Unknown").color(muted()).size(12.5));
                     }
                 });
 
@@ -879,7 +879,7 @@ impl RouterSettingsPage {
                         Some(cfg) => cfg.nameservers.join(", "),
                         None => "Unknown".to_owned(),
                     };
-                    fact(ui, "Current setting", &current_label, TEXT);
+                    fact(ui, "Current setting", &current_label, text());
                     ui.add_space(6.0);
 
                     if self.write_target == Some(WriteTarget::Dns) {
@@ -887,14 +887,14 @@ impl RouterSettingsPage {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(AMBER),
+                                    RichText::new("Waiting for a rule to finish…").color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else if self.write_rx.is_some() {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Saving DNS setting…").color(MUTED));
+                                ui.label(RichText::new("Saving DNS setting…").color(muted()));
                             });
                             ui.add_space(6.0);
                         }
@@ -924,7 +924,7 @@ impl RouterSettingsPage {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!("Server {}", i + 1))
-                                            .color(MUTED)
+                                            .color(muted())
                                             .size(12.5),
                                     );
                                     ui.add(
@@ -941,7 +941,7 @@ impl RouterSettingsPage {
                         }
                         if let Some(err) = &self.dns_error {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                            ui.label(RichText::new(err).color(critical()).size(12.0));
                         }
                         ui.add_space(8.0);
                         let btn_label = if self.draft_dns_custom {
@@ -1017,14 +1017,14 @@ impl RouterSettingsPage {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(AMBER),
+                                    RichText::new("Waiting for a rule to finish…").color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Sending router command…").color(MUTED));
+                                ui.label(RichText::new("Sending router command…").color(muted()));
                             });
                             ui.add_space(6.0);
                         }
@@ -1038,7 +1038,7 @@ impl RouterSettingsPage {
                             "Rebooting the router interrupts WiFi and wired internet. \
                              Copy debug data uses only information already in memory and removes personal details.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                     );
                     ui.add_space(10.0);
@@ -1089,29 +1089,29 @@ impl RouterSettingsPage {
                         } else {
                             "Rename mesh node?"
                         };
-                        ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                        ui.label(RichText::new(title).size(17.0).strong().color(text()));
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("Dish: {}", pending.dish_name))
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(muted()),
                         );
                         ui.add_space(8.0);
                         if let Some(msg) = &pending.missing_message {
-                            ui.label(RichText::new(msg).color(AMBER).size(13.0));
+                            ui.label(RichText::new(msg).color(amber()).size(13.0));
                         } else {
                             ui.label(
                                 RichText::new(format!(
                                     "\"{}\" will be renamed to \"{}\".",
                                     pending.old_name, pending.new_name
                                 ))
-                                .color(TEXT)
+                                .color(text())
                                 .size(13.0),
                             );
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("Every other mesh node will be sent back unchanged.")
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                             );
                         }
@@ -1182,36 +1182,36 @@ impl RouterSettingsPage {
                         } else {
                             "Save custom DNS servers?"
                         };
-                        ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                        ui.label(RichText::new(title).size(17.0).strong().color(text()));
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("Dish: {}", pending.dish_name))
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(muted()),
                         );
                         ui.add_space(8.0);
                         if pending.nameservers.is_empty() {
                             ui.label(
                                 RichText::new("Custom DNS will be turned off and your router will use Starlink's DNS.")
-                                    .color(TEXT)
+                                    .color(text())
                                     .size(13.0),
                             );
                         } else {
                             ui.label(
                                 RichText::new("Exact DNS addresses to save:")
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.5),
                             );
                             ui.add_space(4.0);
                             for addr in &pending.nameservers {
-                                ui.label(RichText::new(addr).monospace().strong().color(TEXT));
+                                ui.label(RichText::new(addr).monospace().strong().color(text()));
                             }
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(
                                     "A wrong DNS address can stop websites loading for everyone on this router. You can switch back from Uplook using another internet connection, such as a phone hotspot.",
                                 )
-                                .color(AMBER)
+                                .color(amber())
                                 .size(12.5),
                             );
                         }
@@ -1270,20 +1270,20 @@ impl RouterSettingsPage {
                             RichText::new(format!("Reboot router for {}?", pending.dish_name))
                                 .size(17.0)
                                 .strong()
-                                .color(TEXT),
+                                .color(text()),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("Dish: {}", pending.dish_name))
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(muted()),
                         );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
                                 "WiFi and wired internet stop for about 1 to 2 minutes while the router restarts.",
                             )
-                            .color(AMBER)
+                            .color(amber())
                             .size(13.0),
                         );
                         ui.add_space(16.0);
@@ -1343,7 +1343,7 @@ impl RouterSettingsPage {
                 if waiting_lock {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Waiting for a rule to finish…").color(AMBER));
+                        ui.label(RichText::new("Waiting for a rule to finish…").color(amber()));
                     });
                     ui.add_space(6.0);
                 } else if self.write_rx.is_some() {
@@ -1353,7 +1353,7 @@ impl RouterSettingsPage {
                             RichText::new(
                                 "Waiting about 45 seconds for WiFi to restart before checking…",
                             )
-                            .color(MUTED),
+                            .color(muted()),
                         );
                     });
                     ui.add_space(6.0);
@@ -1372,7 +1372,7 @@ impl RouterSettingsPage {
                     if raw_nets.is_empty() {
                         ui.label(
                             RichText::new("No WiFi networks were reported by this router.")
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                         );
                     } else {
@@ -1381,7 +1381,7 @@ impl RouterSettingsPage {
                         if !all_recognized {
                             status_text(
                                 ui,
-                                AMBER,
+                                amber(),
                                 "One or more WiFi networks aren't recognized, so WiFi editing is disabled to keep your settings safe.",
                             );
                             ui.add_space(6.0);
@@ -1392,29 +1392,29 @@ impl RouterSettingsPage {
                                 ui.label(
                                     RichText::new(&net.options.ssid)
                                         .strong()
-                                        .color(TEXT)
+                                        .color(text())
                                         .size(13.5),
                                 );
                                 if net.main {
-                                    ui.label(RichText::new("Main").color(GOOD).size(11.5));
+                                    ui.label(RichText::new("Main").color(good()).size(11.5));
                                 }
                                 if net.options.mode != NetworkMode::Default {
                                     ui.label(
                                         RichText::new(mode_label(net.options.mode))
-                                            .color(AMBER)
+                                            .color(amber())
                                             .size(11.5),
                                     );
                                 }
                                 if net.options.hidden {
-                                    ui.label(RichText::new("Hidden").color(MUTED).size(11.5));
+                                    ui.label(RichText::new("Hidden").color(muted()).size(11.5));
                                 }
                                 if let Some(sub) = &net.subnet {
-                                    ui.label(RichText::new(sub).color(MUTED).size(12.0));
+                                    ui.label(RichText::new(sub).color(muted()).size(12.0));
                                 }
                                 if let Some(split) = &net.options.split_ssid {
                                     ui.label(
                                         RichText::new(format!("2.4 GHz: {split}"))
-                                            .color(MUTED)
+                                            .color(muted())
                                             .size(12.0),
                                     );
                                 }
@@ -1425,7 +1425,7 @@ impl RouterSettingsPage {
                                 if !net.editable {
                                     ui.label(
                                         RichText::new("Not editable in Uplook")
-                                            .color(MUTED)
+                                            .color(muted())
                                             .size(11.5),
                                     );
                                 } else if ui
@@ -1537,18 +1537,18 @@ impl RouterSettingsPage {
                 } else {
                     ui.label(
                         RichText::new("Unknown — your router did not list its WiFi networks.")
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                     );
                 }
             } else if self.read_rx.is_some() {
                 ui.label(
                     RichText::new("Loading WiFi networks…")
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                 );
             } else {
-                ui.label(RichText::new("Unknown").color(MUTED).size(12.5));
+                ui.label(RichText::new("Unknown").color(muted()).size(12.5));
             }
 
             if let Some(form) = &mut self.wifi_form {
@@ -1562,7 +1562,7 @@ impl RouterSettingsPage {
                     WifiActionKind::Add => "Add WiFi network".to_owned(),
                     WifiActionKind::Remove { ssid, .. } => format!("Remove \"{ssid}\""),
                 };
-                ui.label(RichText::new(heading).strong().color(TEXT).size(14.0));
+                ui.label(RichText::new(heading).strong().color(text()).size(14.0));
                 ui.add_space(6.0);
 
                 let allow_non_default = match &form.action {
@@ -1575,7 +1575,7 @@ impl RouterSettingsPage {
 
                 if !matches!(form.action, WifiActionKind::Remove { .. }) {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Network name").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Network name").color(muted()).size(12.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut form.ssid)
                                 .desired_width(220.0)
@@ -1585,7 +1585,7 @@ impl RouterSettingsPage {
                     ui.checkbox(&mut form.use_split, "Separate 2.4 GHz network name");
                     if form.use_split {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("2.4 GHz name").color(MUTED).size(12.5));
+                            ui.label(RichText::new("2.4 GHz name").color(muted()).size(12.5));
                             ui.add(
                                 egui::TextEdit::singleline(&mut form.split_ssid)
                                     .desired_width(220.0),
@@ -1594,7 +1594,7 @@ impl RouterSettingsPage {
                     }
                     ui.checkbox(&mut form.hidden, "Hide network name");
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Type").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Type").color(muted()).size(12.5));
                         ui.radio_value(&mut form.mode, NetworkMode::Default, "Ordinary");
                         ui.add_enabled_ui(allow_non_default, |ui| {
                             ui.radio_value(&mut form.mode, NetworkMode::Guest, "Guest");
@@ -1610,7 +1610,7 @@ impl RouterSettingsPage {
                             RichText::new(
                                 "At least one ordinary network must remain, so this network must stay Ordinary.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(11.5),
                         );
                     }
@@ -1618,7 +1618,7 @@ impl RouterSettingsPage {
                         let available = subnets_available_to(&form.opened_networks, Some(domain));
                         if !available.is_empty() {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Subnet").color(MUTED).size(12.5));
+                                ui.label(RichText::new("Subnet").color(muted()).size(12.5));
                                 egui::ComboBox::from_id_salt("wifi_subnet_combo")
                                     .selected_text(if form.subnet.is_empty() {
                                         "Keep current"
@@ -1643,7 +1643,7 @@ impl RouterSettingsPage {
                             WifiActionKind::Add => "Password",
                             WifiActionKind::Remove { .. } => "",
                         };
-                        ui.label(RichText::new(pw_label).color(MUTED).size(12.5));
+                        ui.label(RichText::new(pw_label).color(muted()).size(12.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut form.new_password)
                                 .password(true)
@@ -1659,7 +1659,7 @@ impl RouterSettingsPage {
                         RichText::new(
                             "Saving replaces every network on the router, and saved passwords read back as dots. Enter the current password for every network being kept. Uplook cannot check these passwords — a wrong one becomes that network's new password.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(12.0),
                     );
                     ui.add_space(4.0);
@@ -1667,7 +1667,7 @@ impl RouterSettingsPage {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("Current password for \"{ssid}\""))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.5),
                             );
                             ui.add(
@@ -1682,7 +1682,7 @@ impl RouterSettingsPage {
 
                 if let Some(err) = &form.error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                    ui.label(RichText::new(err).color(critical()).size(12.0));
                 }
 
                 ui.add_space(8.0);
@@ -1746,29 +1746,29 @@ impl RouterSettingsPage {
                     RichText::new("Apply WiFi network changes?")
                         .size(17.0)
                         .strong()
-                        .color(TEXT),
+                        .color(text()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("Dish: {dish_name}"))
                         .size(12.5)
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new("What will change:")
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                 );
                 for line in &changes_summary {
-                    ui.label(RichText::new(format!("• {line}")).color(TEXT).size(12.5));
+                    ui.label(RichText::new(format!("• {line}")).color(text()).size(12.5));
                 }
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
                         "All WiFi on this router drops for about 45 seconds, and this computer may need to rejoin. Uplook cannot check passwords you typed — a wrong one becomes the new password.",
                     )
-                    .color(AMBER)
+                    .color(amber())
                     .size(12.5),
                 );
                 if subnet_changed {
@@ -1777,7 +1777,7 @@ impl RouterSettingsPage {
                         RichText::new(
                             "Devices will get new addresses. Rules will not pause devices until Uplook confirms it still recognizes this computer on Network.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(12.0),
                     );
                 }
@@ -1846,11 +1846,11 @@ impl RouterSettingsPage {
             "Unknown"
         };
         let state_color = if is_bypass {
-            AMBER
+            amber()
         } else if self.loaded.is_some() {
-            GOOD
+            good()
         } else {
-            MUTED
+            muted()
         };
 
         card(ui, "Bypass mode", |ui| {
@@ -1858,13 +1858,13 @@ impl RouterSettingsPage {
                 if waiting_lock {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Waiting for a rule to finish…").color(AMBER));
+                        ui.label(RichText::new("Waiting for a rule to finish…").color(amber()));
                     });
                     ui.add_space(6.0);
                 } else if self.write_rx.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Updating bypass mode…").color(MUTED));
+                        ui.label(RichText::new("Updating bypass mode…").color(muted()));
                     });
                     ui.add_space(6.0);
                 }
@@ -1883,7 +1883,7 @@ impl RouterSettingsPage {
                 RichText::new(
                     "Turning bypass mode on switches off the Starlink router and its WiFi. You need your own router wired to the Starlink, and an internet connection to turn bypass mode off from Uplook (otherwise you may need to factory reset the router). Device lists, pausing, network rules, and router speed tests stop working in bypass mode.",
                 )
-                .color(MUTED)
+                .color(muted())
                 .size(12.5),
             );
             ui.add_space(10.0);
@@ -1954,12 +1954,12 @@ impl RouterSettingsPage {
                 } else {
                     format!("Turn off bypass mode for {}?", pending.dish_name)
                 };
-                ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                ui.label(RichText::new(title).size(17.0).strong().color(text()));
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("Dish: {}", pending.dish_name))
                         .size(12.5)
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.add_space(8.0);
 
@@ -1968,7 +1968,7 @@ impl RouterSettingsPage {
                         RichText::new(
                             "This switches off the Starlink router and its WiFi. You need your own router wired to the Starlink, and an internet connection to turn bypass mode off from Uplook. If that doesn't work, you may need to factory reset the router.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(12.5),
                     );
                     ui.add_space(4.0);
@@ -1976,7 +1976,7 @@ impl RouterSettingsPage {
                         RichText::new(
                             "Device lists, pausing, network rules, and router speed tests will stop working while bypass mode is on.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                     );
 
@@ -1990,13 +1990,13 @@ impl RouterSettingsPage {
                                 "These devices are currently paused by network rules:",
                             )
                             .strong()
-                            .color(AMBER)
+                            .color(amber())
                             .size(12.5),
                         );
                         for dev in &paused {
                             ui.label(
                                 RichText::new(format!("• {}", dev.label))
-                                    .color(TEXT)
+                                    .color(text())
                                     .size(12.5),
                             );
                         }
@@ -2006,7 +2006,7 @@ impl RouterSettingsPage {
                                 ui.spinner();
                                 ui.label(
                                     RichText::new("Releasing paused devices…")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(12.5),
                                 );
                             });
@@ -2027,7 +2027,7 @@ impl RouterSettingsPage {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("Type BYPASS to confirm:")
-                            .color(TEXT)
+                            .color(text())
                             .size(12.5),
                     );
                     ui.add_space(4.0);
@@ -2041,7 +2041,7 @@ impl RouterSettingsPage {
                         RichText::new(
                             "This turns the Starlink router and its WiFi back on. Your router may restart while the change takes effect.",
                         )
-                        .color(TEXT)
+                        .color(text())
                         .size(12.5),
                     );
                 }
@@ -2274,8 +2274,8 @@ fn build_pending_wifi(
 
 fn modal_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+        .fill(surface())
+        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
         .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::same(20))
 }
@@ -2298,7 +2298,7 @@ pub fn show_debug_modal(
                 RichText::new("Debug data (personal details removed)")
                     .size(16.0)
                     .strong()
-                    .color(TEXT),
+                    .color(crate::look::text()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -2306,7 +2306,7 @@ pub fn show_debug_modal(
                     "Only approved technical fields from memory are included. Login, account details, address, GPS, device IDs, serial numbers, MAC and IP addresses, prefixes, ports, certificates, WiFi config, WiFi names, passwords, and device names are left out.",
                 )
                 .size(12.0)
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
@@ -2324,7 +2324,7 @@ pub fn show_debug_modal(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if *copied_note {
-                    ui.label(RichText::new("Copied.").color(GOOD).size(12.5));
+                    ui.label(RichText::new("Copied.").color(good()).size(12.5));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;

@@ -3,8 +3,8 @@
 
 use crate::events::local;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, ON_PRIMARY, OUTLINE, PRIMARY, SURFACE, SURFACE_ALT, TEXT,
-    bell_icon, chip, dot, outlined_button, time_since,
+    amber, bell_icon, chip, critical, dot, good, muted, on_primary, outline, outlined_button,
+    primary, surface, surface_alt, time_since,
 };
 use crate::text::text;
 use eframe::egui::{
@@ -421,7 +421,7 @@ impl Alerts {
         let hovered = response.hovered();
 
         let bg = if self.open {
-            SURFACE
+            surface()
         } else if hovered {
             Color32::from_rgb(43, 45, 50)
         } else {
@@ -433,17 +433,17 @@ impl Alerts {
             p.rect_stroke(
                 rect,
                 CornerRadius::same(99),
-                Stroke::new(1.0, PRIMARY.gamma_multiply(0.6)),
+                Stroke::new(1.0, primary().gamma_multiply(0.6)),
                 egui::StrokeKind::Inside,
             );
         }
 
         let icon_color = match worst {
-            Some(Severity::Critical) => CRITICAL,
-            Some(Severity::Warning) => AMBER,
-            Some(Severity::Advisory) => PRIMARY,
-            None if hovered || self.open => TEXT,
-            None => MUTED,
+            Some(Severity::Critical) => critical(),
+            Some(Severity::Warning) => amber(),
+            Some(Severity::Advisory) => primary(),
+            None if hovered || self.open => crate::look::text(),
+            None => muted(),
         };
         let icon_rect = egui::Rect::from_center_size(
             rect.center() - Vec2::new(if count > 0 { 2.0 } else { 0.0 }, 0.0),
@@ -462,8 +462,8 @@ impl Alerts {
             let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(badge_w, 15.0));
             p.rect_filled(badge_rect, CornerRadius::same(99), bg_col);
             let fg = match worst {
-                Some(Severity::Advisory) => ON_PRIMARY,
-                _ => Color32::from_rgb(20, 20, 22),
+                Some(Severity::Advisory) => on_primary(),
+                _ => crate::look::on_amber(),
             };
             p.text(
                 badge_center,
@@ -496,8 +496,8 @@ impl Alerts {
         let modal = egui::Modal::new(egui::Id::unique("alerts_popover"))
             .frame(
                 egui::Frame::new()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                    .fill(surface())
+                    .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                     .corner_radius(CornerRadius::same(18))
                     .inner_margin(Margin::same(20)),
             )
@@ -506,12 +506,12 @@ impl Alerts {
 
                 // Header
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Alerts").size(18.0).strong().color(TEXT));
+                    ui.label(RichText::new("Alerts").size(18.0).strong().color(crate::look::text()));
                     ui.add_space(6.0);
                     match active.len() {
-                        0 if self.internet_unreachable => chip(ui, AMBER, "Offline"),
-                        0 if quiet_dish => chip(ui, MUTED, "Not reporting"),
-                        0 => chip(ui, GOOD, "All healthy"),
+                        0 if self.internet_unreachable => chip(ui, amber(), "Offline"),
+                        0 if quiet_dish => chip(ui, muted(), "Not reporting"),
+                        0 => chip(ui, good(), "All healthy"),
                         1 => chip(ui, severity_color(active[0].spec.severity), "1 active"),
                         n => chip(
                             ui,
@@ -530,17 +530,17 @@ impl Alerts {
 
                 if quiet_dish {
                     egui::Frame::new()
-                        .fill(SURFACE_ALT)
+                        .fill(surface_alt())
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                dot(ui, AMBER);
+                                dot(ui, amber());
                                 ui.label(
                                     RichText::new("Off or not reporting")
                                         .strong()
-                                        .color(TEXT)
+                                        .color(crate::look::text())
                                         .size(13.0),
                                 );
                             });
@@ -549,7 +549,7 @@ impl Alerts {
                                 RichText::new(
                                     "This dish hasn't reported in over an hour. Uplook will let you know once when it answers again.",
                                 )
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                             );
                         });
@@ -558,7 +558,7 @@ impl Alerts {
 
                 if self.internet_unreachable {
                     egui::Frame::new()
-                        .fill(AMBER.gamma_multiply(0.12))
+                        .fill(amber().gamma_multiply(0.12))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
@@ -566,7 +566,7 @@ impl Alerts {
                             ui.label(
                                 RichText::new("Cannot reach Starlink")
                                     .strong()
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(13.0),
                             );
                             ui.label(
@@ -574,7 +574,7 @@ impl Alerts {
                                     "This computer cannot reach Starlink — check your internet \
                                      connection. Your dish is not marked offline.",
                                 )
-                                .color(TEXT)
+                                .color(crate::look::text())
                                 .size(12.0),
                             );
                         });
@@ -583,7 +583,7 @@ impl Alerts {
 
                 // System notifications toggle row
                 egui::Frame::new()
-                    .fill(SURFACE_ALT)
+                    .fill(surface_alt())
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -592,7 +592,7 @@ impl Alerts {
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new("System notifications")
-                                        .color(TEXT)
+                                        .color(crate::look::text())
                                         .size(13.0)
                                         .strong(),
                                 );
@@ -604,7 +604,7 @@ impl Alerts {
                                 } else {
                                     "Notify when important alerts fire or clear (each once)."
                                 };
-                                ui.label(RichText::new(sub).color(MUTED).size(11.5));
+                                ui.label(RichText::new(sub).color(muted()).size(11.5));
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -627,7 +627,7 @@ impl Alerts {
                         });
                         if let Some(problem) = self.notifications.problem() {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(problem).color(AMBER).size(11.5));
+                            ui.label(RichText::new(problem).color(amber()).size(11.5));
                         }
                     });
 
@@ -648,7 +648,7 @@ impl Alerts {
                 };
                 ui.label(
                     RichText::new(router_note)
-                        .color(if router_stale { AMBER } else { MUTED })
+                        .color(if router_stale { amber() } else { muted() })
                         .size(11.5),
                 );
 
@@ -662,25 +662,25 @@ impl Alerts {
                         // Active alerts
                         ui.label(
                             RichText::new("Active alerts")
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0)
                                 .strong(),
                         );
                         ui.add_space(5.0);
                         if active.is_empty() {
                             egui::Frame::new()
-                                .fill(GOOD.gamma_multiply(0.10))
+                                .fill(good().gamma_multiply(0.10))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        dot(ui, GOOD);
+                                        dot(ui, good());
                                         ui.label(
                                             RichText::new(
                                                 "No active alerts from your dish, router, or app.",
                                             )
-                                            .color(TEXT)
+                                            .color(crate::look::text())
                                             .size(13.0),
                                         );
                                     });
@@ -696,7 +696,7 @@ impl Alerts {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new("Last known router alerts (stale)")
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(12.0)
                                     .strong(),
                             );
@@ -712,7 +712,7 @@ impl Alerts {
                         // Recent session transitions
                         ui.label(
                             RichText::new("Recent transitions this session")
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0)
                                 .strong(),
                         );
@@ -720,7 +720,7 @@ impl Alerts {
                         if self.history.is_empty() {
                             ui.label(
                                 RichText::new("No alert changes recorded since launch.")
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.5),
                             );
                         } else {
@@ -730,7 +730,7 @@ impl Alerts {
                                     ui.painter().hline(
                                         rect.x_range(),
                                         rect.top(),
-                                        Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+                                        Stroke::new(1.0, outline().gamma_multiply(0.35)),
                                     );
                                     ui.add_space(5.0);
                                 }
@@ -757,7 +757,7 @@ fn outage_key(event: &OutageEvent) -> (i64, String) {
 
 fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState, stale: bool) {
     let color = if stale {
-        MUTED
+        muted()
     } else {
         severity_color(alert.spec.severity)
     };
@@ -773,15 +773,20 @@ fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState, stale: bool) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 chip(ui, color, sev_label);
-                chip(ui, MUTED, src_label);
+                chip(ui, muted(), src_label);
                 if stale {
-                    chip(ui, AMBER, "Stale");
+                    chip(ui, amber(), "Stale");
                 }
-                ui.label(RichText::new(title).strong().color(TEXT).size(13.0));
+                ui.label(
+                    RichText::new(title)
+                        .strong()
+                        .color(crate::look::text())
+                        .size(13.0),
+                );
             });
             if let Some(advice) = alert.spec.advice.as_deref().and_then(text) {
                 ui.add_space(3.0);
-                ui.label(RichText::new(advice).color(MUTED).size(12.0));
+                ui.label(RichText::new(advice).color(muted()).size(12.0));
             }
         });
 }
@@ -789,19 +794,26 @@ fn active_alert_row(ui: &mut egui::Ui, alert: &AlertState, stale: bool) {
 fn transition_row(ui: &mut egui::Ui, entry: &TransitionEntry) {
     let (kind_color, kind_label) = match entry.kind {
         TransitionKind::Fired => (severity_color(entry.severity), "Fired"),
-        TransitionKind::Cleared => (GOOD, "Cleared"),
+        TransitionKind::Cleared => (good(), "Cleared"),
     };
     let at = local(entry.at_ms).format("%H:%M:%S").to_string();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         chip(ui, kind_color, kind_label);
-        ui.label(RichText::new(at).color(MUTED).monospace().size(11.5));
+        ui.label(RichText::new(at).color(muted()).monospace().size(11.5));
         ui.label(
             RichText::new(source_label(entry.source))
-                .color(MUTED)
+                .color(muted())
                 .size(11.5),
         );
-        ui.add(egui::Label::new(RichText::new(&entry.message).color(TEXT).size(12.5)).wrap());
+        ui.add(
+            egui::Label::new(
+                RichText::new(&entry.message)
+                    .color(crate::look::text())
+                    .size(12.5),
+            )
+            .wrap(),
+        );
     });
 }
 
@@ -815,16 +827,16 @@ fn toggle_pill(ui: &mut egui::Ui, on: &mut bool) -> bool {
     }
     let p = ui.painter();
     let (track_fill, thumb_fill, thumb_x) = if *on {
-        (PRIMARY, ON_PRIMARY, rect.right() - 12.0)
+        (primary(), on_primary(), rect.right() - 12.0)
     } else {
-        (Color32::from_rgb(56, 59, 66), MUTED, rect.left() + 12.0)
+        (Color32::from_rgb(56, 59, 66), muted(), rect.left() + 12.0)
     };
     p.rect_filled(rect, CornerRadius::same(99), track_fill);
     if !*on {
         p.rect_stroke(
             rect,
             CornerRadius::same(99),
-            Stroke::new(1.0, OUTLINE),
+            Stroke::new(1.0, outline()),
             egui::StrokeKind::Inside,
         );
     }
@@ -844,9 +856,9 @@ fn extract_flags(status: &Value) -> AlertFlags {
 
 fn severity_color(severity: Severity) -> Color32 {
     match severity {
-        Severity::Critical => CRITICAL,
-        Severity::Warning => AMBER,
-        Severity::Advisory => PRIMARY,
+        Severity::Critical => critical(),
+        Severity::Warning => amber(),
+        Severity::Advisory => primary(),
     }
 }
 

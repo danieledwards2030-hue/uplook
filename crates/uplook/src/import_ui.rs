@@ -3,8 +3,8 @@
 //! version does not record or run rules until one of these choices succeeds.
 
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, outlined_button, primary_button,
-    status_text, text_button,
+    amber, card, critical, good, muted, outline, outlined_button, primary_button, status_text,
+    surface, text, text_button,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::PathBuf;
@@ -116,7 +116,7 @@ impl ImportScreen {
                         RichText::new("Welcome to Uplook")
                             .size(26.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -124,7 +124,7 @@ impl ImportScreen {
                             "Before Uplook records in the background or runs any rules, choose \
                              whether to move data from an existing Uplook installation or start fresh.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.5),
                     );
                     ui.add_space(18.0);
@@ -141,7 +141,7 @@ impl ImportScreen {
                                  and saved dish/router settings. Your old folder is never changed, and \
                                  lock files are skipped.",
                             )
-                            .color(TEXT)
+                            .color(text())
                             .size(13.0),
                         );
                         ui.add_space(8.0);
@@ -150,7 +150,7 @@ impl ImportScreen {
                                 "Your saved Starlink login cannot be moved into the App Store version. \
                                  You will need to sign in again.",
                             )
-                            .color(AMBER)
+                            .color(amber())
                             .size(12.5),
                         );
                         ui.add_space(12.0);
@@ -181,11 +181,11 @@ impl ImportScreen {
                         });
                         if let Some(err) = &self.status_err {
                             ui.add_space(8.0);
-                            status_text(ui, CRITICAL, err);
+                            status_text(ui, critical(), err);
                         }
                         if let Some(ok) = &self.status_ok {
                             ui.add_space(8.0);
-                            status_text(ui, GOOD, ok);
+                            status_text(ui, good(), ok);
                             if let Some(report) = &self.last_report {
                                 ui.add_space(4.0);
                                 ui.label(
@@ -193,7 +193,7 @@ impl ImportScreen {
                                         "Moved: {}",
                                         report.imported_files.join(", ")
                                     ))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                                 );
                             }
@@ -212,7 +212,7 @@ impl ImportScreen {
                                 "If you don't have an older Uplook installation, start with an empty \
                                  folder. You can also explore every screen offline in demo mode.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(13.0),
                         );
                         ui.add_space(10.0);
@@ -234,7 +234,7 @@ impl ImportScreen {
                              encrypted on this device; history, rules, and settings are stored \
                              unencrypted inside Uplook's private app folder.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                     );
                     ui.add_space(4.0);
@@ -251,8 +251,8 @@ impl ImportScreen {
             let modal = egui::Modal::new(egui::Id::unique("confirm_start_fresh"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -262,7 +262,7 @@ impl ImportScreen {
                         RichText::new("Start fresh?")
                             .size(18.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(8.0);
                     ui.label(
@@ -271,13 +271,13 @@ impl ImportScreen {
                              in the old version first so two recorders never run against the same \
                              Starlink kit.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(13.0),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("You will need to sign in to your Starlink account again.")
-                            .color(TEXT)
+                            .color(text())
                             .size(13.0),
                     );
                     ui.add_space(14.0);

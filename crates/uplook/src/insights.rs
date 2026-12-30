@@ -5,8 +5,8 @@
 use crate::charts::{BarSeries, bar_chart};
 use crate::feed::now_ms;
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE, TEXT, UP, card, duration, fact,
-    outlined_button, signal_quality_label, status_text, time_since,
+    amber, card, critical, down, duration, fact, good, muted, outline, outlined_button,
+    signal_quality_label, status_text, surface, text, time_since, up,
 };
 use crate::plan::gb;
 use chrono::{DateTime, Days, Local, NaiveDate};
@@ -106,7 +106,7 @@ fn local(at_ms: f64) -> DateTime<Local> {
 }
 
 fn note(ui: &mut egui::Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).color(MUTED).size(12.0));
+    ui.label(RichText::new(text).color(muted()).size(12.0));
 }
 
 // ---- Before and after a move ----
@@ -195,7 +195,7 @@ impl MoveCard {
                     ui.spinner();
                 }
                 Some(Err(error)) => {
-                    ui.label(RichText::new(error).color(CRITICAL));
+                    ui.label(RichText::new(error).color(critical()));
                 }
                 Some(Ok(None)) => note(
                     ui,
@@ -218,7 +218,7 @@ impl MoveCard {
                 }
                 Some(days) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Moved").color(TEXT).size(12.5));
+                        ui.label(RichText::new("Moved").color(text()).size(12.5));
                         let label = |ago: u64| match ago {
                             0 => "Today".to_owned(),
                             1 => "Yesterday".to_owned(),
@@ -245,7 +245,7 @@ impl MoveCard {
                 }
             }
             if let Some(problem) = &self.problem {
-                ui.label(RichText::new(problem).color(CRITICAL).size(12.5));
+                ui.label(RichText::new(problem).color(critical()).size(12.5));
             }
         });
         match tell {
@@ -291,29 +291,29 @@ fn compared(ui: &mut egui::Ui, moved: &Moved) {
     let percent = |part: f64| format!("{:.0}%", part * 100.0);
     let (color, text) = match verdict(before, after) {
         Verdict::TooEarly(hours) => (
-            MUTED,
+            muted(),
             format!(
                 "Too early to tell. Uplook needs about {:.0} more hours of recording.",
                 hours.ceil()
             ),
         ),
         Verdict::NothingBefore => (
-            MUTED,
+            muted(),
             format!(
                 "Can't compare: less than {JUDGED_AFTER_H:.0} hours were recorded before the move."
             ),
         ),
-        Verdict::Calm => (GOOD, "Hardly any dropouts before or since.".into()),
-        Verdict::Same => (MUTED, "Dropouts are about the same as before.".into()),
+        Verdict::Calm => (good(), "Hardly any dropouts before or since.".into()),
+        Verdict::Same => (muted(), "Dropouts are about the same as before.".into()),
         Verdict::Fewer(part) => (
-            GOOD,
+            good(),
             format!("{} fewer dropouts since the move", percent(part)),
         ),
         Verdict::More(Some(part)) => (
-            AMBER,
+            amber(),
             format!("{} more dropouts since the move", percent(part)),
         ),
-        Verdict::More(None) => (AMBER, "Dropouts started after the move".into()),
+        Verdict::More(None) => (amber(), "Dropouts started after the move".into()),
     };
     status_text(ui, color, &text);
     let when = local(moved.by.to_ms).format("%A, %b %-d");
@@ -382,13 +382,13 @@ fn compared(ui: &mut egui::Ui, moved: &Moved) {
                 ui.label(RichText::new(text).color(color).size(13.0));
             };
             for heading in ["", "Before", "After"] {
-                cell(ui, heading, MUTED);
+                cell(ui, heading, muted());
             }
             ui.end_row();
             for (name, [before, after]) in &rows {
-                cell(ui, name, MUTED);
-                cell(ui, before, TEXT);
-                cell(ui, after, TEXT);
+                cell(ui, name, muted());
+                cell(ui, before, crate::look::text());
+                cell(ui, after, crate::look::text());
                 ui.end_row();
             }
         });
@@ -439,7 +439,7 @@ impl PatternCard {
                 ui.spinner();
             }
             Some(Err(error)) => {
-                ui.label(RichText::new(error).color(CRITICAL));
+                ui.label(RichText::new(error).color(critical()));
             }
             Some(Ok(pattern)) => pattern_chart(ui, pattern),
         });
@@ -470,9 +470,9 @@ fn pattern_chart(ui: &mut egui::Ui, pattern: &DropoutPattern) {
         None => "Not enough recorded yet to see a pattern".into(),
     };
     let color = if pattern.worst.is_some() {
-        AMBER
+        amber()
     } else {
-        MUTED
+        muted()
     };
     status_text(ui, color, &text);
     let noun = if pattern.dropouts == 1 {
@@ -498,12 +498,12 @@ fn pattern_chart(ui: &mut egui::Ui, pattern: &DropoutPattern) {
         &[
             BarSeries {
                 label: "Obstructions",
-                color: AMBER,
+                color: amber(),
                 values: &pattern.obstructed_by_hour,
             },
             BarSeries {
                 label: "Everything else",
-                color: DOWN,
+                color: down(),
                 values: &pattern.other_by_hour,
             },
         ],
@@ -623,11 +623,11 @@ impl CycleForecast {
         );
         match self.warning() {
             Some(warning) => {
-                status_text(ui, AMBER, &warning);
+                status_text(ui, amber(), &warning);
                 note(ui, format!("{total}."));
             }
             None => {
-                status_text(ui, DOWN, &total);
+                status_text(ui, down(), &total);
             }
         }
         note(
@@ -743,7 +743,7 @@ impl Compare {
                 ui.add_space(12.0);
             }
             if let Some(Err(error)) = &read {
-                ui.label(RichText::new(error).color(CRITICAL));
+                ui.label(RichText::new(error).color(critical()));
             }
             note(
                 ui,
@@ -762,23 +762,23 @@ fn glance(
     is_chosen: bool,
     can_open: bool,
 ) -> bool {
-    let edge = if is_chosen { DOWN } else { OUTLINE };
+    let edge = if is_chosen { down() } else { outline() };
     let mut open = false;
     egui::Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .stroke(Stroke::new(1.0, edge.gamma_multiply(0.6)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(RichText::new(&dish.name).color(TEXT).strong().size(16.0))
+                egui::Label::new(RichText::new(&dish.name).color(text()).strong().size(16.0))
                     .truncate(),
             );
             let (color, text) = if dish.is_quiet {
-                (AMBER, "Off or not reporting")
+                (amber(), "Off or not reporting")
             } else {
-                (GOOD, "Reporting")
+                (good(), "Reporting")
             };
             status_text(ui, color, text);
             let heard = if dish.reported_ms > 0.0 {
@@ -794,38 +794,43 @@ fn glance(
                 value.map_or("—".to_owned(), show)
             };
             let mbps = |v: f64| format!("{v:.1} Mbps");
-            fact(ui, "Download", &live(dish.down_mbps, &mbps), DOWN);
-            fact(ui, "Upload", &live(dish.up_mbps, &mbps), UP);
+            fact(ui, "Download", &live(dish.down_mbps, &mbps), down());
+            fact(ui, "Upload", &live(dish.up_mbps, &mbps), up());
             let latency = live(dish.latency_ms, &|v| format!("{v:.0} ms"));
-            fact(ui, "Latency", &latency, TEXT);
+            fact(ui, "Latency", &latency, crate::look::text());
             let replies = live(dish.ping_loss, &|v| {
                 format!("{:.1}%", (1.0 - v).clamp(0.0, 1.0) * 100.0)
             });
-            fact(ui, "Ping replies", &replies, TEXT);
+            fact(ui, "Ping replies", &replies, crate::look::text());
             let (quality, quality_color) =
                 signal_quality_label(dish.signal.filter(|_| !dish.is_quiet));
             fact(ui, "Signal", quality, quality_color);
             let blocked = live(dish.obstructed_pct, &|v| format!("{v:.2}%"));
-            fact(ui, "Obstructed", &blocked, TEXT);
-            fact(ui, "Uptime", &live(dish.uptime_s, &duration), TEXT);
+            fact(ui, "Obstructed", &blocked, crate::look::text());
+            fact(
+                ui,
+                "Uptime",
+                &live(dish.uptime_s, &duration),
+                crate::look::text(),
+            );
             let alerts = dish.alerts.filter(|_| !dish.is_quiet);
             let (text, color) = match alerts {
-                None => ("—".to_owned(), TEXT),
-                Some(0) => ("None".to_owned(), GOOD),
-                Some(count) => (count.to_string(), AMBER),
+                None => ("—".to_owned(), crate::look::text()),
+                Some(0) => ("None".to_owned(), good()),
+                Some(count) => (count.to_string(), amber()),
             };
             fact(ui, "Alerts", &text, color);
             ui.add_space(8.0);
-            ui.label(RichText::new("Last 24 hours").color(MUTED).size(12.5));
+            ui.label(RichText::new("Last 24 hours").color(muted()).size(12.5));
             match day {
                 Some(day) if day.recorded_s > 0.0 || day.dropouts > 0 => {
                     let lost = match day.dropouts {
                         0 => "None".to_owned(),
                         count => format!("{count}, {} in all", duration(day.lost_s)),
                     };
-                    fact(ui, "Dropouts", &lost, TEXT);
-                    fact(ui, "Data", &gb(day.gb), TEXT);
-                    fact(ui, "Recorded", &duration(day.recorded_s), MUTED);
+                    fact(ui, "Dropouts", &lost, crate::look::text());
+                    fact(ui, "Data", &gb(day.gb), crate::look::text());
+                    fact(ui, "Recorded", &duration(day.recorded_s), muted());
                 }
                 Some(_) => note(ui, "Nothing recorded."),
                 None => note(ui, "—"),

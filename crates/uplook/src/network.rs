@@ -9,8 +9,8 @@ use crate::device_prefs::{
 use crate::devices::{band, first, kind, maker, name};
 use crate::events::{alerts, local, row as event_row};
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, card, chip, duration,
-    fact, outlined_button, primary_button, status_text, text_button, time_since,
+    amber, card, chip, critical, duration, fact, good, muted, outline, outlined_button,
+    primary_button, status_text, surface, surface_alt, text, text_button, time_since,
 };
 use crate::overview::{DOWNLOAD, UPLOAD};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
@@ -114,7 +114,7 @@ fn device_alert_warning(ui: &mut egui::Ui, recording_off: bool, notifications_of
         }
     };
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(missing).color(AMBER).size(11.5));
+        ui.label(RichText::new(missing).color(amber()).size(11.5));
         ui.link(RichText::new("Open Settings").size(11.5)).clicked()
     })
     .inner
@@ -188,14 +188,14 @@ fn bytes(count: f64) -> String {
 
 fn signal(client: &Value) -> Option<(String, Color32)> {
     if client["iface"] == "ETH" {
-        return Some(("wired".into(), GOOD));
+        return Some(("wired".into(), good()));
     }
     let dbm = number(&client["signalStrength"]).filter(|dbm| *dbm != 0.0)?;
     let (word, color) = match dbm {
-        _ if dbm > -55.0 => ("excellent", GOOD),
-        _ if dbm > -67.0 => ("good", GOOD),
-        _ if dbm > -75.0 => ("fair", AMBER),
-        _ => ("weak", CRITICAL),
+        _ if dbm > -55.0 => ("excellent", good()),
+        _ if dbm > -67.0 => ("good", good()),
+        _ if dbm > -75.0 => ("fair", amber()),
+        _ => ("weak", critical()),
     };
     Some((format!("{word}, {dbm:.0} dBm"), color))
 }
@@ -580,7 +580,7 @@ impl Network {
                             "Your Starlink router is passing traffic straight through to another \
                              router, so connected devices and Wi-Fi stats cannot be listed here.",
                         )
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                     );
                     ui.add_space(4.0);
@@ -588,7 +588,7 @@ impl Network {
                         RichText::new(
                             "Manage devices and Wi-Fi settings on your own router instead.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                     );
                 });
@@ -596,13 +596,13 @@ impl Network {
             return open_router_settings;
         }
         if let Some(problem) = &router.problem {
-            ui.label(RichText::new(problem).color(CRITICAL));
+            ui.label(RichText::new(problem).color(critical()));
         }
         let Some(read_ms) = router.read_ms else {
             if router.problem.is_none() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Asking your router").color(MUTED));
+                    ui.label(RichText::new("Asking your router").color(muted()));
                 });
             }
             return open_router_settings;
@@ -705,7 +705,7 @@ impl Network {
             // Write feedback / offline notice
             if self.in_flight.is_some() {
                 egui::Frame::new()
-                    .fill(SURFACE_ALT)
+                    .fill(surface_alt())
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
@@ -720,12 +720,12 @@ impl Network {
                             } else {
                                 "Saving to your router and confirming…"
                             };
-                            ui.label(RichText::new(label).color(TEXT).size(12.5));
+                            ui.label(RichText::new(label).color(text()).size(12.5));
                         });
                     });
                 ui.add_space(8.0);
             } else if let Some(banner) = &self.write_banner {
-                let color = if banner.is_warning { AMBER } else { GOOD };
+                let color = if banner.is_warning { amber() } else { good() };
                 let mut dismiss = false;
                 egui::Frame::new()
                     .fill(color.gamma_multiply(0.12))
@@ -758,14 +758,14 @@ impl Network {
             if self.prefs.is_unreadable() {
                 status_text(
                     ui,
-                    AMBER,
+                    amber(),
                     "Uplook can't read your saved device choices, so nothing can be paused.",
                 );
                 ui.label(
                     RichText::new(
                         "Start over keeps the damaged file and clears your choices. Then check that this computer is marked below, and redo any joined devices.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
                 );
                 ui.add_space(4.0);
@@ -804,7 +804,7 @@ impl Network {
 
             if !nctx.dish_reachable && !nctx.login_expired {
                 egui::Frame::new()
-                    .fill(AMBER.gamma_multiply(0.12))
+                    .fill(amber().gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
@@ -813,7 +813,7 @@ impl Network {
                             RichText::new(
                                 "Can't pause or rename devices right now — your dish isn't reachable. Nothing is saved to send later.",
                             )
-                            .color(TEXT)
+                            .color(text())
                             .size(12.5),
                         );
                     });
@@ -863,7 +863,7 @@ impl Network {
 
             if !live_devices.is_empty() && host_unknown {
                 egui::Frame::new()
-                    .fill(AMBER.gamma_multiply(0.12))
+                    .fill(amber().gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -873,14 +873,14 @@ impl Network {
                                 "Pick which device is {HOST_THIS_LOWER} to enable pausing"
                             ))
                             .strong()
-                            .color(AMBER)
+                            .color(amber())
                             .size(13.0),
                         );
                         ui.label(
                             RichText::new(format!(
                                 "Uplook never pauses the computer it runs on. A Mac can use a private WiFi address that differs between dishes, so pick your computer below using the \"{HOST_SHORT_LABEL}\" button."
                             ))
-                            .color(TEXT)
+                            .color(text())
                             .size(12.0),
                         );
                     });
@@ -901,7 +901,7 @@ impl Network {
                         "Read {}. Speeds are 15-second averages. {source_note}",
                         time_since(read_ms)
                     );
-                    ui.label(RichText::new(read).color(MUTED).size(12.5));
+                    ui.label(RichText::new(read).color(muted()).size(12.5));
                     ui.add_space(6.0);
                     let mut notify_new = dish_notify.notify_new_devices;
                     if ui
@@ -914,7 +914,7 @@ impl Network {
                         RichText::new(
                             "Alerts can be up to 5 minutes late and need background recording. A phone that changes its private address can look new — open it to join it to an existing device.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                     );
                     self.open_settings |= device_alert_warning(ui, recording_off, alerts_blocked);
@@ -925,11 +925,11 @@ impl Network {
                             "Your router lists no devices, only {others} of its own mesh entries. \
                          That is right if nothing is using this Starlink's WiFi or cable now."
                         );
-                        ui.label(RichText::new(text).color(AMBER));
+                        ui.label(RichText::new(text).color(amber()));
                         if !router.clients_diag.is_empty() {
                             ui.add_space(6.0);
                             egui::CollapsingHeader::new(
-                                RichText::new("Details").color(MUTED).size(11.5),
+                                RichText::new("Details").color(muted()).size(11.5),
                             )
                             .id_salt("network_clients_diag")
                             .default_open(false)
@@ -937,7 +937,7 @@ impl Network {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&router.clients_diag)
-                                            .color(MUTED)
+                                            .color(muted())
                                             .monospace()
                                             .size(11.5),
                                     )
@@ -1120,8 +1120,8 @@ impl Network {
             let modal = egui::Modal::new(egui::Id::unique("confirm_pause_device"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1131,7 +1131,7 @@ impl Network {
                         RichText::new(format!("Pause {}?", pending.display_name))
                             .size(18.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(8.0);
                     ui.label(
@@ -1139,14 +1139,14 @@ impl Network {
                             "This stops {} from accessing the internet through this Starlink until you unpause it.",
                             pending.display_name
                         ))
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                     );
                     if let Some(shared) = &pending.shared_name_with_host {
                         ui.add_space(10.0);
                         egui::Frame::new()
-                            .fill(AMBER.gamma_multiply(0.14))
-                            .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                            .fill(amber().gamma_multiply(0.14))
+                            .stroke(Stroke::new(1.0, amber().gamma_multiply(0.5)))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
@@ -1155,7 +1155,7 @@ impl Network {
                                         "Another device on this network shares the name \"{shared}\", and it may be {HOST_THIS_LOWER}. Check that {} is the right device before pausing.",
                                         pending.display_name
                                     ))
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(12.0),
                                 );
                             });
@@ -1175,9 +1175,9 @@ impl Network {
                                         RichText::new(pause_label)
                                             .size(12.5)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 )
@@ -1218,8 +1218,8 @@ impl Network {
             let modal = egui::Modal::new(egui::Id::unique("confirm_empty_configs"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1229,16 +1229,16 @@ impl Network {
                         RichText::new("No saved device settings")
                             .size(18.0)
                             .strong()
-                            .color(AMBER),
+                            .color(amber()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&ec.message).color(TEXT).size(13.0));
+                    ui.label(RichText::new(&ec.message).color(text()).size(13.0));
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
                             "Your router returned an empty saved-settings list. If you say no, Uplook will remember that for this router and won't ask again unless it starts returning saved settings.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.0),
                     );
                     ui.add_space(16.0);
@@ -1251,9 +1251,9 @@ impl Network {
                                         RichText::new("No, nothing customized")
                                             .size(12.5)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 )
@@ -1303,8 +1303,8 @@ impl Network {
             let modal = egui::Modal::new(egui::Id::unique("confirm_missing_configs"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1322,10 +1322,10 @@ impl Network {
                         RichText::new(title)
                             .size(18.0)
                             .strong()
-                            .color(AMBER),
+                            .color(amber()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&mc.message).color(TEXT).size(13.0));
+                    ui.label(RichText::new(&mc.message).color(text()).size(13.0));
                     ui.add_space(8.0);
                     let advice = if damaged {
                         "Check that your device names and schedules look right in the Starlink app first. If you continue, Uplook starts a new list and keeps the damaged one."
@@ -1334,7 +1334,7 @@ impl Network {
                     } else {
                         "If you removed those devices elsewhere, it is safe to continue. Otherwise cancel and refresh Network first."
                     };
-                    ui.label(RichText::new(advice).color(MUTED).size(12.0));
+                    ui.label(RichText::new(advice).color(muted()).size(12.0));
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1345,9 +1345,9 @@ impl Network {
                                         RichText::new("Save anyway")
                                             .size(12.5)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 )
@@ -1438,7 +1438,7 @@ impl Network {
                     "",
                 ][at]
             };
-            ui.label(RichText::new(title).color(MUTED).size(11.5).strong());
+            ui.label(RichText::new(title).color(muted()).size(11.5).strong());
         });
         for client in devices {
             let ck = key(client);
@@ -1478,12 +1478,12 @@ impl Network {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             words(ui, shown_name.into(), Color32::WHITE);
                             if paused {
-                                chip(ui, AMBER, "Paused");
+                                chip(ui, amber(), "Paused");
                             } else if is_host {
-                                chip(ui, GOOD, HOST_SHORT_LABEL);
+                                chip(ui, good(), HOST_SHORT_LABEL);
                             }
                             if is_new {
-                                chip(ui, AMBER, "New");
+                                chip(ui, amber(), "New");
                             }
                         });
                         let sub = if has_joined {
@@ -1491,7 +1491,7 @@ impl Network {
                         } else {
                             about(client)
                         };
-                        words(ui, sub, MUTED);
+                        words(ui, sub, muted());
                         if is_new && let Some(id_val) = cid {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1500,10 +1500,10 @@ impl Network {
                                         egui::Button::new(
                                             RichText::new("I know this device")
                                                 .size(11.0)
-                                                .color(TEXT),
+                                                .color(text()),
                                         )
-                                        .fill(SURFACE_ALT)
-                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .fill(surface_alt())
+                                        .stroke(Stroke::new(1.0, outline()))
                                         .corner_radius(CornerRadius::same(99)),
                                     )
                                     .clicked()
@@ -1514,10 +1514,10 @@ impl Network {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Rename").size(11.0).color(TEXT),
+                                            RichText::new("Rename").size(11.0).color(text()),
                                         )
                                         .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .stroke(Stroke::new(1.0, outline()))
                                         .corner_radius(CornerRadius::same(99)),
                                     )
                                     .clicked()
@@ -1532,7 +1532,7 @@ impl Network {
                         words(
                             ui,
                             band(client["iface"].as_str().unwrap_or("")).into(),
-                            TEXT,
+                            text(),
                         );
                         if client["iface"] != "ETH"
                             && let Some((signal, color)) = signal(client)
@@ -1540,9 +1540,9 @@ impl Network {
                             words(ui, signal, color);
                         }
                     }
-                    2 => words(ui, format!("{down:.1}"), DOWNLOAD.color),
-                    3 => words(ui, format!("{up:.1}"), UPLOAD.color),
-                    4 => words(ui, month_bytes.map_or("—".into(), bytes), TEXT),
+                    2 => words(ui, format!("{down:.1}"), (DOWNLOAD.color)()),
+                    3 => words(ui, format!("{up:.1}"), (UPLOAD.color)()),
+                    4 => words(ui, month_bytes.map_or("—".into(), bytes), text()),
                     _ => {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if paused {
@@ -1552,9 +1552,9 @@ impl Network {
                                         RichText::new("Unpause")
                                             .size(11.5)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 );
@@ -1569,10 +1569,10 @@ impl Network {
                                             egui::Button::new(
                                                 RichText::new(HOST_CLEAR_LABEL)
                                                     .size(11.0)
-                                                    .color(MUTED),
+                                                    .color(muted()),
                                             )
                                             .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::new(1.0, OUTLINE))
+                                            .stroke(Stroke::new(1.0, outline()))
                                             .corner_radius(CornerRadius::same(99)),
                                         )
                                         .clicked()
@@ -1581,16 +1581,18 @@ impl Network {
                                         action_clicked = true;
                                     }
                                 } else {
-                                    ui.label(RichText::new("Protected").color(MUTED).size(11.0));
+                                    ui.label(RichText::new("Protected").color(muted()).size(11.0));
                                 }
                             } else if host_unknown {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(HOST_SHORT_LABEL).size(11.0).color(TEXT),
+                                            RichText::new(HOST_SHORT_LABEL)
+                                                .size(11.0)
+                                                .color(text()),
                                         )
-                                        .fill(SURFACE_ALT)
-                                        .stroke(Stroke::new(1.0, OUTLINE))
+                                        .fill(surface_alt())
+                                        .stroke(Stroke::new(1.0, outline()))
                                         .corner_radius(CornerRadius::same(99)),
                                     )
                                     .on_hover_text(
@@ -1605,10 +1607,10 @@ impl Network {
                                 let resp = ui.add_enabled(
                                     can_write && client["clientId"].as_u64().is_some(),
                                     egui::Button::new(
-                                        RichText::new("Pause").size(11.5).color(TEXT),
+                                        RichText::new("Pause").size(11.5).color(text()),
                                     )
                                     .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0, OUTLINE))
+                                    .stroke(Stroke::new(1.0, outline()))
                                     .corner_radius(CornerRadius::same(99)),
                                 );
                                 if resp.clicked()
@@ -1645,7 +1647,7 @@ impl Network {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, shown_name));
             if response.has_focus() {
-                let edge = Stroke::new(1.5, DOWN);
+                let edge = Stroke::new(1.5, crate::look::down());
                 ui.painter()
                     .rect_stroke(shown, 10, edge, egui::StrokeKind::Inside);
             }
@@ -1656,7 +1658,7 @@ impl Network {
         ui.add_space(6.0);
         ui.label(
             RichText::new(router.counted_since())
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
         );
     }
@@ -1674,9 +1676,9 @@ fn cells(
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     if paused {
         ui.painter()
-            .rect_filled(row, 10.0, AMBER.gamma_multiply(0.11));
+            .rect_filled(row, 10.0, amber().gamma_multiply(0.11));
     } else if highlighted {
-        ui.painter().rect_filled(row, 10.0, SURFACE_ALT);
+        ui.painter().rect_filled(row, 10.0, surface_alt());
     }
     let edge = |share: f32| row.left() + row.width() * share;
     for (at, pair) in COLUMNS.windows(2).enumerate() {
@@ -1692,7 +1694,7 @@ fn cells(
     ui.painter().hline(
         row.x_range(),
         row.bottom() + 1.0,
-        Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+        Stroke::new(1.0, outline().gamma_multiply(0.35)),
     );
     row
 }
@@ -1700,7 +1702,7 @@ fn cells(
 fn about_router(ui: &mut egui::Ui, router: &Router) {
     let status = &router.status;
     if !status.is_object() {
-        ui.label(RichText::new("Your router has not reported its status yet.").color(MUTED));
+        ui.label(RichText::new("Your router has not reported its status yet.").color(muted()));
         return;
     }
     // Warnings & alerts stay directly visible on the page.
@@ -1715,9 +1717,9 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
         };
         let allowed = number(&heat["dutyCycle"]).unwrap_or(100.0);
         let (text, color) = if allowed < 100.0 {
-            (format!("{temp:.0} °C, slowed to {allowed:.0}%"), CRITICAL)
+            (format!("{temp:.0} °C, slowed to {allowed:.0}%"), critical())
         } else {
-            (format!("{temp:.0} °C"), TEXT)
+            (format!("{temp:.0} °C"), text())
         };
         let band_name = band(radio["band"].as_str().unwrap_or(""));
         radios.push((format!("{band_name} radio"), text, color));
@@ -1729,7 +1731,7 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
     if let Some(why) = &router.radios_problem {
         ui.add_space(4.0);
         let text = "Radio temperatures are not available through your account.";
-        ui.label(RichText::new(text).color(MUTED).size(12.0))
+        ui.label(RichText::new(text).color(muted()).size(12.0))
             .on_hover_text(format!("The router refused: {why}"));
     }
 
@@ -1737,17 +1739,21 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
     let info = &status["deviceInfo"];
     let owned = |value: &Value| value.as_str().unwrap_or("—").to_owned();
     let mut facts = vec![
-        ("Hardware".to_owned(), owned(&info["hardwareVersion"]), TEXT),
-        ("Firmware".into(), owned(&info["softwareVersion"]), TEXT),
-        ("Country".into(), owned(&info["countryCode"]), TEXT),
+        (
+            "Hardware".to_owned(),
+            owned(&info["hardwareVersion"]),
+            text(),
+        ),
+        ("Firmware".into(), owned(&info["softwareVersion"]), text()),
+        ("Country".into(), owned(&info["countryCode"]), text()),
     ];
     if let Some(up) = number(&status["deviceState"]["uptimeS"]) {
-        facts.push(("Uptime".into(), duration(up), TEXT));
+        facts.push(("Uptime".into(), duration(up), text()));
     }
     if let Some(ms) = number(&status["popPingLatencyMs"]).filter(|ms| *ms > 0.0) {
-        facts.push(("Latency to Starlink".into(), format!("{ms:.0} ms"), TEXT));
+        facts.push(("Latency to Starlink".into(), format!("{ms:.0} ms"), text()));
         let lost = number(&status["popPingDropRate5m"]).unwrap_or(0.0) * 100.0;
-        let color = if lost < 1.0 { GOOD } else { AMBER };
+        let color = if lost < 1.0 { good() } else { amber() };
         facts.push((
             "Pings lost, last 5 min".into(),
             format!("{lost:.1}%"),
@@ -1755,7 +1761,7 @@ fn about_router(ui: &mut egui::Ui, router: &Router) {
         ));
     }
     ui.add_space(8.0);
-    egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+    egui::CollapsingHeader::new(RichText::new("Details").color(muted()).size(12.5))
         .id_salt("router_details")
         .default_open(false)
         .show(ui, |ui| {
@@ -1803,7 +1809,7 @@ fn away(ui: &mut egui::Ui, router: &Router, joined: &[(String, String)]) {
                 ui,
                 label,
                 &format!("{} this month, last seen {seen}", bytes(used)),
-                TEXT,
+                text(),
             );
         }
     });
@@ -1826,7 +1832,7 @@ fn joined_card(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{from_label}  →  {to_label}"))
-                        .color(TEXT)
+                        .color(text())
                         .size(12.5),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1870,14 +1876,14 @@ fn nodes(ui: &mut egui::Ui, router: &Router) {
                 .filter(|c| c["upstreamMacAddress"] == node["macAddress"])
                 .count();
             let noun = if served == 1 { "device" } else { "devices" };
-            fact(ui, label, &format!("Connected, {served} {noun}"), GOOD);
+            fact(ui, label, &format!("Connected, {served} {noun}"), good());
         }
         for (id, _) in gone {
             fact(
                 ui,
                 router.node_called(id).unwrap_or("Mesh node"),
                 "Not connected",
-                MUTED,
+                muted(),
             );
         }
     });
@@ -1885,11 +1891,11 @@ fn nodes(ui: &mut egui::Ui, router: &Router) {
 
 fn log(ui: &mut egui::Ui, router: &Router) {
     let Some(events) = &router.events else {
-        ui.label(RichText::new("Your router's log has not been read yet.").color(MUTED));
+        ui.label(RichText::new("Your router's log has not been read yet.").color(muted()));
         return;
     };
     if events.is_empty() {
-        ui.label(RichText::new("Your router has nothing in its log.").color(MUTED));
+        ui.label(RichText::new("Your router has nothing in its log.").color(muted()));
         return;
     }
     let mut newest_first: Vec<_> = events.iter().collect();
@@ -1900,7 +1906,7 @@ fn log(ui: &mut egui::Ui, router: &Router) {
             ui.painter().hline(
                 rect.x_range(),
                 rect.top(),
-                Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+                Stroke::new(1.0, outline().gamma_multiply(0.35)),
             );
             ui.add_space(6.0);
         }
@@ -1940,19 +1946,19 @@ impl Network {
         card(ui, name(client), |ui| {
             let idle = number(&client["noDataIdleS"]).unwrap_or(0.0);
             let (color, state) = if paused {
-                (AMBER, "Paused".to_owned())
+                (amber(), "Paused".to_owned())
             } else if idle < IDLE_AFTER_S {
-                (GOOD, "Active".into())
+                (good(), "Active".into())
             } else {
-                (MUTED, format!("Idle for {}", duration(idle)))
+                (muted(), format!("Idle for {}", duration(idle)))
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 status_text(ui, color, &state);
                 if is_host {
-                    chip(ui, GOOD, HOST_LONG_LABEL);
+                    chip(ui, good(), HOST_LONG_LABEL);
                 }
-                ui.label(RichText::new(about(client)).color(MUTED));
+                ui.label(RichText::new(about(client)).color(muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if paused {
                         if ui
@@ -1962,9 +1968,9 @@ impl Network {
                                     RichText::new("Unpause")
                                         .size(12.5)
                                         .strong()
-                                        .color(Color32::from_rgb(20, 20, 22)),
+                                        .color(crate::look::on_amber()),
                                 )
-                                .fill(AMBER)
+                                .fill(amber())
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(99)),
                             )
@@ -1975,7 +1981,7 @@ impl Network {
                     } else if is_host {
                         ui.label(
                             RichText::new(format!("Cannot pause {HOST_THIS_LOWER}"))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                         );
                     } else if host_unknown {
@@ -1985,10 +1991,12 @@ impl Network {
                     } else if ui
                         .add_enabled(
                             can_write && client["clientId"].as_u64().is_some(),
-                            egui::Button::new(RichText::new("Pause device").size(12.5).color(TEXT))
-                                .fill(SURFACE_ALT)
-                                .stroke(Stroke::new(1.0, OUTLINE))
-                                .corner_radius(CornerRadius::same(99)),
+                            egui::Button::new(
+                                RichText::new("Pause device").size(12.5).color(text()),
+                            )
+                            .fill(surface_alt())
+                            .stroke(Stroke::new(1.0, outline()))
+                            .corner_radius(CornerRadius::same(99)),
                         )
                         .clicked()
                         && let Some(cid) = client["clientId"].as_u64()
@@ -2026,7 +2034,7 @@ impl Network {
             let name_len = self.rename_draft.trim().chars().count();
             let name_too_long = name_len > MAX_DEVICE_NAME_CHARS;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Name").color(MUTED).size(12.5));
+                ui.label(RichText::new("Name").color(muted()).size(12.5));
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.rename_draft)
                         .desired_width(220.0)
@@ -2044,9 +2052,9 @@ impl Network {
                             RichText::new("Save name")
                                 .size(12.0)
                                 .strong()
-                                .color(crate::look::ON_PRIMARY),
+                                .color(crate::look::on_primary()),
                         )
-                        .fill(crate::look::PRIMARY)
+                        .fill(crate::look::primary())
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(99)),
                     )
@@ -2057,7 +2065,7 @@ impl Network {
                 if name_too_long {
                     ui.label(
                         RichText::new(format!("Max {MAX_DEVICE_NAME_CHARS} characters"))
-                            .color(CRITICAL)
+                            .color(critical())
                             .size(11.5),
                     );
                 }
@@ -2069,12 +2077,12 @@ impl Network {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
                     RichText::new("Device alerts")
-                        .color(TEXT)
+                        .color(text())
                         .strong()
                         .size(13.0),
                 );
                 if is_new && let Some(id_val) = cid {
-                    chip(ui, AMBER, "New");
+                    chip(ui, amber(), "New");
                     if outlined_button(ui, "I know this device").clicked() {
                         *pending_ack_new = Some(id_val);
                     }
@@ -2085,7 +2093,7 @@ impl Network {
                     RichText::new(format!(
                         "Uplook never sends join or leave alerts for {HOST_THIS_LOWER}."
                     ))
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
                 );
             } else if let Some(id_val) = cid {
@@ -2100,7 +2108,7 @@ impl Network {
                     RichText::new(
                         "Alerts can be up to 5 minutes late and need background recording. Identified by the router's device ID — a phone that changes its private address can look new; use Join duplicate record below to combine them.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
                 );
                 self.open_settings |= device_alert_warning(ui, recording_off, alerts_blocked);
@@ -2109,7 +2117,7 @@ impl Network {
                     RichText::new(
                         "Join/leave alerts aren't available because the router didn't report a device ID for this device.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
                 );
             }
@@ -2147,33 +2155,57 @@ impl Network {
             add(
                 "Name it reports",
                 text("name").filter(|n| n != name(client)),
-                TEXT,
+                crate::look::text(),
             );
-            add("Connected through", through, TEXT);
+            add("Connected through", through, crate::look::text());
             add(
                 "Connection",
                 Some(band(client["iface"].as_str().unwrap_or("")).into()),
-                TEXT,
+                crate::look::text(),
             );
             if client["iface"] != "ETH"
                 && let Some((signal, color)) = signal(client)
             {
                 add("Signal", Some(signal), color);
             }
-            add("Signal above noise", measured("snr", "dB"), TEXT);
-            add("Channel width", measured("channelWidth", "MHz"), TEXT);
-            add("Link speed, receiving", rate("rxStats"), TEXT);
-            add("Link speed, sending", rate("txStats"), TEXT);
-            add("IP address", text("ipAddress"), TEXT);
-            add("Hardware address", text("macAddress"), TEXT);
-            add("Connected for", connected.map(duration), TEXT);
-            add("Used since it connected", since_connected(), TEXT);
-            add("Used this month", month_total.map(bytes), TEXT);
+            add(
+                "Signal above noise",
+                measured("snr", "dB"),
+                crate::look::text(),
+            );
+            add(
+                "Channel width",
+                measured("channelWidth", "MHz"),
+                crate::look::text(),
+            );
+            add(
+                "Link speed, receiving",
+                rate("rxStats"),
+                crate::look::text(),
+            );
+            add("Link speed, sending", rate("txStats"), crate::look::text());
+            add("IP address", text("ipAddress"), crate::look::text());
+            add("Hardware address", text("macAddress"), crate::look::text());
+            add(
+                "Connected for",
+                connected.map(duration),
+                crate::look::text(),
+            );
+            add(
+                "Used since it connected",
+                since_connected(),
+                crate::look::text(),
+            );
+            add(
+                "Used this month",
+                month_total.map(bytes),
+                crate::look::text(),
+            );
             in_columns(ui, &facts);
             ui.add_space(4.0);
             ui.label(
                 RichText::new(router.counted_since())
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
             );
 
@@ -2192,7 +2224,7 @@ impl Network {
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("Join duplicate record")
-                        .color(TEXT)
+                        .color(crate::look::text())
                         .strong()
                         .size(13.0),
                 );
@@ -2227,7 +2259,7 @@ impl Network {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("Joined with {}", router.label_for_key(from_k)))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                         );
                         if outlined_button(ui, "Undo join").clicked() {

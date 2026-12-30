@@ -5,9 +5,9 @@ use crate::app::Shown;
 use crate::charts::{Chart, GAP_MS, Range, Reduce};
 use crate::events::local;
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, Metric, SURFACE, SURFACE_ALT, TEXT, UP, card_header, dot,
-    duration, kpi_box, m3_slider, outlined_button, refresh_button, sample_data_note,
-    signal_quality_label, status_text, text_button, tile, time_since,
+    Metric, amber, card_header, critical, dot, down, duration, good, kpi_box, m3_slider, muted,
+    outlined_button, refresh_button, sample_data_note, signal_quality_label, status_text, surface,
+    surface_alt, text, text_button, tile, time_since, up,
 };
 use crate::plan::gb;
 use crate::sky::Sky;
@@ -25,42 +25,42 @@ pub const DOWNLOAD: Metric = Metric {
     name: "Download",
     unit: "Mbps",
     digits: 1,
-    color: DOWN,
+    color: down,
     of: |s| Some(s.downlink_bps / 1e6),
 };
 pub const UPLOAD: Metric = Metric {
     name: "Upload",
     unit: "Mbps",
     digits: 1,
-    color: UP,
+    color: up,
     of: |s| Some(s.uplink_bps / 1e6),
 };
 const LATENCY: Metric = Metric {
     name: "Latency",
     unit: "ms",
     digits: 0,
-    color: DOWN,
+    color: down,
     of: |s| s.latency_ms,
 };
 const POWER: Metric = Metric {
     name: "Power",
     unit: "W",
     digits: 0,
-    color: AMBER,
+    color: amber,
     of: |s| Some(s.power_w),
 };
 const PINGS: Metric = Metric {
     name: "Ping replies",
     unit: "%",
     digits: 1,
-    color: GOOD,
+    color: good,
     of: |s| Some((1.0 - s.drop_rate) * 100.0).filter(|percent| percent.is_finite()),
 };
 const OBSTRUCTED: Metric = Metric {
     name: "Obstructed",
     unit: "%",
     digits: 2,
-    color: CRITICAL,
+    color: critical,
     of: |_| None,
 };
 const PING_WINDOW_MS: f64 = 60_000.0;
@@ -371,13 +371,13 @@ impl Overview {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     for (label, color) in [
                         ("Clear", Color32::from_rgb(232, 234, 237)),
-                        ("Partial", AMBER),
-                        ("Blocked", CRITICAL),
+                        ("Partial", amber()),
+                        ("Blocked", critical()),
                     ] {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             dot(ui, color);
-                            ui.label(RichText::new(label).color(MUTED).size(11.5));
+                            ui.label(RichText::new(label).color(muted()).size(11.5));
                         });
                     }
                     if can_reset && text_button(ui, "Reset view").clicked() {
@@ -399,7 +399,7 @@ impl Overview {
                             ui.centered_and_justified(|ui| {
                                 ui.label(
                                     RichText::new("No sky map received yet.")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(12.5),
                                 );
                             });
@@ -409,7 +409,7 @@ impl Overview {
                                     sky.show(ui, map_to_show, &shown.status);
                                 }
                                 Err(error) => {
-                                    ui.label(RichText::new(error.as_str()).color(CRITICAL));
+                                    ui.label(RichText::new(error.as_str()).color(critical()));
                                 }
                             }
                         }
@@ -422,7 +422,7 @@ impl Overview {
                     } else {
                         "Drag to orbit  ·  Scroll to zoom".into()
                     };
-                    ui.label(RichText::new(foot).color(MUTED).size(11.5));
+                    ui.label(RichText::new(foot).color(muted()).size(11.5));
                 },
             );
         });
@@ -445,7 +445,7 @@ impl Overview {
         let mut stop = shown.unwrap_or(live);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(RichText::new("Sky history").color(MUTED).size(12.0))
+            ui.label(RichText::new("Sky history").color(muted()).size(12.0))
                 .on_hover_text("Scrub through hourly sky maps saved by the background recorder");
             let slider_w = (ui.available_width() - 120.0).max(80.0);
             m3_slider(ui, &mut stop, live, slider_w)
@@ -453,10 +453,10 @@ impl Overview {
             match skies.get(stop) {
                 Some(sky) => {
                     let at = local(sky.taken_ms).format("%b %-d, %H:%M");
-                    ui.label(RichText::new(at.to_string()).color(AMBER).size(12.0));
+                    ui.label(RichText::new(at.to_string()).color(amber()).size(12.0));
                 }
                 None => {
-                    ui.label(RichText::new("Live").color(GOOD).size(12.0));
+                    ui.label(RichText::new("Live").color(good()).size(12.0));
                 }
             }
         });
@@ -473,8 +473,8 @@ impl Overview {
             ui.set_width(700.0);
             let mut closed = false;
             ui.horizontal(|ui| {
-                dot(ui, metric.color);
-                ui.label(RichText::new(metric.name).size(18.0).strong().color(TEXT));
+                dot(ui, (metric.color)());
+                ui.label(RichText::new(metric.name).size(18.0).strong().color(text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     closed = outlined_button(ui, "Close").clicked();
                 });
@@ -516,10 +516,10 @@ impl Overview {
                 let middle = values[values.len() / 2];
                 ui.columns(4, |columns| {
                     let stats = [
-                        ("Lowest", *lowest, TEXT),
-                        ("Average", mean, metric.color),
-                        ("Typical", middle, TEXT),
-                        ("Highest", *highest, Color32::WHITE),
+                        ("Lowest", *lowest, text()),
+                        ("Average", mean, (metric.color)()),
+                        ("Typical", middle, text()),
+                        ("Highest", *highest, text()),
                     ];
                     for (col, (label, val, color)) in columns.iter_mut().zip(stats) {
                         kpi_box(col, label, &format!("{val:.1} {}", metric.unit), color);
@@ -540,13 +540,13 @@ fn status_strip(
 ) -> HomeAction {
     const LIVE_WITHIN_MS: f64 = 20_000.0;
     let (sig_word, sig_color) = if stale {
-        ("Unavailable", MUTED)
+        ("Unavailable", muted())
     } else {
         signal_quality_label(info.signal_quality)
     };
 
     egui::Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
@@ -563,47 +563,47 @@ fn status_strip(
                         .map_or("No readings received yet".to_owned(), |at| {
                             format!("Last readings {}", time_since(at))
                         });
-                    status_text(ui, MUTED, &age);
+                    status_text(ui, muted(), &age);
                 } else if info.internet_unreachable {
                     let age = info
                         .loaded_ms
                         .map_or("Waiting for Starlink".to_owned(), |at| {
                             format!("Last readings {}", time_since(at))
                         });
-                    status_text(ui, AMBER, &age);
+                    status_text(ui, amber(), &age);
                 } else if live {
-                    status_text(ui, GOOD, "Live").on_hover_text(
+                    status_text(ui, good(), "Live").on_hover_text(
                         "Read from your dish every five seconds while this window shows",
                     );
                 } else if let Some(at) = info.loaded_ms {
-                    status_text(ui, AMBER, &format!("Read {}", time_since(at)));
+                    status_text(ui, amber(), &format!("Read {}", time_since(at)));
                 } else {
-                    status_text(ui, MUTED, "Connecting…");
+                    status_text(ui, muted(), "Connecting…");
                 }
 
                 // Never present last uptime as current when offline, quiet, or expired.
                 if !stale && let Some(up) = info.uptime_s.filter(|&u| u > 0.0) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Uptime").color(MUTED).size(12.5));
-                        ui.label(RichText::new(duration(up)).color(TEXT).size(12.5));
+                        ui.label(RichText::new("Uptime").color(muted()).size(12.5));
+                        ui.label(RichText::new(duration(up)).color(text()).size(12.5));
                     });
                 }
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("Signal:").color(MUTED).size(12.5));
+                    ui.label(RichText::new("Signal:").color(muted()).size(12.5));
                     ui.label(RichText::new(sig_word).color(sig_color).size(12.5));
                 });
 
                 if !stale && let Some(raw) = info.signal_quality {
-                    egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(11.5))
+                    egui::CollapsingHeader::new(RichText::new("Details").color(muted()).size(11.5))
                         .id_salt("home_status_details")
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("Signal quality score: {raw:.2}"))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                             );
                         });
@@ -629,7 +629,7 @@ fn status_strip(
                 && !info.login_expired
             {
                 ui.add_space(4.0);
-                let resp = ui.label(RichText::new(err).color(AMBER).size(12.0));
+                let resp = ui.label(RichText::new(err).color(amber()).size(12.0));
                 if let Some(detail) = info.account_error_detail {
                     resp.on_hover_text(detail);
                 }
@@ -648,7 +648,7 @@ fn expired_login_banner(
         format!("Showing last readings from {}.", time_since(at))
     });
     egui::Frame::new()
-        .fill(AMBER.gamma_multiply(0.12))
+        .fill(amber().gamma_multiply(0.12))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -656,14 +656,14 @@ fn expired_login_banner(
             ui.label(
                 RichText::new("Your Starlink login expired")
                     .strong()
-                    .color(AMBER)
+                    .color(amber())
                     .size(13.0),
             );
             ui.label(
                 RichText::new(format!(
                     "Background recording has stopped. {last} Use Sign in again in the top bar to resume live readings and history."
                 ))
-                .color(TEXT)
+                .color(text())
                 .size(12.5),
             );
         });
@@ -675,17 +675,17 @@ fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
         format!("Last readings {}.", time_since(at))
     });
     egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                dot(ui, AMBER);
+                dot(ui, amber());
                 ui.label(
                     RichText::new("Off or not reporting")
                         .strong()
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                 );
             });
@@ -694,7 +694,7 @@ fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
                 RichText::new(format!(
                     "This dish has not reported to Starlink in over an hour, which is normal if it is switched off. Uplook will not send repeated offline alerts for it. {last}"
                 ))
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
             );
         });
@@ -702,17 +702,17 @@ fn quiet_dish_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
 
 fn dish_restarting_banner(ui: &mut egui::Ui, started_ms: f64) {
     egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                dot(ui, MUTED);
+                dot(ui, muted());
                 ui.label(
                     RichText::new("Restarting")
                         .strong()
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                 );
             });
@@ -722,7 +722,7 @@ fn dish_restarting_banner(ui: &mut egui::Ui, started_ms: f64) {
                     "Reboot started {}. Uplook will show when it is back online. No offline alert will be sent unless it is still offline after 10 minutes.",
                     time_since(started_ms)
                 ))
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
             );
         });
@@ -735,17 +735,17 @@ fn dish_asleep_banner(ui: &mut egui::Ui, wake_label: &str, is_stale: bool) {
         ""
     };
     egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                dot(ui, MUTED);
+                dot(ui, muted());
                 ui.label(
                     RichText::new(format!("Asleep until {wake_label}"))
                         .strong()
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                 );
             });
@@ -754,7 +754,7 @@ fn dish_asleep_banner(ui: &mut egui::Ui, wake_label: &str, is_stale: bool) {
                 RichText::new(format!(
                     "Your dish is asleep on its schedule. Internet is off until it wakes.{stale_note}"
                 ))
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
             );
         });
@@ -765,7 +765,7 @@ fn dish_offline_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
         format!("Last reading {}.", time_since(at))
     });
     egui::Frame::new()
-        .fill(CRITICAL.gamma_multiply(0.12))
+        .fill(critical().gamma_multiply(0.12))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -773,14 +773,14 @@ fn dish_offline_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
             ui.label(
                 RichText::new("Dish offline")
                     .strong()
-                    .color(CRITICAL)
+                    .color(critical())
                     .size(13.0),
             );
             ui.label(
                 RichText::new(format!(
                     "Your dish did not answer three checks in a row through Starlink. {last}"
                 ))
-                .color(TEXT)
+                .color(text())
                 .size(12.5),
             );
         });
@@ -788,7 +788,7 @@ fn dish_offline_banner(ui: &mut egui::Ui, loaded_ms: Option<f64>) {
 
 fn internet_banner(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .fill(AMBER.gamma_multiply(0.12))
+        .fill(amber().gamma_multiply(0.12))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -796,14 +796,14 @@ fn internet_banner(ui: &mut egui::Ui) {
             ui.label(
                 RichText::new("Can't reach Starlink")
                     .strong()
-                    .color(AMBER)
+                    .color(amber())
                     .size(13.0),
             );
             ui.label(
                 RichText::new(
                     "This computer cannot reach Starlink — check your internet connection. Your dish is not marked offline.",
                 )
-                .color(TEXT)
+                .color(text())
                 .size(12.5),
             );
         });
@@ -812,15 +812,15 @@ fn internet_banner(ui: &mut egui::Ui) {
 fn local_dish_banner(ui: &mut egui::Ui, info: &HomeContext<'_>) {
     let (color, title, body) = if info.account_shown {
         (
-            AMBER,
+            amber(),
             "Dish unreachable locally — showing account data",
             "Uplook could not reach the dish directly on your home network, so it switched to Starlink's cloud readings.",
         )
     } else if let Some(err) = info.local_dish_error {
-        (CRITICAL, "Dish unreachable locally", err)
+        (critical(), "Dish unreachable locally", err)
     } else {
         (
-            GOOD,
+            good(),
             "Reading your dish directly on your home network",
             "Connected in local dish mode. Uplook polls your dish every five seconds and never contacts the router.",
         )
@@ -832,7 +832,7 @@ fn local_dish_banner(ui: &mut egui::Ui, info: &HomeContext<'_>) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).strong().color(color).size(12.5));
-            ui.label(RichText::new(body).color(MUTED).size(12.0));
+            ui.label(RichText::new(body).color(muted()).size(12.0));
         });
 }
 
@@ -849,15 +849,15 @@ fn summary_card(
             .is_some_and(|r| r.contains(pos))
     });
     let frame = egui::Frame::new()
-        .fill(if hovered { SURFACE_ALT } else { SURFACE })
+        .fill(if hovered { surface_alt() } else { surface() })
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(13.5).strong().color(TEXT));
+                ui.label(RichText::new(title).size(13.5).strong().color(text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Open").color(MUTED).size(11.5));
+                    ui.label(RichText::new("Open").color(muted()).size(11.5));
                 });
             });
             ui.add_space(6.0);
@@ -875,24 +875,24 @@ fn summary_card(
 fn dish_summary_card(ui: &mut egui::Ui, status: &Value, dimmed: bool) -> bool {
     summary_card(ui, "dish", "Dish", |ui| {
         if !status.is_object() {
-            ui.label(RichText::new("—").color(MUTED).size(13.5));
+            ui.label(RichText::new("—").color(muted()).size(13.5));
             ui.label(
                 RichText::new("No readings received yet")
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
             );
             return;
         }
         let aim = alignment(status);
         let (mut color, verdict) = if !aim.is_valid {
-            (AMBER, "Calibrating")
+            (amber(), "Calibrating")
         } else if aim.is_aligned {
-            (GOOD, "Aligned")
+            (good(), "Aligned")
         } else {
-            (CRITICAL, "Needs adjustment")
+            (critical(), "Needs adjustment")
         };
         if dimmed {
-            color = MUTED.gamma_multiply(0.75);
+            color = muted().gamma_multiply(0.75);
         }
         status_text(ui, color, if dimmed { "Last reading" } else { verdict });
         let fw = status["deviceInfo"]["softwareVersion"]
@@ -902,9 +902,9 @@ fn dish_summary_card(ui: &mut egui::Ui, status: &Value, dimmed: bool) -> bool {
         ui.label(
             RichText::new(format!("Tilt {:.1}°  ·  {fw}", aim.tilt_deg))
                 .color(if dimmed {
-                    MUTED.gamma_multiply(0.7)
+                    muted().gamma_multiply(0.7)
                 } else {
-                    MUTED
+                    muted()
                 })
                 .size(11.5),
         );
@@ -914,10 +914,10 @@ fn dish_summary_card(ui: &mut egui::Ui, status: &Value, dimmed: bool) -> bool {
 fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) -> bool {
     summary_card(ui, "data", "Data this cycle", |ui| {
         if !info.signed_in && !info.login_expired {
-            ui.label(RichText::new("Sample data").color(MUTED).size(12.5));
+            ui.label(RichText::new("Sample data").color(muted()).size(12.5));
             ui.label(
                 RichText::new("Sign in to view billing cycle usage")
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
             );
             return;
@@ -930,11 +930,11 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) ->
             } else {
                 "No plan reported"
             };
-            ui.label(RichText::new(msg).color(MUTED).size(12.5));
+            ui.label(RichText::new(msg).color(muted()).size(12.5));
             if info.login_expired {
                 ui.label(
                     RichText::new("Sign in again to view billing cycle usage")
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                 );
             }
@@ -947,7 +947,7 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) ->
         else {
             ui.label(
                 RichText::new("No billing cycle yet")
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.5),
             );
             return;
@@ -962,9 +962,9 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) ->
         ui.label(
             RichText::new(format!("{} {allowance}", gb(used)))
                 .color(if dimmed {
-                    TEXT.gamma_multiply(0.5)
+                    text().gamma_multiply(0.5)
                 } else {
-                    TEXT
+                    text()
                 })
                 .strong()
                 .size(13.5),
@@ -986,10 +986,10 @@ fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) ->
             } else {
                 format!("{} – {}", s.format("%b %-d"), e.format("%b %-d"))
             };
-            ui.label(RichText::new(note).color(MUTED).size(11.5));
+            ui.label(RichText::new(note).color(muted()).size(11.5));
         }
         if !dimmed && let Some(ahead) = crate::insights::cycle_forecast(usage) {
-            let color = if ahead.is_urgent() { AMBER } else { MUTED };
+            let color = if ahead.is_urgent() { amber() } else { muted() };
             ui.label(RichText::new(ahead.short()).color(color).size(11.5));
         }
     })
@@ -1000,26 +1000,26 @@ fn speedtest_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
         if info.login_expired {
             ui.label(
                 RichText::new("Sign in again to run")
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.5),
             );
-            ui.label(RichText::new("Login expired").color(MUTED).size(11.5));
+            ui.label(RichText::new("Login expired").color(muted()).size(11.5));
             return;
         }
         if !info.signed_in {
-            ui.label(RichText::new("Sign in to run").color(MUTED).size(12.5));
+            ui.label(RichText::new("Sign in to run").color(muted()).size(12.5));
             ui.label(
                 RichText::new("Tests your Starlink router on demand")
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
             );
             return;
         }
         if info.router_bypass {
-            status_text(ui, AMBER, "Bypass mode");
+            status_text(ui, amber(), "Bypass mode");
             ui.label(
                 RichText::new("Unavailable while router is bypassed")
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
             );
             return;
@@ -1030,12 +1030,12 @@ fn speedtest_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
                 down_typical,
                 up_typical,
             } => {
-                status_text(ui, DOWN, &format!("Running · {}", duration(*elapsed_s)));
+                status_text(ui, down(), &format!("Running · {}", duration(*elapsed_s)));
                 let line = match (down_typical, up_typical) {
                     (Some(d), Some(u)) => format!("{d:.1} down / {u:.1} up Mbps"),
                     _ => "Measuring throughput…".into(),
                 };
-                ui.label(RichText::new(line).color(MUTED).size(11.5));
+                ui.label(RichText::new(line).color(muted()).size(11.5));
             }
             SpeedTestSummary::Done {
                 completed_ms,
@@ -1046,29 +1046,29 @@ fn speedtest_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
                 let u = up_typical.map_or("—".into(), |v| format!("{v:.1}"));
                 ui.label(
                     RichText::new(format!("{d} down / {u} up Mbps"))
-                        .color(TEXT)
+                        .color(text())
                         .strong()
                         .size(13.0),
                 );
                 ui.label(
                     RichText::new(format!("Tested {}", time_since(*completed_ms)))
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                 );
             }
             SpeedTestSummary::Failed => {
-                status_text(ui, CRITICAL, "Last test failed");
+                status_text(ui, critical(), "Last test failed");
                 ui.label(
                     RichText::new("Open to see details or retry")
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                 );
             }
             SpeedTestSummary::Idle => {
-                ui.label(RichText::new("Not run yet").color(MUTED).size(12.5));
+                ui.label(RichText::new("Not run yet").color(muted()).size(12.5));
                 ui.label(
                     RichText::new("On demand · uses a few hundred MB")
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                 );
             }
@@ -1092,7 +1092,7 @@ fn obstructed_percent(status: &Value) -> Option<f64> {
 
 fn obstruction_detail(ui: &mut egui::Ui, status: &Value) {
     let Some(percent) = obstructed_percent(status) else {
-        ui.label(RichText::new("Your dish has not reported this yet.").color(MUTED));
+        ui.label(RichText::new("Your dish has not reported this yet.").color(muted()));
         return;
     };
     ui.label(
@@ -1100,11 +1100,11 @@ fn obstruction_detail(ui: &mut egui::Ui, status: &Value) {
             "Something blocks {percent:.2}% of the sky your dish uses."
         ))
         .size(14.5)
-        .color(TEXT),
+        .color(text()),
     );
     if let Some(watched) = status["obstructionStats"]["validS"].as_f64() {
         let watched = duration(watched);
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("Measured over {watched} of watching.")).color(MUTED));
+        ui.label(RichText::new(format!("Measured over {watched} of watching.")).color(muted()));
     }
 }

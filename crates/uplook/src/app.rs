@@ -6,9 +6,9 @@ use crate::dish_settings_ui::DishSettingsPage;
 use crate::feed::{self, Shared, Source};
 use crate::login::{self, Outcome};
 use crate::look::{
-    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, apply_theme,
-    brand_mark, dish_icon, nav_tab, outlined_button, primary_button, sample_data_note, status_text,
-    time_since,
+    ThemeMode, amber, brand_mark, canvas, configure_themes, critical, dish_icon, good,
+    load_theme_mode, muted, nav_tab, outline, outlined_button, primary_button, sample_data_note,
+    status_text, surface, surface_alt, sync_theme, text, time_since,
 };
 use crate::network::{Network, NetworkContext};
 use crate::overview::{HomeAction, HomeContext, Overview};
@@ -121,6 +121,7 @@ pub struct App {
     setup_helper: crate::setup_helper::SetupHelper,
     move_card: crate::insights::MoveCard,
     compare: crate::insights::Compare,
+    theme_mode: ThemeMode,
 }
 
 impl App {
@@ -131,7 +132,12 @@ impl App {
         fake_port: Option<u16>,
         failures: Failures,
     ) -> Result<Self, String> {
-        apply_theme(&cc.egui_ctx);
+        let theme_mode = uplook_recorder::folder()
+            .ok()
+            .map(|f| load_theme_mode(&f))
+            .unwrap_or_default();
+        configure_themes(&cc.egui_ctx);
+        sync_theme(&cc.egui_ctx, theme_mode);
         let ctx = cc.egui_ctx.clone();
         let wake = move || ctx.request_repaint();
         let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
@@ -189,6 +195,7 @@ impl App {
             setup_helper: crate::setup_helper::SetupHelper::default(),
             move_card: crate::insights::MoveCard::default(),
             compare: crate::insights::Compare::default(),
+            theme_mode,
         })
     }
 
@@ -345,7 +352,7 @@ impl App {
     fn status_summary(&self) -> (egui::Color32, String, String) {
         if self.demo.is_some() {
             return (
-                AMBER,
+                amber(),
                 "Demo mode".into(),
                 "Showing offline demo data. Nothing on the network is contacted.".into(),
             );
@@ -354,7 +361,7 @@ impl App {
         let through_starlink = self.account_shown().is_some();
         if self.login_expired {
             return (
-                AMBER,
+                amber(),
                 "Login expired".into(),
                 "Your Starlink login expired and background recording has stopped.".into(),
             );
@@ -372,7 +379,7 @@ impl App {
             };
             if inet_off {
                 return (
-                    AMBER,
+                    amber(),
                     "Can't reach Starlink".into(),
                     "This computer cannot reach Starlink — check your internet connection.".into(),
                 );
@@ -385,7 +392,7 @@ impl App {
                     uplook_recorder::dish_settings::reboot_in_grace(&folder, id, feed::now_ms())
                 {
                     return (
-                        MUTED,
+                        muted(),
                         "Restarting…".into(),
                         format!(
                             "Reboot started {}. Uplook will show when it is back online.",
@@ -406,19 +413,19 @@ impl App {
                     if is_stale {
                         detail.push_str(" (Saved sleep schedule may be out of date.)");
                     }
-                    return (MUTED, format!("Asleep until {wake_local_label}"), detail);
+                    return (muted(), format!("Asleep until {wake_local_label}"), detail);
                 }
             }
             if quiet {
                 return (
-                    AMBER,
+                    amber(),
                     "Off or not reporting".into(),
                     "This dish has not reported in over an hour (switched off or quiet).".into(),
                 );
             }
             if dish_off {
                 return (
-                    CRITICAL,
+                    critical(),
                     "Dish offline".into(),
                     "Your dish failed three consecutive checks through Starlink.".into(),
                 );
@@ -426,27 +433,27 @@ impl App {
         }
         match self.source {
             _ if through_starlink => (
-                GOOD,
+                good(),
                 "Connected".into(),
                 "Connected via Starlink account.".into(),
             ),
             Source::Demo => (
-                AMBER,
+                amber(),
                 "Sample data".into(),
                 "Showing bundled sample data. Sign in to see your own dish.".into(),
             ),
             Source::Dish if error.is_none() => (
-                GOOD,
+                good(),
                 "Local dish".into(),
                 "Reading directly from your dish on your home network.".into(),
             ),
             Source::Dish if self.account.is_some() => (
-                AMBER,
+                amber(),
                 "Dish unreachable locally".into(),
                 error.unwrap_or_else(|| "Could not reach dish locally.".into()),
             ),
             Source::Dish => (
-                CRITICAL,
+                critical(),
                 "Dish unreachable".into(),
                 error.unwrap_or_else(|| "Could not reach dish locally.".into()),
             ),
@@ -470,13 +477,13 @@ impl App {
                     if count > 0 {
                         let (icon_rect, _) =
                             ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-                        dish_icon(ui.painter(), icon_rect, MUTED);
+                        dish_icon(ui.painter(), icon_rect, muted());
                     }
                 };
                 let mut draw_name = |ui: &mut egui::Ui| match count {
                     0 => {}
                     1 => {
-                        ui.label(RichText::new(label_at(0)).strong().color(TEXT).size(13.0));
+                        ui.label(RichText::new(label_at(0)).strong().color(text()).size(13.0));
                     }
                     _ => {
                         egui::ComboBox::from_id_salt("top_dish_picker")
@@ -517,10 +524,10 @@ impl App {
                 let draw_icon = |ui: &mut egui::Ui| {
                     let (icon_rect, _) =
                         ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-                    dish_icon(ui.painter(), icon_rect, MUTED.gamma_multiply(0.65));
+                    dish_icon(ui.painter(), icon_rect, muted().gamma_multiply(0.65));
                 };
                 let draw_label = |ui: &mut egui::Ui| {
-                    ui.label(RichText::new(label).color(MUTED).size(13.0));
+                    ui.label(RichText::new(label).color(muted()).size(13.0));
                 };
                 if rtl {
                     draw_label(ui);
@@ -542,7 +549,7 @@ impl App {
         let nav_selected = self.subview.map_or(self.page, |(_, ret)| ret);
 
         let bar = egui::Frame::new()
-            .fill(SURFACE_ALT)
+            .fill(surface_alt())
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -550,7 +557,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         brand_mark(ui, 24.0);
-                        ui.label(RichText::new("Uplook").size(16.0).strong().color(TEXT));
+                        ui.label(RichText::new("Uplook").size(16.0).strong().color(text()));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for p in [Page::Home, Page::Activity, Page::Network, Page::Settings] {
@@ -596,7 +603,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         brand_mark(ui, 22.0);
-                        ui.label(RichText::new("Uplook").size(15.0).strong().color(TEXT));
+                        ui.label(RichText::new("Uplook").size(15.0).strong().color(text()));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for p in [Page::Home, Page::Activity, Page::Network, Page::Settings] {
@@ -646,7 +653,7 @@ impl App {
                     && !self.login_expired
                 {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(error).color(CRITICAL).size(12.0));
+                    ui.label(RichText::new(error).color(critical()).size(12.0));
                 }
             })
             .response;
@@ -654,7 +661,7 @@ impl App {
         ui.painter().hline(
             bar.rect.x_range(),
             bar.rect.bottom(),
-            Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)),
+            Stroke::new(1.0, outline().gamma_multiply(0.45)),
         );
     }
 
@@ -667,7 +674,7 @@ impl App {
                 format!("Showing last readings from {}.", time_since(at))
             });
         egui::Frame::new()
-            .fill(AMBER.gamma_multiply(0.12))
+            .fill(amber().gamma_multiply(0.12))
             .corner_radius(egui::CornerRadius::same(12))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
@@ -675,14 +682,14 @@ impl App {
                 ui.label(
                     RichText::new("Your Starlink login expired")
                         .strong()
-                        .color(AMBER)
+                        .color(amber())
                         .size(13.0),
                 );
                 ui.label(
                     RichText::new(format!(
                         "Background recording has stopped. {last} Use Sign in again in the top bar to reconnect."
                     ))
-                    .color(TEXT)
+                    .color(text())
                     .size(12.5),
                 );
             });
@@ -823,7 +830,7 @@ impl App {
                 ui.spinner();
             }
             None => {
-                ui.label(RichText::new("Starlink named no plan for this dish.").color(MUTED));
+                ui.label(RichText::new("Starlink named no plan for this dish.").color(muted()));
             }
         }
     }
@@ -1386,14 +1393,14 @@ impl App {
 
 pub fn empty_signin_state(ui: &mut egui::Ui, title: &str, body: &str) {
     egui::Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .corner_radius(egui::CornerRadius::same(16))
         .inner_margin(Margin::same(24))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
+            ui.label(RichText::new(title).size(16.0).strong().color(text()));
             ui.add_space(4.0);
-            ui.label(RichText::new(body).color(MUTED).size(13.5));
+            ui.label(RichText::new(body).color(muted()).size(13.5));
         });
 }
 
@@ -1521,6 +1528,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        sync_theme(ui.ctx(), self.theme_mode);
         if self.needs_setup {
             match self.import_screen.show(ui) {
                 crate::import_ui::SetupAction::None => {}
@@ -1670,7 +1678,7 @@ impl eframe::App for App {
         let mut pending_subview = None;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(CANVAS).inner_margin(Margin::ZERO))
+            .frame(egui::Frame::new().fill(canvas()).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
                 self.top_bar(ui);
                 egui::Frame::new()
@@ -1786,7 +1794,7 @@ impl eframe::App for App {
                                     && self.setup_helper.should_offer_after_signin(false)
                                 {
                                     egui::Frame::new()
-                                        .fill(SURFACE)
+                                        .fill(surface())
                                         .corner_radius(egui::CornerRadius::same(14))
                                         .inner_margin(Margin::symmetric(16, 12))
                                         .show(ui, |ui| {
@@ -1797,14 +1805,14 @@ impl eframe::App for App {
                                                     ui.label(
                                                         RichText::new("Run the setup helper?")
                                                             .strong()
-                                                            .color(TEXT)
+                                                            .color(text())
                                                             .size(14.0),
                                                     );
                                                     ui.label(
                                                         RichText::new(
                                                             "Walk through checking your dish, aiming, sky map, router, speed test, and alerts. Your dish must already be online (new kits are activated in the Starlink app).",
                                                         )
-                                                        .color(MUTED)
+                                                        .color(muted())
                                                         .size(12.0),
                                                     );
                                                 });
@@ -1885,6 +1893,7 @@ impl eframe::App for App {
                                     dish_name.as_deref(),
                                     plan.as_ref(),
                                     &mut self.alerts,
+                                    &mut self.theme_mode,
                                     self.account.as_ref(),
                                 ) {
                                     SettingsAction::None => {}

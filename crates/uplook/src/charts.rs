@@ -1,6 +1,6 @@
 //! Time charts of the dish's readings.
 
-use crate::look::{CRITICAL, MUTED, Metric, TEXT, dot, segmented_control};
+use crate::look::{Metric, critical, dot, muted, segmented_control, text};
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{
     AxisHints, Bar, BarChart, GridInput, GridMark, Line, Plot, PlotPoints, Span,
@@ -164,9 +164,9 @@ impl Chart<'_> {
             .max(self.at_least);
         let (y_top, y_marks) = nice_y_scale(max_y, self.height);
         let title_color = if self.dimmed {
-            TEXT.gamma_multiply(0.6)
+            text().gamma_multiply(0.6)
         } else {
-            TEXT
+            text()
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.title).color(title_color).size(12.5));
@@ -176,19 +176,19 @@ impl Chart<'_> {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let c = if self.dimmed {
-                            line.color.gamma_multiply(0.4)
+                            (line.color)().gamma_multiply(0.4)
                         } else {
-                            line.color
+                            (line.color)()
                         };
                         dot(ui, c);
-                        ui.label(RichText::new(line.name).color(MUTED).size(11.5));
+                        ui.label(RichText::new(line.name).color(muted()).size(11.5));
                     });
                 }
             });
         });
         ui.scope(|ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
-            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = muted();
             let y_axis = AxisHints::new_y()
                 .formatter(|mark, _| plain(mark.value))
                 .min_thickness(32.0)
@@ -234,7 +234,7 @@ impl Chart<'_> {
                         let to = x(outage.start_ms + outage.duration_ms).max(from + across / 300.0);
                         plot.span(
                             Span::new("", from..=to.min(0.0).max(from))
-                                .fill(CRITICAL.gamma_multiply(if self.dimmed {
+                                .fill(critical().gamma_multiply(if self.dimmed {
                                     0.12
                                 } else {
                                     0.28
@@ -244,9 +244,9 @@ impl Chart<'_> {
                     }
                     for (line, pts) in self.lines.iter().zip(all_series) {
                         let col = if self.dimmed {
-                            line.color.gamma_multiply(0.38)
+                            (line.color)().gamma_multiply(0.38)
                         } else {
-                            line.color
+                            (line.color)()
                         };
                         let mut named = false;
                         for run in pts.split(|(_, value)| !value.is_finite()) {
@@ -309,7 +309,7 @@ pub fn bar_chart(
         ui.horizontal(|ui| {
             for s in series {
                 dot(ui, s.color);
-                ui.label(RichText::new(s.label).color(MUTED).size(12.0));
+                ui.label(RichText::new(s.label).color(muted()).size(12.0));
                 ui.add_space(6.0);
             }
         });
@@ -356,7 +356,7 @@ pub fn bar_chart(
     let plot_resp = ui
         .scope(|ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke.color = Color32::from_rgb(44, 46, 52);
-            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = MUTED;
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = muted();
             let mut plot = Plot::new(id)
                 .height(height)
                 .allow_drag(false)
@@ -422,7 +422,7 @@ pub fn bar_chart(
             )
             .show(|ui| {
                 if !slot_label.is_empty() {
-                    ui.label(RichText::new(slot_label).strong().color(TEXT).size(12.0));
+                    ui.label(RichText::new(slot_label).strong().color(text()).size(12.0));
                 }
                 for s in series {
                     if let Some(Some(val)) = s.values.get(idx) {
@@ -434,7 +434,7 @@ pub fn bar_chart(
                             } else {
                                 format_value(*val)
                             };
-                            ui.label(RichText::new(line).color(TEXT).size(12.0));
+                            ui.label(RichText::new(line).color(text()).size(12.0));
                         });
                     }
                 }

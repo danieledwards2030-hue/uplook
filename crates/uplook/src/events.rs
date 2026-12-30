@@ -1,6 +1,6 @@
 //! What is wrong now, and what went wrong lately.
 
-use crate::look::{AMBER, CRITICAL, GOOD, MUTED, TEXT, chip, dot, duration};
+use crate::look::{amber, chip, critical, dot, duration, good, muted};
 use crate::text::text;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, CornerRadius, Margin, RichText};
@@ -33,20 +33,23 @@ pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
         AlertSource::System => "This computer",
     };
     if !status.is_object() {
-        ui.label(RichText::new(format!("{whose} has not reported yet.")).color(MUTED));
+        ui.label(RichText::new(format!("{whose} has not reported yet.")).color(muted()));
         return;
     }
     let firing = firing(status, source);
     if firing.is_empty() {
         egui::Frame::new()
-            .fill(GOOD.gamma_multiply(0.10))
+            .fill(good().gamma_multiply(0.10))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    dot(ui, GOOD);
-                    ui.label(RichText::new(format!("{whose} reports no problems.")).color(TEXT));
+                    dot(ui, good());
+                    ui.label(
+                        RichText::new(format!("{whose} reports no problems."))
+                            .color(crate::look::text()),
+                    );
                 });
             });
     }
@@ -63,12 +66,12 @@ pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
                     ui.label(
                         RichText::new(text(&alert.spec.firing).unwrap_or(&alert.spec.key))
                             .strong()
-                            .color(TEXT),
+                            .color(crate::look::text()),
                     );
                 });
                 if let Some(advice) = alert.spec.advice.as_deref().and_then(text) {
                     ui.add_space(2.0);
-                    ui.label(RichText::new(advice).color(MUTED).size(12.5));
+                    ui.label(RichText::new(advice).color(muted()).size(12.5));
                 }
             });
         ui.add_space(6.0);
@@ -77,9 +80,9 @@ pub fn alerts(ui: &mut egui::Ui, status: &Value, source: AlertSource) {
 
 fn severity_color(severity: Severity) -> egui::Color32 {
     match severity {
-        Severity::Critical => CRITICAL,
-        Severity::Warning => AMBER,
-        Severity::Advisory => MUTED,
+        Severity::Critical => critical(),
+        Severity::Warning => amber(),
+        Severity::Advisory => muted(),
     }
 }
 
@@ -95,12 +98,12 @@ pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
         .map_or_else(|| cause.replace('_', " ").to_lowercase(), ToOwned::to_owned);
     let is_sleep = cause == "SLEEPING";
     let (kind_color, kind_name) = if is_sleep {
-        (MUTED, "Sleep")
+        (muted(), "Sleep")
     } else {
         match outage_event_kind(&event.cause) {
-            EventKind::Outage => (CRITICAL, "Outage"),
-            EventKind::Degraded => (AMBER, "Degraded"),
-            EventKind::Info => (MUTED, "Info"),
+            EventKind::Outage => (critical(), "Outage"),
+            EventKind::Degraded => (amber(), "Degraded"),
+            EventKind::Info => (muted(), "Info"),
         }
     };
     ui.horizontal(|ui| {
@@ -109,11 +112,11 @@ pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
         let at = local(event.start_ms).format("%b %-d, %H:%M:%S");
         ui.label(
             RichText::new(at.to_string())
-                .color(MUTED)
+                .color(muted())
                 .monospace()
                 .size(12.0),
         );
-        ui.label(RichText::new(label).color(TEXT).strong());
+        ui.label(RichText::new(label).color(crate::look::text()).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if event.duration_ms > 0.0 {
                 let len = if is_sleep {
@@ -121,12 +124,12 @@ pub fn row(ui: &mut egui::Ui, event: &OutageEvent) {
                 } else {
                     duration(event.duration_ms / 1000.0)
                 };
-                chip(ui, MUTED, &len);
+                chip(ui, muted(), &len);
             }
         });
     });
     if let Some(tip) = text(&format!("events.{cause}.tip")) {
         ui.add_space(2.0);
-        ui.label(RichText::new(tip).color(MUTED).size(12.0));
+        ui.label(RichText::new(tip).color(muted()).size(12.0));
     }
 }

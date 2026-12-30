@@ -3,7 +3,7 @@
 //! Everything is bundled (Natural Earth, public domain, built by `tools/build-map.py`),
 //! so no map service is ever contacted.
 
-use crate::look::{MUTED, OUTLINE};
+use crate::look::{muted, outline};
 use eframe::egui::{
     Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2, epaint::Vertex, vec2,
 };
@@ -246,7 +246,7 @@ impl GlobeView {
         }
         painter.add(Shape::mesh(mesh));
 
-        let grid = Stroke::new(0.7, faded(OUTLINE, 0.2));
+        let grid = Stroke::new(0.7, faded(outline(), 0.2));
         for lat in (-60..=60).step_by(30) {
             let ring = (-180..=180).step_by(4);
             self.line(painter, ring.map(|lon| unit(lat.into(), lon.into())), grid);
@@ -283,8 +283,12 @@ impl GlobeView {
                 break;
             }
             let (size, color, wanted) = match place.kind {
-                Kind::Country => (12.5, MUTED, level < place.from + 3.6),
-                Kind::State => (11.0, MUTED, level >= place.from && level < place.from + 4.0),
+                Kind::Country => (12.5, muted(), level < place.from + 3.6),
+                Kind::State => (
+                    11.0,
+                    muted(),
+                    level >= place.from && level < place.from + 4.0,
+                ),
                 Kind::City => (
                     11.5,
                     PLACE,

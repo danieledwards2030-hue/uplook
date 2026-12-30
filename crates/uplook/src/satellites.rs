@@ -12,8 +12,8 @@
 use crate::globe_map::{GlobeView, full_radius, outlined_text, unit};
 use crate::location::DishLocation;
 use crate::look::{
-    AMBER, CANVAS, CRITICAL, GOOD, MUTED, OUTLINE, PRIMARY, SURFACE, SURFACE_ALT, TEXT,
-    outlined_button, text_button,
+    SPACE_BG, amber, critical, good, muted, outline, outlined_button, primary, surface,
+    surface_alt, text, text_button,
 };
 use crate::satellite_icon::SatelliteIcon;
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -1058,7 +1058,7 @@ impl SatellitesView {
                 } else {
                     format!("{} satellites", snap.total_count)
                 };
-                ui.label(RichText::new(count_text).color(MUTED).size(12.5));
+                ui.label(RichText::new(count_text).color(muted()).size(12.5));
             }
         });
 
@@ -1079,35 +1079,35 @@ impl SatellitesView {
             }
             ui.label(
                 RichText::new(meta_parts.join("  ·  "))
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
             );
 
             if let Some(err) = self.worker_error.as_deref().or(snap.fetch_error.as_deref()) {
                 ui.add_space(4.0);
                 egui::Frame::new()
-                    .fill(AMBER.gamma_multiply(0.12))
+                    .fill(amber().gamma_multiply(0.12))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(err).color(AMBER).size(12.0));
+                        ui.label(RichText::new(err).color(amber()).size(12.0));
                     });
             }
         } else if let Some(err) = &self.worker_error {
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(AMBER.gamma_multiply(0.12))
+                .fill(amber().gamma_multiply(0.12))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(err).color(AMBER).size(12.0));
+                    ui.label(RichText::new(err).color(amber()).size(12.0));
                 });
         } else if self.loading {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
                     RichText::new("Loading Starlink orbit data…")
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                 );
             });
@@ -1116,15 +1116,15 @@ impl SatellitesView {
         if location.is_none() && self.blend_target < 0.5 {
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(SURFACE_ALT)
-                .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.45)))
+                .fill(surface_alt())
+                .stroke(Stroke::new(1.0, outline().gamma_multiply(0.45)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("No dish location yet — Overhead needs an approximate location. You can still view the Globe.")
-                                .color(TEXT)
+                                .color(text())
                                 .size(12.0),
                         );
                         if outlined_button(ui, "Set location on Dish").clicked() {
@@ -1183,7 +1183,7 @@ impl SatellitesView {
             }
 
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 14.0, CANVAS);
+            painter.rect_filled(rect, 14.0, SPACE_BG);
 
             let (overhead_alpha, globe_alpha) = crossfade_alphas(self.blend);
             let snapshot = self.snapshot.clone();
@@ -1258,7 +1258,7 @@ impl SatellitesView {
             ui.spacing_mut().item_spacing.x = 12.0;
             let globe = self.blend_target >= 0.5;
             if globe {
-                ui.label(RichText::new("Zoom").color(MUTED).size(11.5));
+                ui.label(RichText::new("Zoom").color(muted()).size(11.5));
                 ui.add(
                     egui::Slider::new(&mut self.globe_zoom, 1.0..=MAX_ZOOM)
                         .logarithmic(true)
@@ -1274,10 +1274,10 @@ impl SatellitesView {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    crate::look::dot(ui, GOOD);
+                    crate::look::dot(ui, good());
                     ui.label(
                         RichText::new("Likely connected (estimate)")
-                            .color(MUTED)
+                            .color(muted())
                             .size(11.5),
                     );
                 });
@@ -1288,7 +1288,7 @@ impl SatellitesView {
                 } else {
                     "Drag to rotate · Scroll out for the globe · Click a satellite"
                 })
-                .color(MUTED)
+                .color(muted())
                 .size(11.5),
             );
         });
@@ -1371,7 +1371,7 @@ impl SatellitesView {
             }
             let ring_alpha = if el_deg == 0.0 { 0.55 } else { 0.25 } * alpha;
             if pts.len() >= 2 {
-                painter.line(pts, Stroke::new(1.0, OUTLINE.gamma_multiply(ring_alpha)));
+                painter.line(pts, Stroke::new(1.0, outline().gamma_multiply(ring_alpha)));
             }
         }
 
@@ -1415,9 +1415,9 @@ impl SatellitesView {
                         let col_rgb = if lost <= 0.005 {
                             Color32::from_rgba_unmultiplied(232, 234, 237, (28.0 * alpha) as u8)
                         } else if lost <= 0.25 {
-                            AMBER.gamma_multiply(0.32 * alpha)
+                            amber().gamma_multiply(0.32 * alpha)
                         } else {
-                            CRITICAL.gamma_multiply(0.42 * alpha)
+                            critical().gamma_multiply(0.42 * alpha)
                         };
                         if let Some((p, _)) =
                             project_enu(east * spread, north * spread, zenith.cos())
@@ -1433,7 +1433,7 @@ impl SatellitesView {
         for (i, label) in ["N", "E", "S", "W"].into_iter().enumerate() {
             let a = i as f32 * std::f32::consts::FRAC_PI_2;
             if let Some((p, _)) = project_enu(a.sin() * 1.14, a.cos() * 1.14, 0.0) {
-                let c = if i == 0 { PRIMARY } else { MUTED }.gamma_multiply(alpha);
+                let c = if i == 0 { primary() } else { muted() }.gamma_multiply(alpha);
                 painter.text(
                     p,
                     Align2::CENTER_CENTER,
@@ -1468,7 +1468,7 @@ impl SatellitesView {
                 () => (16.0, 0.3),
             };
             if is_sel {
-                let ring = Stroke::new(1.5, PRIMARY.gamma_multiply(0.8 * alpha));
+                let ring = Stroke::new(1.5, primary().gamma_multiply(0.8 * alpha));
                 painter.circle_stroke(p, width * 0.62, ring);
             }
             if sat.is_estimate {
@@ -1494,7 +1494,7 @@ impl SatellitesView {
                 Align2::CENTER_TOP,
                 "Your dish",
                 11.5,
-                AMBER,
+                amber(),
                 alpha,
             );
         }
@@ -1508,15 +1508,15 @@ impl SatellitesView {
         (sat, heading, width): (Pos2, egui::Vec2, f32),
         alpha: f32,
     ) {
-        let glow = Stroke::new(6.0, GOOD.gamma_multiply(0.16 * alpha));
+        let glow = Stroke::new(6.0, good().gamma_multiply(0.16 * alpha));
         painter.line_segment([dish, sat], glow);
-        let line = Stroke::new(2.0, GOOD.gamma_multiply(alpha));
+        let line = Stroke::new(2.0, good().gamma_multiply(alpha));
         painter.extend(egui::Shape::dashed_line(&[dish, sat], line, 7.0, 4.0));
-        painter.circle_filled(sat, width * 0.62, GOOD.gamma_multiply(0.14 * alpha));
+        painter.circle_filled(sat, width * 0.62, good().gamma_multiply(0.14 * alpha));
         painter.circle_stroke(
             sat,
             width * 0.62,
-            Stroke::new(1.5, GOOD.gamma_multiply(0.8 * alpha)),
+            Stroke::new(1.5, good().gamma_multiply(0.8 * alpha)),
         );
         let mut batch = self.icon.batch(painter.ctx());
         batch.add(sat, width, heading, Color32::WHITE.gamma_multiply(alpha));
@@ -1527,7 +1527,7 @@ impl SatellitesView {
             Align2::CENTER_BOTTOM,
             "Likely connected (estimate)",
             11.5,
-            GOOD,
+            good(),
             alpha,
         );
     }
@@ -1570,7 +1570,7 @@ impl SatellitesView {
                 link = Some((pos, heading, (width * 1.6).max(22.0)));
             } else if is_sel {
                 let wide = (width * 1.5).max(20.0);
-                let ring = Stroke::new(1.5, PRIMARY.gamma_multiply(0.8 * alpha));
+                let ring = Stroke::new(1.5, primary().gamma_multiply(0.8 * alpha));
                 painter.circle_stroke(pos, wide * 0.62, ring);
                 batch.add(pos, wide, heading, Color32::WHITE.gamma_multiply(alpha));
             } else {
@@ -1604,7 +1604,7 @@ impl SatellitesView {
                 below,
                 "Dish (approx.)",
                 11.5,
-                AMBER,
+                amber(),
                 alpha,
             ));
         }
@@ -1613,19 +1613,19 @@ impl SatellitesView {
 }
 
 fn draw_dish(painter: &egui::Painter, at: Pos2, alpha: f32) {
-    let ring = Stroke::new(1.5, AMBER.gamma_multiply(0.8 * alpha));
+    let ring = Stroke::new(1.5, amber().gamma_multiply(0.8 * alpha));
     painter.circle_stroke(at, 8.0, ring);
-    painter.circle_filled(at, 3.6, AMBER.gamma_multiply(alpha));
+    painter.circle_filled(at, 3.6, amber().gamma_multiply(alpha));
 }
 
 fn view_toggle_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (fill, text_color, stroke) = if active {
-        (PRIMARY, Color32::from_rgb(18, 20, 26), Stroke::NONE)
+        (primary(), Color32::from_rgb(18, 20, 26), Stroke::NONE)
     } else {
         (
-            SURFACE_ALT,
-            TEXT,
-            Stroke::new(1.0, OUTLINE.gamma_multiply(0.6)),
+            surface_alt(),
+            text(),
+            Stroke::new(1.0, outline().gamma_multiply(0.6)),
         )
     };
     ui.add(
@@ -1640,15 +1640,15 @@ fn view_toggle_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respo
 fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> bool {
     let mut close = false;
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.55)))
+        .fill(surface())
+        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.55)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&sat.name).strong().color(TEXT).size(13.5));
+                    ui.label(RichText::new(&sat.name).strong().color(text()).size(13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if text_button(ui, "Close").clicked() {
                             close = true;
@@ -1657,26 +1657,26 @@ fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> b
                 });
                 ui.label(
                     RichText::new(format!("Catalog #{}", sat.norad_id))
-                        .color(MUTED)
+                        .color(muted())
                         .size(11.5),
                 );
                 if sat.is_estimate {
                     ui.add_space(6.0);
                     egui::Frame::new()
-                        .fill(GOOD.gamma_multiply(0.14))
+                        .fill(good().gamma_multiply(0.14))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new("Estimate — likely connected. Starlink doesn't report the real satellite.")
-                                    .color(GOOD)
+                                    .color(good())
                                     .size(11.5),
                             );
                         });
                 }
                 ui.add_space(10.0);
-                crate::look::fact(ui, "Height", &format!("{:.0} km", sat.alt_km), TEXT);
-                crate::look::fact(ui, "Speed", &format!("{:.2} km/s", sat.speed_kms), TEXT);
+                crate::look::fact(ui, "Height", &format!("{:.0} km", sat.alt_km), text());
+                crate::look::fact(ui, "Speed", &format!("{:.2} km/s", sat.speed_kms), text());
                 if has_observer {
                     crate::look::fact(
                         ui,
@@ -1691,20 +1691,20 @@ fn render_sat_detail(ui: &mut egui::Ui, sat: &SatPoint, has_observer: bool) -> b
                         } else {
                             "Below the horizon".to_owned()
                         },
-                        TEXT,
+                        text(),
                     );
                     crate::look::fact(
                         ui,
                         "Distance",
                         &format!("{:.0} km", sat.distance_km),
-                        TEXT,
+                        text(),
                     );
                 } else {
                     crate::look::fact(
                         ui,
                         "Over Earth",
                         &format!("{:.1}°, {:.1}°", sat.lat_deg, sat.lon_deg),
-                        TEXT,
+                        text(),
                     );
                 }
             });

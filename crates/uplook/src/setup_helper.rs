@@ -10,8 +10,8 @@ use crate::account::{AccountFeed, MapRead};
 use crate::app::Shown;
 use crate::events;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, PRIMARY, SURFACE_ALT, TEXT, card, duration, outlined_button,
-    primary_button, status_text, time_since,
+    amber, card, critical, duration, good, muted, outlined_button, primary, primary_button,
+    status_text, surface_alt, time_since,
 };
 use crate::sky::Sky;
 use crate::speedtest::SpeedTestSummary;
@@ -146,10 +146,10 @@ enum Verdict {
 impl Verdict {
     fn chip(self) -> (Color32, &'static str) {
         match self {
-            Self::Good => (GOOD, "Good"),
-            Self::Attention => (AMBER, "Needs attention"),
-            Self::Skipped => (MUTED, "Skipped"),
-            Self::Unchecked => (MUTED, "Not checked"),
+            Self::Good => (good(), "Good"),
+            Self::Attention => (amber(), "Needs attention"),
+            Self::Skipped => (muted(), "Skipped"),
+            Self::Unchecked => (muted(), "Not checked"),
         }
     }
 }
@@ -161,23 +161,23 @@ fn is_self_aiming(status: &Value) -> bool {
 fn format_turn_guidance(az_err_deg: f64) -> (Color32, String) {
     let mag = az_err_deg.abs();
     if mag < 5.0 {
-        (GOOD, "Direction: Good".to_owned())
+        (good(), "Direction: Good".to_owned())
     } else if az_err_deg > 0.0 {
-        (AMBER, format!("Turn {:.0}° left", mag.round()))
+        (amber(), format!("Turn {:.0}° left", mag.round()))
     } else {
-        (AMBER, format!("Turn {:.0}° right", mag.round()))
+        (amber(), format!("Turn {:.0}° right", mag.round()))
     }
 }
 
 fn format_tilt_guidance(el: f64, low: f64, high: f64) -> (Color32, String) {
     if el >= low && el <= high {
-        (GOOD, "Tilt: Good".to_owned())
+        (good(), "Tilt: Good".to_owned())
     } else if el < low {
         let d = (low - el).round().max(1.0);
-        (AMBER, format!("Tilt {d:.0}° up"))
+        (amber(), format!("Tilt {d:.0}° up"))
     } else {
         let d = (el - high).round().max(1.0);
-        (AMBER, format!("Tilt {d:.0}° down"))
+        (amber(), format!("Tilt {d:.0}° down"))
     }
 }
 
@@ -187,7 +187,7 @@ fn sky_blocked_summary(map: &Value, status: &Value) -> (String, Color32) {
     let Some(s) = survey(map, az, mini) else {
         return (
             "Your dish hasn't built an obstruction map yet.".to_owned(),
-            MUTED,
+            muted(),
         );
     };
     let mut blocked_sides: Vec<String> = Vec::new();
@@ -210,7 +210,7 @@ fn sky_blocked_summary(map: &Value, status: &Value) -> (String, Color32) {
                 s.percent_of_sky_mapped,
                 blocked_sides.join(", ")
             ),
-            AMBER,
+            amber(),
         )
     } else if !partial_sides.is_empty() {
         (
@@ -219,7 +219,7 @@ fn sky_blocked_summary(map: &Value, status: &Value) -> (String, Color32) {
                 s.percent_of_sky_mapped,
                 partial_sides.join(", ")
             ),
-            AMBER,
+            amber(),
         )
     } else {
         (
@@ -227,7 +227,7 @@ fn sky_blocked_summary(map: &Value, status: &Value) -> (String, Color32) {
                 "Sky mapped: {:.0}%. No clear obstructions found so far.",
                 s.percent_of_sky_mapped
             ),
-            GOOD,
+            good(),
         )
     }
 }
@@ -236,7 +236,7 @@ fn sky_blocked_summary(map: &Value, status: &Value) -> (String, Color32) {
 fn summary_row(ui: &mut egui::Ui, verdict: Verdict, title: &str, detail: &str) -> bool {
     let (color, tag) = verdict.chip();
     let clicked = egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -244,14 +244,19 @@ fn summary_row(ui: &mut egui::Ui, verdict: Verdict, title: &str, detail: &str) -
             let clicked = ui
                 .horizontal(|ui| {
                     ui.label(RichText::new(tag).color(color).strong().size(12.0));
-                    ui.label(RichText::new(title).color(TEXT).strong().size(13.0));
+                    ui.label(
+                        RichText::new(title)
+                            .color(crate::look::text())
+                            .strong()
+                            .size(13.0),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         outlined_button(ui, "Open").clicked()
                     })
                     .inner
                 })
                 .inner;
-            ui.label(RichText::new(detail).color(MUTED).size(12.0));
+            ui.label(RichText::new(detail).color(muted()).size(12.0));
             clicked
         })
         .inner;
@@ -404,17 +409,17 @@ impl SetupHelper {
                 RichText::new(format!("Setup helper · {dish_name}"))
                     .size(20.0)
                     .strong()
-                    .color(TEXT),
+                    .color(crate::look::text()),
             );
             if demo_mode {
-                ui.label(RichText::new("Demo").color(AMBER).size(12.0).strong());
+                ui.label(RichText::new("Demo").color(amber()).size(12.0).strong());
             }
         });
         ui.label(
             RichText::new(
                 "Your dish must already be online. A new kit is activated in the Starlink app.",
             )
-            .color(MUTED)
+            .color(muted())
             .size(12.5),
         );
         ui.add_space(10.0);
@@ -434,11 +439,11 @@ impl SetupHelper {
                     (*label).to_owned()
                 };
                 let (fill, fg) = if selected {
-                    (PRIMARY, crate::look::ON_PRIMARY)
+                    (primary(), crate::look::on_primary())
                 } else if done {
-                    (GOOD.gamma_multiply(0.18), GOOD)
+                    (good().gamma_multiply(0.18), good())
                 } else {
-                    (SURFACE_ALT, TEXT)
+                    (surface_alt(), crate::look::text())
                 };
                 if ui
                     .add(
@@ -475,7 +480,7 @@ impl SetupHelper {
                     card(ui, "Check your dish", |ui| {
                         if dish_choices.len() > 1 {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Dish").color(MUTED).size(12.5));
+                                ui.label(RichText::new("Dish").color(muted()).size(12.5));
                                 let current_label = dish_choices
                                     .iter()
                                     .find(|(id, _)| Some(id.as_str()) == dish_id)
@@ -494,43 +499,43 @@ impl SetupHelper {
                             ui.add_space(8.0);
                         }
                         if dish_reachable && status.is_object() {
-                            status_text(ui, GOOD, "Online and answering");
+                            status_text(ui, good(), "Online and answering");
                             if let Some(up) = status["deviceState"]["uptimeS"].as_f64() {
                                 ui.label(
                                     RichText::new(format!("Powered on for {}", duration(up)))
-                                        .color(TEXT)
+                                        .color(crate::look::text())
                                         .size(13.0),
                                 );
                             }
                         } else {
-                            status_text(ui, CRITICAL, "Dish is offline or not answering");
+                            status_text(ui, critical(), "Dish is offline or not answering");
                             ui.label(
                                 RichText::new(
                                     "Check power and cables. A new kit must be activated in the Starlink app first.",
                                 )
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                             );
                         }
                         ui.add_space(8.0);
                         if !status.is_object() {
-                            status_text(ui, MUTED, "No alerts to show until your dish answers");
+                            status_text(ui, muted(), "No alerts to show until your dish answers");
                         } else if problems.is_empty() {
-                            status_text(ui, GOOD, "No serious dish alerts");
+                            status_text(ui, good(), "No serious dish alerts");
                         } else {
-                            status_text(ui, AMBER, "Needs attention");
+                            status_text(ui, amber(), "Needs attention");
                             for alert in &problems {
                                 ui.label(
-                                    RichText::new(alert_line(alert)).color(AMBER).size(12.5),
+                                    RichText::new(alert_line(alert)).color(amber()).size(12.5),
                                 );
                             }
                         }
                         if !notes.is_empty() {
                             ui.add_space(6.0);
-                            ui.label(RichText::new("Good to know").color(MUTED).size(12.5));
+                            ui.label(RichText::new("Good to know").color(muted()).size(12.5));
                             for alert in &notes {
                                 ui.label(
-                                    RichText::new(alert_line(alert)).color(MUTED).size(12.5),
+                                    RichText::new(alert_line(alert)).color(muted()).size(12.5),
                                 );
                             }
                         }
@@ -539,31 +544,31 @@ impl SetupHelper {
                 1 => {
                     card(ui, "Aim your dish", |ui| {
                         if !status.is_object() {
-                            ui.label(RichText::new("Waiting for dish status...").color(MUTED));
+                            ui.label(RichText::new("Waiting for dish status...").color(muted()));
                         } else if self_aims {
-                            status_text(ui, GOOD, "This dish aims itself");
+                            status_text(ui, good(), "This dish aims itself");
                             ui.label(
                                 RichText::new(
                                     "Your dish has motors and adjusts its own angle, so you can skip manual aiming.",
                                 )
-                                .color(TEXT)
+                                .color(crate::look::text())
                                 .size(13.0),
                             );
                         } else if aim_data.desired_elevation_deg.is_none() {
-                            status_text(ui, MUTED, "No aiming target reported");
+                            status_text(ui, muted(), "No aiming target reported");
                             ui.label(
                                 RichText::new(
                                     "Your dish didn't report a target angle right now. You can skip this step and check again later.",
                                 )
-                                .color(TEXT)
+                                .color(crate::look::text())
                                 .size(13.0),
                             );
                         } else if self.aim_paused {
-                            status_text(ui, AMBER, "Live checking paused after 15 minutes");
+                            status_text(ui, amber(), "Live checking paused after 15 minutes");
                             if let Some(at) = status_ms {
                                 ui.label(
                                     RichText::new(format!("Last checked {}.", time_since(at)))
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(12.0),
                                 );
                             }
@@ -576,7 +581,7 @@ impl SetupHelper {
                             && (status_failed
                                 || status_ms.is_none_or(|at| now_ms - at > AIM_STALE_MS))
                         {
-                            status_text(ui, AMBER, "Waiting for your dish");
+                            status_text(ui, amber(), "Waiting for your dish");
                             let last = status_ms.map_or(String::new(), |at| {
                                 format!(" The last reading was {}.", time_since(at))
                             });
@@ -584,16 +589,16 @@ impl SetupHelper {
                                 RichText::new(format!(
                                     "Guidance comes back as soon as it answers.{last}"
                                 ))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                             );
                         } else if !aim_data.is_valid {
-                            status_text(ui, AMBER, "Working out direction...");
+                            status_text(ui, amber(), "Working out direction...");
                             ui.label(
                                 RichText::new(
                                     "Give the dish a moment to figure out which way it faces.",
                                 )
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                             );
                         } else {
@@ -606,10 +611,10 @@ impl SetupHelper {
                             );
                             if aim_data.is_aligned {
                                 // Near straight up, direction hardly matters.
-                                (turn_color, turn_text) = (GOOD, "Direction: Good".to_owned());
-                                status_text(ui, GOOD, "Good — your dish is aimed well");
+                                (turn_color, turn_text) = (good(), "Direction: Good".to_owned());
+                                status_text(ui, good(), "Good — your dish is aimed well");
                             } else {
-                                status_text(ui, AMBER, "Your dish needs adjusting");
+                                status_text(ui, amber(), "Your dish needs adjusting");
                             }
                             ui.add_space(10.0);
                             ui.label(
@@ -628,14 +633,14 @@ impl SetupHelper {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new(aim_target_words(&aim_data))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                             );
                             ui.add_space(8.0);
                             if demo_mode {
                                 ui.label(
                                     RichText::new("Demo mode — live 5-second checks are simulated.")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(11.5),
                                 );
                             } else {
@@ -644,7 +649,7 @@ impl SetupHelper {
                                         "Last checked {}. Checking every 5 seconds while this step stays open (up to 15 minutes).",
                                         status_ms.map_or("just now".to_owned(), time_since)
                                     ))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(11.5),
                                 );
                             }
@@ -658,7 +663,7 @@ impl SetupHelper {
                             None => (
                                 "No obstruction map loaded yet. Click Refresh map to check."
                                     .to_owned(),
-                                MUTED,
+                                muted(),
                             ),
                         };
                         status_text(ui, color, &summary);
@@ -666,7 +671,7 @@ impl SetupHelper {
                             RichText::new(
                                 "A new spot needs several hours to build a reliable sky map.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                         );
                         ui.add_space(8.0);
@@ -689,7 +694,7 @@ impl SetupHelper {
                                     RichText::new(format!(
                                         "Reminder set ({hours_left:.1} h left)"
                                     ))
-                                    .color(GOOD)
+                                    .color(good())
                                     .size(12.0),
                                 );
                                 if outlined_button(ui, "Clear reminder").clicked() {
@@ -700,11 +705,11 @@ impl SetupHelper {
                             }
                         });
                         let (color, note) = match map_read {
-                            MapRead::Idle => (MUTED, ""),
-                            MapRead::Asking => (MUTED, "Asking your dish for its latest sky map…"),
-                            MapRead::Done => (GOOD, "This is your dish's latest sky map."),
+                            MapRead::Idle => (muted(), ""),
+                            MapRead::Asking => (muted(), "Asking your dish for its latest sky map…"),
+                            MapRead::Done => (good(), "This is your dish's latest sky map."),
                             MapRead::Failed => (
-                                AMBER,
+                                amber(),
                                 "Your dish didn't send a new sky map. Any map below is an earlier one.",
                             ),
                         };
@@ -722,7 +727,7 @@ impl SetupHelper {
                         };
                         if !needs.is_empty() {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(needs).color(AMBER).size(11.5));
+                                ui.label(RichText::new(needs).color(amber()).size(11.5));
                                 if ui.link(RichText::new("Open Settings").size(11.5)).clicked() {
                                     action = SetupAction::OpenSettings;
                                 }
@@ -738,7 +743,7 @@ impl SetupHelper {
                             match sky {
                                 Ok(s) => s.show(ui, shown.map.as_ref(), status),
                                 Err(err) => {
-                                    ui.label(RichText::new(err.as_str()).color(MUTED));
+                                    ui.label(RichText::new(err.as_str()).color(muted()));
                                 }
                             }
                         });
@@ -747,21 +752,21 @@ impl SetupHelper {
                 3 => {
                     card(ui, "Router and devices", |ui| {
                         if router_bypass {
-                            status_text(ui, MUTED, "Skipped — router is in bypass mode");
+                            status_text(ui, muted(), "Skipped — router is in bypass mode");
                             ui.label(
                                 RichText::new(
                                     "Your Starlink router's WiFi and device list are turned off in bypass mode because your own router handles the network.",
                                 )
-                                .color(TEXT)
+                                .color(crate::look::text())
                                 .size(13.0),
                             );
                         } else if !router_clients_read {
-                            status_text(ui, MUTED, "Open Network to load this");
+                            status_text(ui, muted(), "Open Network to load this");
                             ui.label(
                                 RichText::new(
                                     "Uplook asks your router about its devices only while Network is open.",
                                 )
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                             );
                             ui.add_space(8.0);
@@ -769,12 +774,12 @@ impl SetupHelper {
                                 action = SetupAction::OpenRouterSettings;
                             }
                         } else {
-                            status_text(ui, GOOD, "Your router is answering");
+                            status_text(ui, good(), "Your router is answering");
                             ui.label(
                                 RichText::new(format!(
                                     "Connected devices: {device_count} · Mesh nodes: {mesh_count}"
                                 ))
-                                .color(TEXT)
+                                .color(crate::look::text())
                                 .size(13.0),
                             );
                             ui.add_space(8.0);
@@ -790,7 +795,7 @@ impl SetupHelper {
                             RichText::new(
                                 "Running a speed test uses real data (often 100–500 MB or more) and may briefly slow other devices. Uplook never starts a speed test automatically.",
                             )
-                            .color(TEXT)
+                            .color(crate::look::text())
                             .size(13.0),
                         );
                         ui.add_space(10.0);
@@ -805,12 +810,12 @@ impl SetupHelper {
                             RichText::new(
                                 "Both are optional and stay off until you turn them on. Device alerts, outage notifications, and rules need background recording.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                         );
                         ui.add_space(10.0);
                         if demo_mode {
-                            status_text(ui, MUTED, "Demo mode — settings are simulated");
+                            status_text(ui, muted(), "Demo mode — settings are simulated");
                         } else {
                             let mut rec_on = !recording_off;
                             if ui
@@ -824,14 +829,14 @@ impl SetupHelper {
                                 } else {
                                     self.status_note = Some(match autostart::turn_on(dir) {
                                         Ok(()) => {
-                                            (GOOD, "Background recording turned on.".to_owned())
+                                            (good(), "Background recording turned on.".to_owned())
                                         }
-                                        Err(err) => (CRITICAL, err),
+                                        Err(err) => (critical(), err),
                                     });
                                 }
                             }
                             if let Some(problem) = &self.recorder_problem {
-                                ui.label(RichText::new(problem).color(CRITICAL).size(12.0));
+                                ui.label(RichText::new(problem).color(critical()).size(12.0));
                             }
                             let mut want_notif = notif_on;
                             if ui
@@ -841,7 +846,7 @@ impl SetupHelper {
                                 action = SetupAction::SetNotifications(want_notif);
                             }
                             if let Some(problem) = notifications.problem() {
-                                ui.label(RichText::new(problem).color(AMBER).size(12.0));
+                                ui.label(RichText::new(problem).color(amber()).size(12.0));
                             }
                             if let Some((c, msg)) = &self.status_note {
                                 ui.add_space(6.0);
@@ -887,12 +892,12 @@ impl SetupHelper {
                         };
                         let (sky_detail, sky_color) = match shown.map.as_deref() {
                             Some(map) => sky_blocked_summary(map, status),
-                            None => ("No obstruction map yet.".to_owned(), MUTED),
+                            None => ("No obstruction map yet.".to_owned(), muted()),
                         };
-                        let sky = if sky_color == MUTED {
+                        let sky = if sky_color == muted() {
                             Verdict::Unchecked
                         } else {
-                            check(sky_color == GOOD)
+                            check(sky_color == good())
                         };
                         let devices = format!("{device_count} devices connected.");
                         let router = if router_bypass {

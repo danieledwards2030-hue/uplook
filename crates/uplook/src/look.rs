@@ -1,88 +1,259 @@
-//! Material Design 3 dark theme tokens and shared UI components.
+//! Material Design 3 theme tokens (Dark, Light, and System) and shared UI components.
 
 use crate::feed::now_ms;
 use eframe::egui::{
     self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use uplook_cloud::router_write::write_private_json;
 use uplook_core::telemetry::TelemetrySample;
 
-// Material Design 3 neutral dark tonal surface hierarchy
-pub const CANVAS: Color32 = Color32::from_rgb(18, 19, 22); // Surface Dim
-pub const SURFACE: Color32 = Color32::from_rgb(27, 28, 31); // Surface Container Low (cards)
-pub const SURFACE_ALT: Color32 = Color32::from_rgb(33, 35, 39); // Surface Container (app bar / hover)
-pub const RAISED: Color32 = Color32::from_rgb(43, 45, 50); // Surface Container High
-pub const TRACK: Color32 = Color32::from_rgb(56, 59, 66); // Surface Container Highest
-pub const OUTLINE: Color32 = Color32::from_rgb(66, 70, 78); // Outline Variant
-pub const MUTED: Color32 = Color32::from_rgb(154, 160, 166); // On Surface Variant
-pub const TEXT: Color32 = Color32::from_rgb(227, 227, 227); // On Surface
+const THEME_FILE: &str = "theme.json";
 
-// Material Design 3 dark-mode color roles (Google Material 200/300 tones)
-pub const PRIMARY: Color32 = Color32::from_rgb(168, 199, 250);
-pub const ON_PRIMARY: Color32 = Color32::from_rgb(6, 46, 111);
-pub const SECONDARY_CONTAINER: Color32 = Color32::from_rgb(0, 74, 119);
-pub const ON_SECONDARY_CONTAINER: Color32 = Color32::from_rgb(194, 231, 255);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
 
-// Telemetry semantic colors (Material dark-mode 300 tones — legible, calm, non-neon)
-pub const DOWN: Color32 = Color32::from_rgb(138, 180, 248); // Blue 300
-pub const UP: Color32 = Color32::from_rgb(129, 201, 149); // Green 300
-pub const AMBER: Color32 = Color32::from_rgb(253, 214, 99); // Yellow 300
-pub const CRITICAL: Color32 = Color32::from_rgb(242, 139, 130); // Red 300
-pub const GOOD: Color32 = UP;
+#[derive(Serialize, Deserialize)]
+struct ThemeFile {
+    mode: ThemeMode,
+}
+
+pub fn load_theme_mode(folder: &Path) -> ThemeMode {
+    std::fs::read_to_string(folder.join(THEME_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ThemeFile>(&s).ok())
+        .map(|f| f.mode)
+        .unwrap_or_default()
+}
+
+pub fn save_theme_mode(folder: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    write_private_json(folder, THEME_FILE, &ThemeFile { mode })
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    canvas: Color32,
+    surface: Color32,
+    surface_alt: Color32,
+    raised: Color32,
+    track: Color32,
+    outline: Color32,
+    muted: Color32,
+    text: Color32,
+    primary: Color32,
+    on_primary: Color32,
+    secondary_container: Color32,
+    on_secondary_container: Color32,
+    down: Color32,
+    up: Color32,
+    amber: Color32,
+    critical: Color32,
+    good: Color32,
+    hover_fg: Color32,
+    on_amber: Color32,
+}
+
+const DARK_PALETTE: Palette = Palette {
+    canvas: Color32::from_rgb(18, 19, 22),
+    surface: Color32::from_rgb(27, 28, 31),
+    surface_alt: Color32::from_rgb(33, 35, 39),
+    raised: Color32::from_rgb(43, 45, 50),
+    track: Color32::from_rgb(56, 59, 66),
+    outline: Color32::from_rgb(66, 70, 78),
+    muted: Color32::from_rgb(154, 160, 166),
+    text: Color32::from_rgb(227, 227, 227),
+    primary: Color32::from_rgb(168, 199, 250),
+    on_primary: Color32::from_rgb(6, 46, 111),
+    secondary_container: Color32::from_rgb(0, 74, 119),
+    on_secondary_container: Color32::from_rgb(194, 231, 255),
+    down: Color32::from_rgb(138, 180, 248),
+    up: Color32::from_rgb(129, 201, 149),
+    amber: Color32::from_rgb(253, 214, 99),
+    critical: Color32::from_rgb(242, 139, 130),
+    good: Color32::from_rgb(129, 201, 149),
+    hover_fg: Color32::WHITE,
+    on_amber: Color32::from_rgb(20, 20, 22),
+};
+
+const LIGHT_PALETTE: Palette = Palette {
+    canvas: Color32::from_rgb(245, 246, 250),
+    surface: Color32::from_rgb(255, 255, 255),
+    surface_alt: Color32::from_rgb(236, 239, 245),
+    raised: Color32::from_rgb(226, 230, 239),
+    track: Color32::from_rgb(213, 219, 230),
+    outline: Color32::from_rgb(194, 201, 214),
+    muted: Color32::from_rgb(95, 99, 104),
+    text: Color32::from_rgb(31, 31, 31),
+    primary: Color32::from_rgb(26, 86, 219),
+    on_primary: Color32::from_rgb(255, 255, 255),
+    secondary_container: Color32::from_rgb(211, 227, 253),
+    on_secondary_container: Color32::from_rgb(4, 30, 73),
+    down: Color32::from_rgb(26, 115, 232),
+    up: Color32::from_rgb(24, 128, 56),
+    amber: Color32::from_rgb(176, 96, 0),
+    critical: Color32::from_rgb(197, 34, 31),
+    good: Color32::from_rgb(24, 128, 56),
+    hover_fg: Color32::from_rgb(17, 17, 17),
+    on_amber: Color32::from_rgb(255, 255, 255),
+};
+
+static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn is_light() -> bool {
+    IS_LIGHT.load(Ordering::Relaxed)
+}
+
+fn palette() -> &'static Palette {
+    if is_light() {
+        &LIGHT_PALETTE
+    } else {
+        &DARK_PALETTE
+    }
+}
+
+/// Fixed dark space backdrop used behind the 3D sky dome and satellite globe.
+pub const SPACE_BG: Color32 = Color32::from_rgb(18, 19, 22);
+
+pub fn canvas() -> Color32 {
+    palette().canvas
+}
+pub fn surface() -> Color32 {
+    palette().surface
+}
+pub fn surface_alt() -> Color32 {
+    palette().surface_alt
+}
+pub fn raised() -> Color32 {
+    palette().raised
+}
+pub fn track() -> Color32 {
+    palette().track
+}
+pub fn outline() -> Color32 {
+    palette().outline
+}
+pub fn muted() -> Color32 {
+    palette().muted
+}
+pub fn text() -> Color32 {
+    palette().text
+}
+pub fn primary() -> Color32 {
+    palette().primary
+}
+pub fn on_primary() -> Color32 {
+    palette().on_primary
+}
+pub fn secondary_container() -> Color32 {
+    palette().secondary_container
+}
+pub fn on_secondary_container() -> Color32 {
+    palette().on_secondary_container
+}
+pub fn down() -> Color32 {
+    palette().down
+}
+pub fn up() -> Color32 {
+    palette().up
+}
+pub fn amber() -> Color32 {
+    palette().amber
+}
+pub fn critical() -> Color32 {
+    palette().critical
+}
+pub fn good() -> Color32 {
+    palette().good
+}
+pub fn on_amber() -> Color32 {
+    palette().on_amber
+}
 
 const SPARK_MS: f64 = 90_000.0;
 
-/// Configures Material Design 3 dark visuals across egui.
-pub fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.global_style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(14.0, 6.0);
-        style.spacing.window_margin = Margin::same(20);
+fn apply_palette(style: &mut egui::Style, base: egui::Visuals, p: &Palette) {
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 6.0);
+    style.spacing.window_margin = Margin::same(20);
 
-        let v = &mut style.visuals;
-        v.panel_fill = CANVAS;
-        v.window_fill = SURFACE;
-        v.window_stroke = Stroke::new(1.0, OUTLINE.gamma_multiply(0.6));
-        v.window_corner_radius = CornerRadius::same(16);
-        v.extreme_bg_color = CANVAS;
-        v.faint_bg_color = SURFACE_ALT;
-        v.override_text_color = Some(TEXT);
+    let v = &mut style.visuals;
+    *v = base;
+    v.panel_fill = p.canvas;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0, p.outline.gamma_multiply(0.6));
+    v.window_corner_radius = CornerRadius::same(16);
+    v.extreme_bg_color = p.canvas;
+    v.faint_bg_color = p.surface_alt;
+    v.override_text_color = Some(p.text);
 
-        v.selection.bg_fill = SECONDARY_CONTAINER;
-        v.selection.stroke = Stroke::NONE;
+    v.selection.bg_fill = p.secondary_container;
+    v.selection.stroke = Stroke::NONE;
 
-        v.widgets.noninteractive.bg_fill = SURFACE;
-        v.widgets.noninteractive.weak_bg_fill = SURFACE;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, OUTLINE.gamma_multiply(0.5));
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-        v.widgets.noninteractive.corner_radius = CornerRadius::same(12);
+    v.widgets.noninteractive.bg_fill = p.surface;
+    v.widgets.noninteractive.weak_bg_fill = p.surface;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.outline.gamma_multiply(0.5));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(12);
 
-        v.widgets.inactive.bg_fill = SURFACE_ALT;
-        v.widgets.inactive.weak_bg_fill = SURFACE_ALT;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, OUTLINE);
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-        v.widgets.inactive.corner_radius = CornerRadius::same(10);
+    v.widgets.inactive.bg_fill = p.surface_alt;
+    v.widgets.inactive.weak_bg_fill = p.surface_alt;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.outline);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    v.widgets.inactive.corner_radius = CornerRadius::same(10);
 
-        v.widgets.hovered.bg_fill = RAISED;
-        v.widgets.hovered.weak_bg_fill = RAISED;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, OUTLINE);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.hovered.corner_radius = CornerRadius::same(10);
-        v.widgets.hovered.expansion = 0.0;
+    v.widgets.hovered.bg_fill = p.raised;
+    v.widgets.hovered.weak_bg_fill = p.raised;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.outline);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.hover_fg);
+    v.widgets.hovered.corner_radius = CornerRadius::same(10);
+    v.widgets.hovered.expansion = 0.0;
 
-        v.widgets.active.bg_fill = SECONDARY_CONTAINER;
-        v.widgets.active.weak_bg_fill = SECONDARY_CONTAINER;
-        v.widgets.active.bg_stroke = Stroke::NONE;
-        v.widgets.active.fg_stroke = Stroke::new(1.0, ON_SECONDARY_CONTAINER);
-        v.widgets.active.corner_radius = CornerRadius::same(10);
-        v.widgets.active.expansion = 0.0;
+    v.widgets.active.bg_fill = p.secondary_container;
+    v.widgets.active.weak_bg_fill = p.secondary_container;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.active.fg_stroke = Stroke::new(1.0, p.on_secondary_container);
+    v.widgets.active.corner_radius = CornerRadius::same(10);
+    v.widgets.active.expansion = 0.0;
 
-        v.widgets.open.bg_fill = RAISED;
-        v.widgets.open.weak_bg_fill = RAISED;
-        v.widgets.open.bg_stroke = Stroke::new(1.0, PRIMARY);
-        v.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.open.corner_radius = CornerRadius::same(10);
+    v.widgets.open.bg_fill = p.raised;
+    v.widgets.open.weak_bg_fill = p.raised;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, p.primary);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, p.hover_fg);
+    v.widgets.open.corner_radius = CornerRadius::same(10);
+}
+
+/// Configures Material Design 3 dark and light visuals in egui.
+pub fn configure_themes(ctx: &egui::Context) {
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        apply_palette(style, egui::Visuals::dark(), &DARK_PALETTE);
     });
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        apply_palette(style, egui::Visuals::light(), &LIGHT_PALETTE);
+    });
+}
+
+/// Applies the user's chosen theme mode and refreshes the active palette flag.
+pub fn sync_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let pref = match mode {
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::System => egui::ThemePreference::System,
+    };
+    ctx.set_theme(pref);
+    let light = match mode {
+        ThemeMode::Dark => false,
+        ThemeMode::Light => true,
+        ThemeMode::System => ctx.system_theme() == Some(egui::Theme::Light),
+    };
+    IS_LIGHT.store(light, Ordering::Relaxed);
 }
 
 /// Renders the exact app icon (`assets/icon.png`, exported from `assets/icon.svg`)
@@ -297,17 +468,17 @@ pub fn refresh_button(ui: &mut egui::Ui) -> egui::Response {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Refresh"));
     let p = ui.painter();
     if response.hovered() {
-        p.rect_filled(rect, CornerRadius::same(99), RAISED);
+        p.rect_filled(rect, CornerRadius::same(99), raised());
     }
     if response.has_focus() {
         p.rect_stroke(
             rect,
             CornerRadius::same(99),
-            Stroke::new(1.5, PRIMARY),
+            Stroke::new(1.5, primary()),
             StrokeKind::Inside,
         );
     }
-    let color = if response.hovered() { TEXT } else { MUTED };
+    let color = if response.hovered() { text() } else { muted() };
     refresh_icon(p, rect, color);
     response
 }
@@ -315,28 +486,28 @@ pub fn refresh_button(ui: &mut egui::Ui) -> egui::Response {
 /// Plain-language signal quality rating.
 pub fn signal_quality_label(q: Option<f64>) -> (&'static str, Color32) {
     match q {
-        None => ("Unavailable", MUTED),
-        Some(v) if v >= 0.85 => ("Excellent", GOOD),
-        Some(v) if v >= 0.65 => ("Good", GOOD),
-        Some(v) if v >= 0.40 => ("Fair", AMBER),
-        Some(_) => ("Weak", CRITICAL),
+        None => ("Unavailable", muted()),
+        Some(v) if v >= 0.85 => ("Excellent", good()),
+        Some(v) if v >= 0.65 => ("Good", good()),
+        Some(v) if v >= 0.40 => ("Fair", amber()),
+        Some(_) => ("Weak", critical()),
     }
 }
 
 /// Calm inline Sample data label shown on every page while signed out.
 pub fn sample_data_note(ui: &mut egui::Ui) {
     egui::Frame::new()
-        .fill(AMBER.gamma_multiply(0.10))
+        .fill(amber().gamma_multiply(0.10))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                dot(ui, AMBER);
+                dot(ui, amber());
                 ui.label(
                     RichText::new("Sample data — sign in from the top bar to see your own dish.")
-                        .color(TEXT)
+                        .color(text())
                         .size(12.5),
                 );
             });
@@ -378,9 +549,9 @@ pub fn chip(ui: &mut egui::Ui, color: Color32, text: &str) {
 /// Material 3 navigation pill tab.
 pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     let (fill, color) = if selected {
-        (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+        (secondary_container(), on_secondary_container())
     } else {
-        (Color32::TRANSPARENT, MUTED)
+        (Color32::TRANSPARENT, muted())
     };
     let resp = ui
         .add(
@@ -391,8 +562,12 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.has_focus() {
-        ui.painter()
-            .rect_stroke(resp.rect, 99, Stroke::new(1.5, PRIMARY), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            resp.rect,
+            99,
+            Stroke::new(1.5, primary()),
+            StrokeKind::Inside,
+        );
     }
     resp
 }
@@ -400,8 +575,8 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response
 /// Material 3 filled primary button.
 pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).strong().color(ON_PRIMARY))
-            .fill(PRIMARY)
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(on_primary()))
+            .fill(primary())
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(99)),
     )
@@ -411,9 +586,9 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// Material 3 outlined secondary button.
 pub fn outlined_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(PRIMARY))
+        egui::Button::new(RichText::new(label).size(12.5).color(primary()))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, OUTLINE))
+            .stroke(Stroke::new(1.0, outline()))
             .corner_radius(CornerRadius::same(99)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -422,7 +597,7 @@ pub fn outlined_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// Material 3 text button for subtle utility actions (e.g. Reset view).
 pub fn text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).color(PRIMARY))
+        egui::Button::new(RichText::new(label).size(12.0).color(primary()))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(99)),
@@ -439,7 +614,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     egui::Frame::new()
         .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, OUTLINE))
+        .stroke(Stroke::new(1.0, outline()))
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::same(2))
         .show(ui, |ui| {
@@ -448,9 +623,9 @@ pub fn segmented_control<T: Copy + PartialEq>(
                 let mut draw = |&(value, label): &(T, &str)| {
                     let selected = *current == value;
                     let (fill, color) = if selected {
-                        (SECONDARY_CONTAINER, ON_SECONDARY_CONTAINER)
+                        (secondary_container(), on_secondary_container())
                     } else {
-                        (Color32::TRANSPARENT, MUTED)
+                        (Color32::TRANSPARENT, muted())
                     };
                     let btn = egui::Button::new(RichText::new(label).size(12.0).color(color))
                         .fill(fill)
@@ -512,21 +687,21 @@ pub fn m3_slider(ui: &mut egui::Ui, value: &mut usize, max: usize, width: f32) -
         Pos2::new(track_left, cy - 2.0),
         Pos2::new(track_right, cy + 2.0),
     );
-    p.rect_filled(track_rect, 2.0, TRACK);
+    p.rect_filled(track_rect, 2.0, track());
 
     // Active track
     let active_rect = Rect::from_min_max(
         Pos2::new(track_left, cy - 2.0),
         Pos2::new(thumb_x, cy + 2.0),
     );
-    p.rect_filled(active_rect, 2.0, PRIMARY);
+    p.rect_filled(active_rect, 2.0, primary());
 
     // Subtle state layer on hover/drag
     if response.hovered() || response.dragged() {
-        p.circle_filled(Pos2::new(thumb_x, cy), 12.0, PRIMARY.gamma_multiply(0.16));
+        p.circle_filled(Pos2::new(thumb_x, cy), 12.0, primary().gamma_multiply(0.16));
     }
     // Crisp circular thumb
-    p.circle_filled(Pos2::new(thumb_x, cy), thumb_r, PRIMARY);
+    p.circle_filled(Pos2::new(thumb_x, cy), thumb_r, primary());
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -544,13 +719,13 @@ pub fn card_header<R>(
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     egui::Frame::new()
-        .fill(SURFACE)
+        .fill(surface())
         .corner_radius(CornerRadius::same(16))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
+                ui.label(RichText::new(title).size(15.0).strong().color(text()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Use an inner left-to-right container so controls stay in natural order
                     // and hug their content cleanly against the right edge.
@@ -567,7 +742,7 @@ pub fn card_header<R>(
 pub fn fact(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     let row = ui
         .horizontal(|ui| {
-            ui.label(RichText::new(label).color(MUTED).size(13.0));
+            ui.label(RichText::new(label).color(muted()).size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(value).color(color).size(13.0)).truncate());
             });
@@ -576,7 +751,7 @@ pub fn fact(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     ui.painter().hline(
         row.rect.x_range(),
         row.rect.bottom() + 4.0,
-        Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+        Stroke::new(1.0, outline().gamma_multiply(0.35)),
     );
     ui.add_space(4.0);
 }
@@ -584,12 +759,12 @@ pub fn fact(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
 /// A compact Material tonal readout box for summary strips and modals.
 pub fn kpi_box(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     egui::Frame::new()
-        .fill(SURFACE_ALT)
+        .fill(surface_alt())
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(label).color(MUTED).size(11.5));
+            ui.label(RichText::new(label).color(muted()).size(11.5));
             ui.add_space(2.0);
             ui.label(RichText::new(value).size(20.0).strong().color(color));
         });
@@ -601,7 +776,7 @@ pub struct Metric {
     pub name: &'static str,
     pub unit: &'static str,
     pub digits: usize,
-    pub color: Color32,
+    pub color: fn() -> Color32,
     pub of: fn(&TelemetrySample) -> Option<f64>,
 }
 
@@ -621,16 +796,16 @@ pub fn tile(
             .is_some_and(|rect| rect.contains(pos))
     });
 
-    let fill = if hovered { SURFACE_ALT } else { SURFACE };
+    let fill = if hovered { surface_alt() } else { surface() };
     let val_color = if dimmed {
-        TEXT.gamma_multiply(0.45)
+        text().gamma_multiply(0.45)
     } else {
-        TEXT
+        text()
     };
     let label_color = if dimmed {
-        MUTED.gamma_multiply(0.65)
+        muted().gamma_multiply(0.65)
     } else {
-        MUTED
+        muted()
     };
 
     let shown = egui::Frame::new()
@@ -662,7 +837,7 @@ pub fn tile(
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.has_focus() {
         ui.painter()
-            .rect_stroke(rect, 16, Stroke::new(1.5, PRIMARY), StrokeKind::Inside);
+            .rect_stroke(rect, 16, Stroke::new(1.5, primary()), StrokeKind::Inside);
     }
     response
 }
@@ -674,18 +849,18 @@ fn obstruction_bar(ui: &mut egui::Ui, percent: Option<f64>, dimmed: bool) {
         return;
     };
     let (mut color, caption) = match pct {
-        ..0.5 => (GOOD, "Clear sky"),
-        ..3.0 => (AMBER, "Minor"),
-        _ => (CRITICAL, "Obstructed"),
+        ..0.5 => (good(), "Clear sky"),
+        ..3.0 => (amber(), "Minor"),
+        _ => (critical(), "Obstructed"),
     };
     if dimmed {
-        color = MUTED.gamma_multiply(0.5);
+        color = muted().gamma_multiply(0.5);
     }
     let bar_rect = Rect::from_min_size(
         Pos2::new(rect.left(), rect.top() + 3.0),
         egui::vec2(rect.width(), 4.0),
     );
-    ui.painter().rect_filled(bar_rect, 2.0, TRACK);
+    ui.painter().rect_filled(bar_rect, 2.0, track());
     let fill_frac = ((pct / 10.0) as f32).clamp(0.03, 1.0);
     let filled = Rect::from_min_size(
         bar_rect.min,
@@ -698,9 +873,9 @@ fn obstruction_bar(ui: &mut egui::Ui, percent: Option<f64>, dimmed: bool) {
         if dimmed { "Last reading" } else { caption },
         egui::FontId::proportional(11.0),
         if dimmed {
-            MUTED.gamma_multiply(0.6)
+            muted().gamma_multiply(0.6)
         } else {
-            MUTED
+            muted()
         },
     );
 }
@@ -721,9 +896,9 @@ fn sparkline(ui: &mut egui::Ui, metric: &Metric, samples: &[TelemetrySample], di
         return;
     }
     let line_color = if dimmed {
-        metric.color.gamma_multiply(0.35)
+        (metric.color)().gamma_multiply(0.35)
     } else {
-        metric.color
+        (metric.color)()
     };
     // A steady reading is drawn through the middle, not along an edge.
     let span = (high - low).max(1e-6);

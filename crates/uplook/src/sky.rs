@@ -1,7 +1,7 @@
 //! The obstruction dome, drawn with OpenGL inside egui. The shaders and geometry
 //! come from the original's WebGL view, styled for a Material 3 dark surface.
 
-use crate::look::{CANVAS, MUTED, OUTLINE, PRIMARY};
+use crate::look::{SPACE_BG, muted, outline, primary};
 use eframe::glow::{self, HasContext};
 use eframe::{egui, egui_glow};
 use serde_json::Value;
@@ -278,7 +278,7 @@ impl Sky {
 
         // Recessed Material dark surface (no harsh border)
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 12.0, CANVAS);
+        painter.rect_filled(rect, 12.0, SPACE_BG);
 
         // Subtle neutral horizon ring beneath the dome
         self.horizon_ring(&painter, rect, &mvp);
@@ -314,9 +314,9 @@ impl Sky {
             }
         }
         if pts.len() >= 2 {
-            painter.line(pts, egui::Stroke::new(1.0, OUTLINE.gamma_multiply(0.55)));
+            painter.line(pts, egui::Stroke::new(1.0, outline().gamma_multiply(0.55)));
         }
-        let axis_stroke = egui::Stroke::new(1.0, OUTLINE.gamma_multiply(0.3));
+        let axis_stroke = egui::Stroke::new(1.0, outline().gamma_multiply(0.3));
         for (a, b) in [
             ([0.0, y, -ring_r], [0.0, y, ring_r]),
             ([-ring_r, y, 0.0], [ring_r, y, 0.0]),
@@ -334,7 +334,7 @@ impl Sky {
             let bearing = index as f32 * PI / 2.0;
             let world = [bearing.sin() * 1.24, y, -bearing.cos() * 1.24];
             if let Some(on_screen) = project(rect, mvp, world) {
-                let color = if index == 0 { PRIMARY } else { MUTED };
+                let color = if index == 0 { primary() } else { muted() };
                 painter.text(
                     on_screen,
                     egui::Align2::CENTER_CENTER,

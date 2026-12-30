@@ -5,7 +5,7 @@
 use crate::account::AccountFeed;
 use crate::device_prefs::HOST_THIS_LOWER;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, SURFACE_ALT, TEXT, card, outlined_button,
+    amber, card, critical, good, muted, outline, outlined_button, surface, surface_alt, text,
     text_button,
 };
 use crate::network;
@@ -523,13 +523,13 @@ impl RulesPanel {
     /// Nothing is changed until the user says so: the file may still be saved.
     fn unreadable(&mut self, ui: &mut egui::Ui, dir: &Path, why: &str) {
         card(ui, "Rules", |ui| {
-            ui.label(RichText::new(why).color(CRITICAL).size(12.5));
+            ui.label(RichText::new(why).color(critical()).size(12.5));
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "A device a rule paused stays paused until you unpause it under Devices. Starting over keeps the damaged file next to the new one.",
                 )
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
             );
             ui.add_space(8.0);
@@ -572,7 +572,7 @@ impl RulesPanel {
             card(ui, "Rules", |ui| {
                 ui.label(
                     RichText::new("Sign in to Starlink to create network rules.")
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.0),
                 );
             });
@@ -581,7 +581,7 @@ impl RulesPanel {
 
         if demo_mode {
             egui::Frame::new()
-                .fill(AMBER.gamma_multiply(0.12))
+                .fill(amber().gamma_multiply(0.12))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -590,15 +590,15 @@ impl RulesPanel {
                         RichText::new(
                             "Demo mode — showing sample rules. Changes here do not affect any real Starlink equipment.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(12.5),
                     );
                 });
             ui.add_space(8.0);
         } else if autostart::is_off(dir) {
             egui::Frame::new()
-                .fill(AMBER.gamma_multiply(0.14))
-                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                .fill(amber().gamma_multiply(0.14))
+                .stroke(Stroke::new(1.0, amber().gamma_multiply(0.5)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -606,7 +606,7 @@ impl RulesPanel {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("Background recording is off, so no rules will run.")
-                                .color(AMBER)
+                                .color(amber())
                                 .strong()
                                 .size(12.5),
                         );
@@ -640,7 +640,7 @@ impl RulesPanel {
 
         // Status / warning banner (every warning has a button for what to do next — item 14).
         if let Some((is_warn, msg)) = self.banner.clone() {
-            let color = if is_warn { AMBER } else { GOOD };
+            let color = if is_warn { amber() } else { good() };
             egui::Frame::new()
                 .fill(color.gamma_multiply(0.12))
                 .corner_radius(CornerRadius::same(10))
@@ -667,8 +667,8 @@ impl RulesPanel {
                     own.label.as_str()
                 };
                 egui::Frame::new()
-                    .fill(CRITICAL.gamma_multiply(0.12))
-                    .stroke(Stroke::new(1.0, CRITICAL.gamma_multiply(0.45)))
+                    .fill(critical().gamma_multiply(0.12))
+                    .stroke(Stroke::new(1.0, critical().gamma_multiply(0.45)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
@@ -678,7 +678,7 @@ impl RulesPanel {
                                 RichText::new(format!(
                                     "Still paused: {name}. Uplook will keep trying to release it."
                                 ))
-                                .color(CRITICAL)
+                                .color(critical())
                                 .size(12.5),
                             );
                             if self.manual_unpause_rx.is_some() {
@@ -719,15 +719,15 @@ impl RulesPanel {
         if dish_rules.needs_empty_confirm {
             let target_router = dish_rules.empty_confirm_router_id.as_deref().or(router_id);
             egui::Frame::new()
-                .fill(AMBER.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.5)))
+                .fill(amber().gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, amber().gamma_multiply(0.5)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("No saved device settings")
-                            .color(AMBER)
+                            .color(amber())
                             .strong()
                             .size(13.5),
                     );
@@ -736,7 +736,7 @@ impl RulesPanel {
                         RichText::new(
                             "Has any device on this router been renamed, paused or given a schedule?",
                         )
-                        .color(TEXT)
+                        .color(text())
                         .size(12.5),
                     );
                     ui.add_space(4.0);
@@ -744,7 +744,7 @@ impl RulesPanel {
                         RichText::new(
                             "Your router returned an empty saved-settings list, so rules are waiting for your answer. If you say no, Uplook remembers that for this router until it starts returning saved settings.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.0),
                     );
                     ui.add_space(8.0);
@@ -756,9 +756,9 @@ impl RulesPanel {
                                         RichText::new("No, let rules run")
                                             .size(12.0)
                                             .strong()
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 )
@@ -792,7 +792,7 @@ impl RulesPanel {
                     RichText::new(
                         "Rules are waiting for your router to return its saved device settings. Uplook looks again once a day.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
                 );
                 if outlined_button(ui, "Check again").clicked()
@@ -809,7 +809,7 @@ impl RulesPanel {
             card(ui, "Rules", |ui| {
                 ui.label(
                     RichText::new("Limit a device's data, time, or schedule.")
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.0),
                 );
                 ui.add_space(10.0);
@@ -832,7 +832,7 @@ impl RulesPanel {
                     RichText::new(
                         "A device can escape a rule by rejoining with a new private address.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
                 );
                 if outlined_button(ui, "New rule").clicked() {
@@ -853,26 +853,26 @@ impl RulesPanel {
                 .get(&rule.client_key)
                 .is_some_and(|p| p.overridden == Some(true));
             if !enabled {
-                (MUTED, "Off".to_owned())
+                (muted(), "Off".to_owned())
             } else if own.is_some_and(|o| o.pause_stopped()) {
-                (CRITICAL, PAUSE_STOPPED_MESSAGE.to_owned())
+                (critical(), PAUSE_STOPPED_MESSAGE.to_owned())
             } else if own.is_some_and(|o| o.still_paused) {
-                (CRITICAL, "Still paused".to_owned())
+                (critical(), "Still paused".to_owned())
             } else if own.is_some_and(|o| o.rule_paused) {
-                (AMBER, "Paused by rule".to_owned())
+                (amber(), "Paused by rule".to_owned())
             } else if own.is_some_and(|o| o.by_hand) {
-                (AMBER, "Paused by hand".to_owned())
+                (amber(), "Paused by hand".to_owned())
             } else if overridden {
                 (
-                    AMBER,
+                    amber(),
                     format!("Unpaused by you — {}", format_next_apply(rule, now_ms)),
                 )
             } else if !is_online {
-                (MUTED, "Will apply when it reconnects".to_owned())
+                (muted(), "Will apply when it reconnects".to_owned())
             } else if !rule.auto_pause {
-                (GOOD, "Notify only".to_owned())
+                (good(), "Notify only".to_owned())
             } else {
-                (GOOD, "Active".to_owned())
+                (good(), "Active".to_owned())
             }
         };
 
@@ -905,10 +905,10 @@ impl RulesPanel {
                             GroupAllowance::PerMember => "Per device",
                         };
                         let (hdr_color, hdr_text) = if !group_enabled {
-                            (MUTED, format!("Off · {mode_lbl}"))
+                            (muted(), format!("Off · {mode_lbl}"))
                         } else if paused_count > 0 {
                             (
-                                AMBER,
+                                amber(),
                                 format!(
                                     "{paused_count} of {} paused · {mode_lbl}",
                                     group.member_keys.len()
@@ -916,7 +916,7 @@ impl RulesPanel {
                             )
                         } else {
                             (
-                                GOOD,
+                                good(),
                                 format!("{} device(s) · {mode_lbl}", group.member_keys.len()),
                             )
                         };
@@ -983,7 +983,7 @@ impl RulesPanel {
                                 )
                             }
                         };
-                        ui.label(RichText::new(usage_line).color(MUTED).size(12.5));
+                        ui.label(RichText::new(usage_line).color(muted()).size(12.5));
                     }
                     if let Some(cd) = group.countdown_ms {
                         let cd_text = if group_enabled {
@@ -999,12 +999,12 @@ impl RulesPanel {
                         } else {
                             countdown_explanation(cd)
                         };
-                        ui.label(RichText::new(cd_text).color(MUTED).size(12.5));
+                        ui.label(RichText::new(cd_text).color(muted()).size(12.5));
                     }
                     if let Some(sched) = &group.schedule {
                         ui.label(
                             RichText::new(format_schedule_summary(sched, now_ms))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                         );
                     }
@@ -1033,7 +1033,7 @@ impl RulesPanel {
                                     status_for(r, m_enabled, is_online)
                                 }
                                 None => (
-                                    MUTED,
+                                    muted(),
                                     if group_enabled {
                                         if is_online {
                                             "Active".to_owned()
@@ -1061,7 +1061,7 @@ impl RulesPanel {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("• {member_label}{offline_tag}:"))
-                                        .color(TEXT)
+                                        .color(text())
                                         .size(12.0),
                                 );
                                 ui.label(
@@ -1155,7 +1155,7 @@ impl RulesPanel {
                                 format_allowance(used),
                                 format_allowance(rule.allocation_bytes)
                             ))
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                         );
                     }
@@ -1171,13 +1171,13 @@ impl RulesPanel {
                         } else {
                             countdown_explanation(cd)
                         };
-                        ui.label(RichText::new(text).color(MUTED).size(12.5));
+                        ui.label(RichText::new(text).color(muted()).size(12.5));
                     }
                     // Item 15: show days, times, and next change!
                     if let Some(sched) = &rule.schedule {
                         ui.label(
                             RichText::new(format_schedule_summary(sched, now_ms))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.5),
                         );
                     }
@@ -1186,7 +1186,7 @@ impl RulesPanel {
                             RichText::new(
                                 "Notify only — this rule won't pause the device automatically.",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.0),
                         );
                     }
@@ -1196,7 +1196,7 @@ impl RulesPanel {
                             RichText::new(
                                 "Dish isn't reachable right now — doesn't count as a failed try.",
                             )
-                            .color(AMBER)
+                            .color(amber())
                             .size(12.0),
                         );
                     }
@@ -1208,7 +1208,7 @@ impl RulesPanel {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(PAUSE_STOPPED_MESSAGE)
-                                    .color(CRITICAL)
+                                    .color(critical())
                                     .size(12.0),
                             );
                             if outlined_button(ui, "Retry pause").clicked() {
@@ -1264,7 +1264,7 @@ impl RulesPanel {
                         );
                     });
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Devices in group").color(TEXT).size(12.5));
+                    ui.label(RichText::new("Devices in group").color(text()).size(12.5));
                     let mut live_keys = HashSet::new();
                     for c in live_devices {
                         let ck = network::key(c);
@@ -1274,7 +1274,7 @@ impl RulesPanel {
                             // Item 13: show This Mac as protected and not selectable.
                             ui.label(
                                 RichText::new(format!("{nm} (protected — {HOST_THIS_LOWER})"))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                             );
                         } else {
@@ -1324,7 +1324,7 @@ impl RulesPanel {
                     }
                 } else {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Device").color(TEXT).size(12.5));
+                        ui.label(RichText::new("Device").color(text()).size(12.5));
                         egui::ComboBox::from_id_salt("rule_device_picker")
                             .selected_text(&form.label)
                             .show_ui(ui, |ui| {
@@ -1387,7 +1387,7 @@ impl RulesPanel {
                             RichText::new(
                                 "This device already has a rule — saving will update it.",
                             )
-                            .color(AMBER)
+                            .color(amber())
                             .size(12.0),
                         );
                     }
@@ -1399,14 +1399,14 @@ impl RulesPanel {
                     RichText::new(
                         "A device can escape a rule by rejoining with a new private address.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
                 );
                 ui.label(
                     RichText::new(
                         "Usage is counted every 5 minutes, so a limit can overshoot. Rules don't run while this computer is asleep, offline, or signed out.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(11.5),
                 );
                 ui.add_space(8.0);
@@ -1470,7 +1470,7 @@ impl RulesPanel {
                                 ui.add(egui::DragValue::new(&mut form.monthly_day).range(1..=31));
                                 ui.label(
                                     RichText::new("(shorter months use the last day)")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(11.5),
                                 );
                             });
@@ -1479,7 +1479,7 @@ impl RulesPanel {
                             RichText::new(
                                 "Starts counting from the router's reading when you save (usage before now isn't counted).",
                             )
-                            .color(MUTED)
+                            .color(muted())
                             .size(11.5),
                         );
                     });
@@ -1499,7 +1499,7 @@ impl RulesPanel {
                         if let Some(cd) = form.build_countdown_ms() {
                             ui.label(
                                 RichText::new(countdown_explanation(cd))
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(12.0),
                             );
                         }
@@ -1543,7 +1543,7 @@ impl RulesPanel {
                             );
                             ui.label(
                                 RichText::new("(24-hour, e.g. 22:00)")
-                                    .color(MUTED)
+                                    .color(muted())
                                     .size(11.5),
                             );
                         });
@@ -1558,7 +1558,7 @@ impl RulesPanel {
                         RichText::new(
                             "Notify only — this rule won't pause the device automatically.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(12.0),
                     );
                 }
@@ -1568,25 +1568,25 @@ impl RulesPanel {
                 if !summary.is_empty() || immediate_warn.is_some() {
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(SURFACE_ALT)
+                        .fill(surface_alt())
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("Summary").strong().color(TEXT).size(12.0));
+                            ui.label(RichText::new("Summary").strong().color(text()).size(12.0));
                             for line in summary {
-                                ui.label(RichText::new(line).color(MUTED).size(12.0));
+                                ui.label(RichText::new(line).color(muted()).size(12.0));
                             }
                             if let Some(warn) = immediate_warn {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(warn).color(AMBER).strong().size(12.0));
+                                ui.label(RichText::new(warn).color(amber()).strong().size(12.0));
                             }
                         });
                 }
 
                 if let Some(err) = &self.form_error {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                    ui.label(RichText::new(err).color(critical()).size(12.0));
                 }
 
                 ui.add_space(10.0);
@@ -1755,8 +1755,8 @@ impl RulesPanel {
             egui::Modal::new(egui::Id::unique("confirm_delete_rule"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1766,31 +1766,31 @@ impl RulesPanel {
                         RichText::new(format!("Delete {}?", pending.label))
                             .size(18.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("This rule currently has paused:")
-                            .color(TEXT)
+                            .color(text())
                             .size(13.0),
                     );
                     for dev in &pending.paused_devices {
                         ui.label(
                             RichText::new(format!("• {}", dev.label))
-                                .color(AMBER)
+                                .color(amber())
                                 .size(13.0),
                         );
                     }
                     if let Some(err) = &pending.error {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(err).color(CRITICAL).size(12.5));
+                        ui.label(RichText::new(err).color(critical()).size(12.5));
                     }
                     ui.add_space(14.0);
                     let releasing = self.release_rx.is_some();
                     ui.horizontal_wrapped(|ui| {
                         if releasing {
                             ui.spinner();
-                            ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
+                            ui.label(RichText::new("Releasing…").color(muted()).size(12.5));
                         } else {
                             if outlined_button(ui, "Release and delete").clicked()
                                 && let Some(feed) = account
@@ -1808,9 +1808,9 @@ impl RulesPanel {
                                     egui::Button::new(
                                         RichText::new("Keep paused and delete")
                                             .size(12.5)
-                                            .color(Color32::from_rgb(20, 20, 22)),
+                                            .color(crate::look::on_amber()),
                                     )
-                                    .fill(AMBER)
+                                    .fill(amber())
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(99)),
                                 )

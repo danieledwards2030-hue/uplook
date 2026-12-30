@@ -4,8 +4,9 @@
 use crate::account::AccountFeed;
 use crate::alerts::Alerts;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, fact, outlined_button,
-    primary_button, sample_data_note, status_text, text_button, time_since,
+    ThemeMode, amber, card, critical, fact, good, muted, outline, outlined_button, primary_button,
+    sample_data_note, save_theme_mode, segmented_control, status_text, surface, text, text_button,
+    time_since,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::PathBuf;
@@ -92,6 +93,7 @@ impl Settings {
         dish_name: Option<&str>,
         plan: Option<&ServiceLine>,
         alerts: &mut Alerts,
+        theme_mode: &mut ThemeMode,
         account: Option<&AccountFeed>,
     ) -> SettingsAction {
         self.refresh_recorder(ui.ctx());
@@ -107,9 +109,9 @@ impl Settings {
             card(ui, "Account & plan", |ui| {
                 if demo_mode {
                     if let Some(name) = dish_name {
-                        fact(ui, "Demo dish", name, TEXT);
+                        fact(ui, "Demo dish", name, text());
                     }
-                    fact(ui, "Plan", "Residential Unlimited (Demo)", TEXT);
+                    fact(ui, "Plan", "Residential Unlimited (Demo)", text());
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -122,7 +124,7 @@ impl Settings {
                     });
                 } else if signed_in {
                     if let Some(name) = dish_name {
-                        fact(ui, "Active dish", name, TEXT);
+                        fact(ui, "Active dish", name, text());
                     }
                     let plan_name = plan
                         .and_then(|l| {
@@ -131,7 +133,7 @@ impl Settings {
                                 .or_else(|| l.plan["displayName"].as_str())
                         })
                         .unwrap_or("Loading…");
-                    fact(ui, "Plan", plan_name, TEXT);
+                    fact(ui, "Plan", plan_name, text());
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -148,7 +150,7 @@ impl Settings {
                             "Your Starlink login has expired, so background recording is waiting. \
                              Use Sign in again in the top bar to reconnect.",
                         )
-                        .color(AMBER)
+                        .color(amber())
                         .size(13.0),
                     );
                     ui.add_space(8.0);
@@ -161,7 +163,7 @@ impl Settings {
                             "You are viewing sample data. Use Sign in in the top bar to connect \
                              your Starlink account and view your plan.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.0),
                     );
                     ui.add_space(8.0);
@@ -180,7 +182,7 @@ impl Settings {
                         RichText::new(
                             "Snow melt, sleep schedule, software updates, and dish maintenance for the active dish.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.0),
                     );
                     if outlined_button(ui, "Dish settings").clicked() {
@@ -197,7 +199,7 @@ impl Settings {
                         RichText::new(
                             "Router details, reboot, and redacted debug data for the active dish's main router.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(13.0),
                     );
                     if outlined_button(ui, "Router settings").clicked() {
@@ -235,7 +237,7 @@ impl Settings {
                     "Shared with the alert bell. Notifications are throttled per alert across both the app and background recorder."
                 };
                 ui.add_space(4.0);
-                ui.label(RichText::new(note).color(MUTED).size(12.0));
+                ui.label(RichText::new(note).color(muted()).size(12.0));
                 #[cfg(all(target_os = "macos", feature = "app-store"))]
                 if let Some(folder) = &self.folder {
                     let rec_off = autostart::is_off(folder);
@@ -244,15 +246,15 @@ impl Settings {
                         ui.add_space(4.0);
                         status_text(
                             ui,
-                            AMBER,
+                            amber(),
                             "Notifications need background recording to be turned on.",
                         );
                     } else if let Some(st) = uplook_recorder::notify::load_auth_status(folder) {
                         ui.add_space(4.0);
                         let color = match st.status.as_str() {
-                            "Authorized" | "Provisional" => GOOD,
-                            "Denied" => CRITICAL,
-                            _ => AMBER,
+                            "Authorized" | "Provisional" => good(),
+                            "Denied" => critical(),
+                            _ => amber(),
                         };
                         let text = match st.error {
                             Some(err) => format!("Uplook Recorder: {} ({err})", st.status),
@@ -264,7 +266,7 @@ impl Settings {
                         }
                     } else if enabled {
                         ui.add_space(4.0);
-                        status_text(ui, MUTED, "Checking permission with Uplook Recorder…");
+                        status_text(ui, muted(), "Checking permission with Uplook Recorder…");
                     }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -288,14 +290,14 @@ impl Settings {
                 let Some(folder) = self.folder.clone() else {
                     ui.label(
                         RichText::new("This system names no folder to keep history in.")
-                            .color(MUTED),
+                            .color(muted()),
                     );
                     return;
                 };
                 if !autostart::SUPPORTED {
                     ui.label(
                         RichText::new("Recording in the background is not set up for this system yet.")
-                            .color(MUTED),
+                            .color(muted()),
                     );
                     return;
                 }
@@ -322,7 +324,7 @@ impl Settings {
                     ui.add_space(4.0);
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         "Finish setup (Import or Start fresh) before turning on background recording.",
                     );
                 }
@@ -330,7 +332,7 @@ impl Settings {
                     ui.add_space(4.0);
                     status_text(
                         ui,
-                        AMBER,
+                        amber(),
                         "Turned off in System Settings (General → Login Items). Turn it back on there to resume.",
                     );
                     #[cfg(all(target_os = "macos", feature = "app-store"))]
@@ -346,7 +348,7 @@ impl Settings {
                 if let Some(problem) = &self.recorder_problem
                     && !sys_disabled
                 {
-                    ui.label(RichText::new(problem).color(CRITICAL).size(12.5));
+                    ui.label(RichText::new(problem).color(critical()).size(12.5));
                 }
                 let read = self
                     .report
@@ -355,11 +357,11 @@ impl Settings {
                         format!("Last saved {}", time_since(at))
                     });
                 let (color, text) = match (&self.report.problem, self.running) {
-                    _ if !on => (MUTED, format!("Off  ·  {read}")),
-                    _ if login_expired => (AMBER, format!("Waiting for you to sign in  ·  {read}")),
-                    (Some(problem), _) => (AMBER, format!("{problem}  ·  {read}")),
-                    (None, true) => (GOOD, format!("Recording  ·  {read}")),
-                    (None, false) => (AMBER, format!("Not running  ·  {read}")),
+                    _ if !on => (muted(), format!("Off  ·  {read}")),
+                    _ if login_expired => (amber(), format!("Waiting for you to sign in  ·  {read}")),
+                    (Some(problem), _) => (amber(), format!("{problem}  ·  {read}")),
+                    (None, true) => (good(), format!("Recording  ·  {read}")),
+                    (None, false) => (amber(), format!("Not running  ·  {read}")),
                 };
                 ui.add_space(4.0);
                 status_text(ui, color, &text);
@@ -390,7 +392,7 @@ impl Settings {
                              recorder has stopped so the Mac App Store version can safely copy your data. \
                              This folder and your saved login are not changed.",
                         )
-                        .color(MUTED)
+                        .color(muted())
                         .size(12.5),
                     );
                     if let Some(folder) = self.folder.clone() {
@@ -399,7 +401,7 @@ impl Settings {
                             ui.add_space(4.0);
                             status_text(
                                 ui,
-                                AMBER,
+                                amber(),
                                 &format!(
                                     "{} device(s) are currently paused by rules. Release them first if you want them online during the move.",
                                     paused_now.len()
@@ -413,7 +415,7 @@ impl Settings {
                                 ui.spinner();
                                 ui.label(
                                     RichText::new("Stopping background recorder…")
-                                        .color(MUTED)
+                                        .color(muted())
                                         .size(12.5),
                                 );
                             } else if outlined_button(ui, "Prepare to move").clicked() {
@@ -431,22 +433,47 @@ impl Settings {
                     }
                     if let Some((ok, msg)) = &self.prepare_move_status {
                         ui.add_space(6.0);
-                        status_text(ui, if *ok { GOOD } else { CRITICAL }, msg);
+                        status_text(ui, if *ok { good() } else { critical() }, msg);
                     }
                 });
             }
 
             ui.add_space(12.0);
 
+            // Appearance
+            card(ui, "Appearance", |ui| {
+                const MODES: [(ThemeMode, &str); 3] = [
+                    (ThemeMode::Dark, "Dark"),
+                    (ThemeMode::Light, "Light"),
+                    (ThemeMode::System, "System"),
+                ];
+                let before = *theme_mode;
+                segmented_control(ui, theme_mode, &MODES);
+                if *theme_mode != before {
+                    crate::look::sync_theme(ui.ctx(), *theme_mode);
+                    if let Some(folder) = &self.folder {
+                        let _ = save_theme_mode(folder, *theme_mode);
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("System follows your operating system's appearance setting.")
+                        .color(muted())
+                        .size(12.0),
+                );
+            });
+
+            ui.add_space(12.0);
+
             // About
             card(ui, "About", |ui| {
-                fact(ui, "App", concat!("Uplook ", env!("CARGO_PKG_VERSION")), TEXT);
+                fact(ui, "App", concat!("Uplook ", env!("CARGO_PKG_VERSION")), text());
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
                         "Unofficial desktop monitor for Starlink. Not affiliated with SpaceX or Starlink.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.5),
                 );
                 ui.add_space(6.0);
@@ -456,7 +483,7 @@ impl Settings {
                          device names, and settings are stored unencrypted inside Uplook's \
                          private app folder.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
                 );
                 ui.add_space(6.0);
@@ -481,8 +508,8 @@ impl Settings {
             let modal = egui::Modal::new(egui::Id::unique("confirm_signout"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -492,7 +519,7 @@ impl Settings {
                         RichText::new("Sign out of Starlink?")
                             .size(18.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(8.0);
                     ui.label(
@@ -500,28 +527,28 @@ impl Settings {
                             "Signing out stops background recording and removes your saved login \
                              from this computer. Your recorded history stays on disk.",
                         )
-                        .color(TEXT)
+                        .color(text())
                         .size(13.0),
                     );
                     if !paused_now.is_empty() {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("These devices are currently paused by rules:")
-                                .color(AMBER)
+                                .color(amber())
                                 .size(12.5)
                                 .strong(),
                         );
                         for dev in &paused_now {
                             ui.label(
                                 RichText::new(format!("• {}", dev.label))
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(12.5),
                             );
                         }
                     }
                     if let Some(err) = &self.release_error {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(err).color(CRITICAL).size(12.5));
+                        ui.label(RichText::new(err).color(critical()).size(12.5));
                     }
                     ui.add_space(16.0);
                     let releasing = self.release_rx.is_some();
@@ -530,7 +557,7 @@ impl Settings {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             if releasing {
                                 ui.spinner();
-                                ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
+                                ui.label(RichText::new("Releasing…").color(muted()).size(12.5));
                             } else {
                                 if ui
                                     .add(
@@ -538,9 +565,9 @@ impl Settings {
                                             RichText::new("Sign out")
                                                 .size(12.5)
                                                 .strong()
-                                                .color(egui::Color32::from_rgb(20, 20, 22)),
+                                                .color(crate::look::on_amber()),
                                         )
-                                        .fill(CRITICAL)
+                                        .fill(critical())
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(99)),
                                     )
@@ -652,37 +679,37 @@ impl Settings {
             egui::Modal::new(egui::Id::unique("confirm_release_before_settings"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
                 .show(ui.ctx(), |ui| {
                     ui.set_width(420.0);
-                    ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                    ui.label(RichText::new(title).size(17.0).strong().color(text()));
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("These devices are currently paused by rules:")
-                            .color(TEXT)
+                            .color(text())
                             .size(13.0),
                     );
                     for dev in &self.paused_devices {
                         ui.label(
                             RichText::new(format!("• {}", dev.label))
-                                .color(AMBER)
+                                .color(amber())
                                 .size(13.0),
                         );
                     }
                     if let Some(err) = &self.release_error {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(err).color(CRITICAL).size(12.5));
+                        ui.label(RichText::new(err).color(critical()).size(12.5));
                     }
                     ui.add_space(14.0);
                     let releasing = self.release_rx.is_some();
                     ui.horizontal(|ui| {
                         if releasing {
                             ui.spinner();
-                            ui.label(RichText::new("Releasing…").color(MUTED).size(12.5));
+                            ui.label(RichText::new("Releasing…").color(muted()).size(12.5));
                         } else {
                             if outlined_button(ui, "Release and continue").clicked()
                                 && let (Some(feed), Some(folder)) = (account, &self.folder)

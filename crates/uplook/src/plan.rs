@@ -3,7 +3,7 @@
 use crate::charts::{BarSeries, bar_chart};
 use crate::insights::{cycle_forecast, date};
 use crate::look::{
-    AMBER, DOWN, GOOD, MUTED, TEXT, TRACK, card, chip, fact, outlined_button, segmented_control,
+    amber, card, chip, down, fact, good, muted, outlined_button, segmented_control, text, track,
 };
 use chrono::{Days, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
@@ -46,33 +46,33 @@ impl Plan {
 
     fn service(&mut self, ui: &mut egui::Ui, plan: &Value) {
         if !plan.is_object() {
-            ui.label(RichText::new("Starlink did not send your plan's details.").color(MUTED));
+            ui.label(RichText::new("Starlink did not send your plan's details.").color(muted()));
             return;
         }
         let of = |value: &Value| value.as_str().unwrap_or("—").to_owned();
         let subscription = &plan["subscription"];
-        fact(ui, "Plan", &of(&subscription["productDescription"]), TEXT);
+        fact(ui, "Plan", &of(&subscription["productDescription"]), text());
         if let Some(active) = subscription["active"].as_bool() {
             fact(
                 ui,
                 "Active",
                 if active { "yes" } else { "no" },
-                if active { GOOD } else { AMBER },
+                if active { good() } else { amber() },
             );
         }
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(RichText::new("Details").color(MUTED).size(12.5))
+        egui::CollapsingHeader::new(RichText::new("Details").color(muted()).size(12.5))
             .id_salt("plan_service_details")
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let since = shown(date(&subscription["startDate"]), "%B %-d, %Y");
-                fact(ui, "Active since", &since, TEXT);
+                fact(ui, "Active since", &since, text());
                 if self.personal {
-                    fact(ui, "Service line", &of(&plan["serviceLineNumber"]), TEXT);
-                    fact(ui, "Account", &of(&plan["accountReferenceId"]), TEXT);
+                    fact(ui, "Service line", &of(&plan["serviceLineNumber"]), text());
+                    fact(ui, "Account", &of(&plan["accountReferenceId"]), text());
                     let address = &plan["serviceAddress"]["formattedAddress"];
-                    fact(ui, "Address", &of(address), TEXT);
+                    fact(ui, "Address", &of(address), text());
                 }
                 ui.add_space(4.0);
                 let label = if self.personal {
@@ -92,7 +92,9 @@ impl Plan {
         let cycles = cycles.map_or(&[][..], Vec::as_slice);
         self.back = self.back.min(cycles.len().saturating_sub(1));
         let Some(cycle) = cycles.iter().rev().nth(self.back) else {
-            ui.label(RichText::new("Starlink has not reported a billing cycle yet.").color(MUTED));
+            ui.label(
+                RichText::new("Starlink has not reported a billing cycle yet.").color(muted()),
+            );
             return;
         };
         let labels: Vec<String> = cycles
@@ -120,7 +122,7 @@ impl Plan {
             if let Some(lim) = limit
                 && lim >= UNLIMITED_GB
             {
-                chip(ui, GOOD, "Unlimited");
+                chip(ui, good(), "Unlimited");
             }
         });
         let allowance = match limit {
@@ -129,7 +131,7 @@ impl Plan {
             _ => "used".to_owned(),
         };
         let (from, to) = (shown(start, "%b %-d"), shown(end, "%b %-d, %Y"));
-        ui.label(RichText::new(format!("{allowance}  ·  {from} to {to}")).color(MUTED));
+        ui.label(RichText::new(format!("{allowance}  ·  {from} to {to}")).color(muted()));
 
         if let Some(lim) = limit
             && lim > 0.0
@@ -139,10 +141,10 @@ impl Plan {
             let frac = (used / lim).clamp(0.0, 1.0) as f32;
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, TRACK);
+            ui.painter().rect_filled(rect, 3.0, track());
             let filled =
                 egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height()));
-            let bar_color = if frac > 0.9 { AMBER } else { DOWN };
+            let bar_color = if frac > 0.9 { amber() } else { down() };
             ui.painter().rect_filled(filled, 3.0, bar_color);
         }
 
@@ -154,7 +156,7 @@ impl Plan {
             .sum();
         if over > 0.0 {
             ui.add_space(6.0);
-            fact(ui, "Over the allowance", &gb(over), AMBER);
+            fact(ui, "Over the allowance", &gb(over), amber());
         }
         if self.back == 0
             && let Some(ahead) = cycle_forecast(usage)
@@ -170,7 +172,7 @@ impl Plan {
                 "Measured by Starlink. What you were charged is not here: Starlink keeps \
                  invoices on its website.",
             )
-            .color(MUTED)
+            .color(muted())
             .size(12.0),
         );
     }
@@ -209,7 +211,7 @@ fn days(ui: &mut egui::Ui, start: Option<NaiveDate>, daily: &Value) {
         |v| format!("{v:.2} GB"),
         &[BarSeries {
             label: "GB",
-            color: DOWN,
+            color: down(),
             values: &values,
         }],
     );

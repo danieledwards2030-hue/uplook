@@ -6,8 +6,8 @@ use crate::charts::{BarSeries, bar_chart};
 use crate::events::{alerts, row as event_row};
 use crate::feed::now_ms;
 use crate::look::{
-    AMBER, CRITICAL, DOWN, GOOD, MUTED, OUTLINE, TEXT, UP, card, card_header, kpi_box,
-    outlined_button, sample_data_note, segmented_control,
+    amber, card, card_header, critical, down, good, kpi_box, muted, outline, outlined_button,
+    sample_data_note, segmented_control, text, up,
 };
 use crate::plan::gb;
 use chrono::{DateTime, Local};
@@ -118,7 +118,7 @@ impl Activity {
                     format!("Showing last readings from {}.", crate::look::time_since(at))
                 });
                 egui::Frame::new()
-                    .fill(AMBER.gamma_multiply(0.12))
+                    .fill(amber().gamma_multiply(0.12))
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
@@ -126,14 +126,14 @@ impl Activity {
                         ui.label(
                             RichText::new("Your Starlink login expired")
                                 .strong()
-                                .color(AMBER)
+                                .color(amber())
                                 .size(13.0),
                         );
                         ui.label(
                             RichText::new(format!(
                                 "Background recording has stopped. {last} Use Sign in again in the top bar to reconnect."
                             ))
-                            .color(TEXT)
+                            .color(text())
                             .size(12.5),
                         );
                     });
@@ -150,7 +150,7 @@ impl Activity {
                 }
                 card(ui, "Active alerts", |ui| {
                     if login_expired && !shown.status.is_object() {
-                        ui.label(RichText::new("No readings received yet.").color(MUTED));
+                        ui.label(RichText::new("No readings received yet.").color(muted()));
                     } else {
                         alerts(ui, &shown.status, AlertSource::Dish);
                     }
@@ -202,7 +202,7 @@ impl Activity {
             // Recorded history section
             if fake_mode {
                 card(ui, "Recorded history", |ui| {
-                    ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
+                    ui.label(RichText::new("Nothing was recorded in this time.").color(muted()));
                 });
             } else if let Some(dish_id) = dish {
                 self.pattern.show(ui, dish_id);
@@ -215,7 +215,7 @@ impl Activity {
                     }
                     Some(Err(error)) => {
                         card(ui, "Recorded history", |ui| {
-                            ui.label(RichText::new(error).color(CRITICAL));
+                            ui.label(RichText::new(error).color(critical()));
                         });
                     }
                     Some(Ok(loaded)) if loaded.dish == dish_id => figures(ui, loaded),
@@ -233,7 +233,7 @@ impl Activity {
                         "Sign in from the top bar to record energy, data usage, and latency \
                          over hours, days, weeks, and months in the background."
                     };
-                    ui.label(RichText::new(msg).color(MUTED).size(13.0));
+                    ui.label(RichText::new(msg).color(muted()).size(13.0));
                 });
             }
         });
@@ -264,7 +264,7 @@ impl Activity {
 
 fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
     if events.is_empty() {
-        ui.label(RichText::new("No events or outages in this time range.").color(MUTED));
+        ui.label(RichText::new("No events or outages in this time range.").color(muted()));
         return;
     }
     let is_real_outage = |e: &OutageEvent| {
@@ -285,7 +285,7 @@ fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
              was recording.",
             crate::look::duration(lost)
         ))
-        .color(MUTED)
+        .color(muted())
         .size(12.5),
     );
     ui.add_space(8.0);
@@ -300,7 +300,7 @@ fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
             ui.painter().hline(
                 rect.x_range(),
                 rect.top(),
-                Stroke::new(1.0, OUTLINE.gamma_multiply(0.35)),
+                Stroke::new(1.0, outline().gamma_multiply(0.35)),
             );
             ui.add_space(6.0);
         }
@@ -313,7 +313,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
     let (energy, latency) = (&loaded.energy, &loaded.latency);
     if energy.coverage.sampled_seconds == 0.0 {
         card(ui, "Recorded history", |ui| {
-            ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
+            ui.label(RichText::new("Nothing was recorded in this time.").color(muted()));
         });
         if !loaded.archived_months.is_empty() {
             ui.add_space(10.0);
@@ -323,9 +323,9 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
     }
     let ms = |value: Option<f64>| value.map_or("—".into(), |ms| format!("{ms:.0} ms"));
     let grade = match latency.grade.color() {
-        GradeColor::Good => GOOD,
-        GradeColor::Warm => AMBER,
-        GradeColor::Critical => CRITICAL,
+        GradeColor::Good => good(),
+        GradeColor::Warm => amber(),
+        GradeColor::Critical => critical(),
     };
     let narrow = ui.available_width() < 760.0;
     let cols = if narrow { 3 } else { 5 };
@@ -337,20 +337,20 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
                     &mut columns[0],
                     "Energy",
                     &format!("{:.2} kWh", energy.total_kwh),
-                    AMBER,
+                    amber(),
                 );
                 kpi_box(
                     &mut columns[1],
                     "Downloaded",
                     &gb(energy.total_down_gb),
-                    DOWN,
+                    down(),
                 );
-                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), UP);
+                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), up());
                 kpi_box(
                     &mut columns[3],
                     "Typical latency",
                     &ms(latency.dish.p50),
-                    TEXT,
+                    text(),
                 );
                 kpi_box(
                     &mut columns[4],
@@ -365,15 +365,15 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
                     &mut columns[0],
                     "Energy",
                     &format!("{:.2} kWh", energy.total_kwh),
-                    AMBER,
+                    amber(),
                 );
                 kpi_box(
                     &mut columns[1],
                     "Downloaded",
                     &gb(energy.total_down_gb),
-                    DOWN,
+                    down(),
                 );
-                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), UP);
+                kpi_box(&mut columns[2], "Uploaded", &gb(energy.total_up_gb), up());
             });
             ui.add_space(8.0);
             ui.columns(2, |columns| {
@@ -381,7 +381,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
                     &mut columns[0],
                     "Typical latency",
                     &ms(latency.dish.p50),
-                    TEXT,
+                    text(),
                 );
                 kpi_box(
                     &mut columns[1],
@@ -400,7 +400,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             "Recorded {percent:.0}% of this time. The rest is missing, so real totals are higher."
         ),
     };
-    ui.label(RichText::new(covered).color(MUTED).size(12.5));
+    ui.label(RichText::new(covered).color(muted()).size(12.5));
     ui.add_space(10.0);
     let range = loaded.energy.range;
     let energy_bars: Vec<_> = energy.buckets.iter().map(|bar| (bar.t, bar.kwh)).collect();
@@ -410,7 +410,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             range,
             "Energy, kWh",
             "kWh",
-            &[("Energy", AMBER, energy_bars)],
+            &[("Energy", amber(), energy_bars)],
         );
     });
     ui.add_space(10.0);
@@ -430,7 +430,10 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             range,
             "Data, GB",
             "GB",
-            &[("Download", DOWN, down), ("Upload", UP, up)],
+            &[
+                ("Download", crate::look::down(), down),
+                ("Upload", crate::look::up(), up),
+            ],
         );
     });
     ui.add_space(10.0);
@@ -441,7 +444,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             range,
             "Latency, ms: 95 in 100 pings were faster",
             "ms",
-            &[("Latency", DOWN, slow)],
+            &[("Latency", crate::look::down(), slow)],
         );
     });
     if range == Range::Months && !loaded.archived_months.is_empty() {
@@ -456,7 +459,7 @@ fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthB
             RichText::new(
                 "Months older than a year are compacted into monthly summaries to keep history fast and small.",
             )
-            .color(MUTED)
+            .color(muted())
             .size(12.0),
         );
         ui.add_space(6.0);
@@ -472,7 +475,7 @@ fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthB
                     "Uploaded",
                     "Typical latency",
                 ] {
-                    ui.label(RichText::new(heading).strong().color(MUTED).size(12.0));
+                    ui.label(RichText::new(heading).strong().color(muted()).size(12.0));
                 }
                 ui.end_row();
                 for (em, lm) in months.iter().rev() {
@@ -485,15 +488,15 @@ fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthB
                     let up_gb = em.uplink_bits / 8.0 / 1_000_000_000.0;
                     let p50 = percentile(&lm.totals.dish.bins, 0.5)
                         .map_or("—".into(), |ms| format!("{ms:.0} ms"));
-                    ui.label(RichText::new(label).color(TEXT).size(12.5));
+                    ui.label(RichText::new(label).color(text()).size(12.5));
                     ui.label(
                         RichText::new(format!("{kwh:.2} kWh"))
-                            .color(AMBER)
+                            .color(amber())
                             .size(12.5),
                     );
-                    ui.label(RichText::new(gb(down_gb)).color(DOWN).size(12.5));
-                    ui.label(RichText::new(gb(up_gb)).color(UP).size(12.5));
-                    ui.label(RichText::new(p50).color(TEXT).size(12.5));
+                    ui.label(RichText::new(gb(down_gb)).color(down()).size(12.5));
+                    ui.label(RichText::new(gb(up_gb)).color(up()).size(12.5));
+                    ui.label(RichText::new(p50).color(text()).size(12.5));
                     ui.end_row();
                 }
             });

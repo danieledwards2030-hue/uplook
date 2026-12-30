@@ -7,8 +7,8 @@
 
 use crate::device_prefs::HOST_THIS_LOWER;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE_ALT, TEXT, card, outlined_button,
-    primary_button, text_button,
+    amber, card, critical, good, muted, outline, outlined_button, primary_button, surface_alt,
+    text, text_button,
 };
 use eframe::egui::{self, RichText};
 use h3o::{CellIndex, LatLng};
@@ -314,7 +314,7 @@ impl LocationPanel {
                 RichText::new(format!(
                     "Approximate location for {dish_name}. Stays on {HOST_THIS_LOWER}; Uplook never loads map tiles."
                 ))
-                .color(MUTED)
+                .color(muted())
                 .size(12.0),
             );
             ui.add_space(8.0);
@@ -327,7 +327,7 @@ impl LocationPanel {
                     }
                     ui.label(
                         RichText::new("Hidden until you ask to see it.")
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.0),
                     );
                 });
@@ -337,51 +337,51 @@ impl LocationPanel {
             if let Some(loc) = &resolved {
                 ui.label(
                     RichText::new(loc.formatted_coords())
-                        .color(TEXT)
+                        .color(text())
                         .size(16.0)
                         .strong(),
                 );
                 ui.add_space(2.0);
-                ui.label(RichText::new(loc.source_note()).color(AMBER).size(12.0));
+                ui.label(RichText::new(loc.source_note()).color(amber()).size(12.0));
                 ui.add_space(8.0);
             } else {
                 ui.label(
                     RichText::new(
                         "No approximate location is available yet from Starlink for this dish.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.5),
                 );
                 ui.add_space(8.0);
             }
 
             if let Some((is_err, msg)) = &self.status {
-                let color = if *is_err { CRITICAL } else { GOOD };
+                let color = if *is_err { critical() } else { good() };
                 ui.label(RichText::new(msg).color(color).size(12.0));
                 ui.add_space(6.0);
             }
 
             if self.editing {
                 egui::Frame::new()
-                    .fill(SURFACE_ALT)
-                    .stroke(egui::Stroke::new(1.0, OUTLINE.gamma_multiply(0.5)))
+                    .fill(surface_alt())
+                    .stroke(egui::Stroke::new(1.0, outline().gamma_multiply(0.5)))
                     .corner_radius(egui::CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new("Enter approximate coordinates (latitude -90 to 90, longitude -180 to 180):")
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                         );
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Latitude").color(TEXT).size(12.0));
+                            ui.label(RichText::new("Latitude").color(text()).size(12.0));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.lat_input)
                                     .desired_width(110.0)
                                     .hint_text("e.g. 45.52"),
                             );
-                            ui.label(RichText::new("Longitude").color(TEXT).size(12.0));
+                            ui.label(RichText::new("Longitude").color(text()).size(12.0));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.lon_input)
                                     .desired_width(110.0)

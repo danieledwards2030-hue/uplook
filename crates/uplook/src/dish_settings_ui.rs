@@ -10,8 +10,8 @@ use crate::account::{
 use crate::debug_data::build_debug_json;
 use crate::feed::now_ms;
 use crate::look::{
-    AMBER, CRITICAL, GOOD, MUTED, OUTLINE, SURFACE, TEXT, card, fact, outlined_button,
-    primary_button, status_text, text_button, time_since,
+    amber, card, critical, fact, good, muted, outline, outlined_button, primary_button,
+    status_text, surface, text, text_button, time_since,
 };
 use crate::router_settings_ui::show_debug_modal;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
@@ -444,7 +444,7 @@ impl DishSettingsPage {
                     RichText::new(format!("Dish settings — {}", self.dish_name))
                         .size(18.0)
                         .strong()
-                        .color(TEXT),
+                        .color(text()),
                 );
                 if let Some(feed) = account
                     && let Some(id) = dish_id
@@ -465,21 +465,21 @@ impl DishSettingsPage {
             if login_expired {
                 status_text(
                     ui,
-                    AMBER,
+                    amber(),
                     "Your Starlink login expired. Sign in again to change dish settings.",
                 );
                 ui.add_space(10.0);
             } else if self.demo_mode {
                 status_text(
                     ui,
-                    AMBER,
+                    amber(),
                     "Demo mode — showing sample dish settings. Changes are disabled because demo mode contacts nothing on the network.",
                 );
                 ui.add_space(10.0);
             } else if !signed_in {
                 status_text(
                     ui,
-                    MUTED,
+                    muted(),
                     "Sign in to your Starlink account to view or change dish settings.",
                 );
                 ui.add_space(10.0);
@@ -491,7 +491,7 @@ impl DishSettingsPage {
                 };
                 status_text(
                     ui,
-                    MUTED,
+                    muted(),
                     &format!(
                         "Asleep until {wake_label}. Settings can be changed after it wakes.{stale_note}"
                     ),
@@ -500,7 +500,7 @@ impl DishSettingsPage {
             } else if let Some(why) = dish_off_reason {
                 status_text(
                     ui,
-                    AMBER,
+                    amber(),
                     &format!(
                         "Settings are disabled: {why} Uplook never saves changes to send later."
                     ),
@@ -509,7 +509,7 @@ impl DishSettingsPage {
             } else if self.read_rx.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Reading current dish settings…").color(MUTED));
+                    ui.label(RichText::new("Reading current dish settings…").color(muted()));
                 });
                 ui.add_space(10.0);
             }
@@ -524,7 +524,7 @@ impl DishSettingsPage {
                         RichText::new(format!(
                             "Saving your change on {who}… Wait for it to finish before making another change."
                         ))
-                        .color(MUTED),
+                        .color(muted()),
                     );
                 });
                 ui.add_space(10.0);
@@ -533,7 +533,7 @@ impl DishSettingsPage {
             if let Some(err) = &self.read_error {
                 status_text(
                     ui,
-                    CRITICAL,
+                    critical(),
                     &format!("Could not read dish settings ({err}). Showing Unknown."),
                 );
                 ui.add_space(10.0);
@@ -544,9 +544,9 @@ impl DishSettingsPage {
             if banner_is_other_dish && let Some(banner) = &self.banner {
                 self.banner_seen = true;
                 let (color, msg) = match banner {
-                    Banner::Saved(m) => (GOOD, m.as_str()),
-                    Banner::Warning(m) => (AMBER, m.as_str()),
-                    Banner::Error(m) => (CRITICAL, m.as_str()),
+                    Banner::Saved(m) => (good(), m.as_str()),
+                    Banner::Warning(m) => (amber(), m.as_str()),
+                    Banner::Error(m) => (critical(), m.as_str()),
                 };
                 status_text(ui, color, msg);
                 ui.add_space(10.0);
@@ -559,7 +559,7 @@ impl DishSettingsPage {
                     .as_ref()
                     .map(|(c, _)| c.snow_melt().label())
                     .unwrap_or("Unknown");
-                fact(ui, "Current mode", current_label, TEXT);
+                fact(ui, "Current mode", current_label, text());
                 ui.add_space(8.0);
                 let mut selected = self.draft_snow_melt;
                 ui.add_enabled_ui(controls_enabled, |ui| {
@@ -647,7 +647,7 @@ impl DishSettingsPage {
                         },
                     }
                 };
-                fact(ui, "Current schedule", &status_label, TEXT);
+                fact(ui, "Current schedule", &status_label, text());
                 if let Some((_, read_ms)) = &self.loaded {
                     let age_label = time_since(*read_ms);
                     let stale = now - *read_ms > uplook_recorder::dish_settings::STALE_CONFIG_MS;
@@ -658,7 +658,7 @@ impl DishSettingsPage {
                     };
                     ui.label(
                         RichText::new(note)
-                            .color(if stale { AMBER } else { MUTED })
+                            .color(if stale { amber() } else { muted() })
                             .size(12.0),
                     );
                 }
@@ -667,19 +667,19 @@ impl DishSettingsPage {
                     RichText::new(
                         "Internet is off during sleep hours. Times shift by an hour when the clocks change, until you save again.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.0),
                 );
                 ui.add_space(8.0);
                 ui.add_enabled_ui(controls_enabled, |ui| {
                     ui.checkbox(&mut self.draft_sleep_enabled, "Enable sleep schedule");
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Start time (HH:MM)").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Start time (HH:MM)").color(muted()).size(12.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft_sleep_start_local)
                                 .desired_width(72.0),
                         );
-                        ui.label(RichText::new("Wake time (HH:MM)").color(MUTED).size(12.5));
+                        ui.label(RichText::new("Wake time (HH:MM)").color(muted()).size(12.5));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft_sleep_wake_local)
                                 .desired_width(72.0),
@@ -692,7 +692,7 @@ impl DishSettingsPage {
                         if start_l == wake_l {
                             ui.label(
                                 RichText::new("Start time and wake time can't be the same.")
-                                    .color(AMBER)
+                                    .color(amber())
                                     .size(12.0),
                             );
                         } else {
@@ -704,13 +704,13 @@ impl DishSettingsPage {
                                     format_minutes_12h(wake_l),
                                     format_sleep_length(dur),
                                 ))
-                                .color(MUTED)
+                                .color(muted())
                                 .size(12.0),
                             );
                         }
                     }
                     if let Some(err) = &self.draft_sleep_error {
-                        ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                        ui.label(RichText::new(err).color(critical()).size(12.0));
                     }
                     ui.add_space(8.0);
                     if outlined_button(ui, "Save sleep schedule").clicked()
@@ -754,13 +754,13 @@ impl DishSettingsPage {
                         }
                     })
                     .unwrap_or("Unknown");
-                fact(ui, "Update window", &win_label, TEXT);
-                fact(ui, "Updates", defer_label, TEXT);
+                fact(ui, "Update window", &win_label, text());
+                fact(ui, "Updates", defer_label, text());
                 ui.add_space(8.0);
                 ui.add_enabled_ui(controls_enabled, |ui| {
                     ui.label(
                         RichText::new("Preferred six-hour update window:")
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                     );
                     let mut chosen = self.draft_update_hour;
@@ -850,7 +850,7 @@ impl DishSettingsPage {
                 if let Some(reboot) = pending_reboot {
                     status_text(
                         ui,
-                        MUTED,
+                        muted(),
                         &format!(
                             "Restarting — started {}. Checking as readings arrive.",
                             time_since(reboot.started_ms)
@@ -861,16 +861,16 @@ impl DishSettingsPage {
                 if self.maint_rx.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Sending maintenance command…").color(MUTED));
+                        ui.label(RichText::new("Sending maintenance command…").color(muted()));
                     });
                     ui.add_space(6.0);
                 }
                 if let Some(banner) = &self.maint_banner {
                     self.maint_banner_seen = true;
                     let (color, msg) = match banner {
-                        Banner::Saved(m) => (GOOD, m.as_str()),
-                        Banner::Warning(m) => (AMBER, m.as_str()),
-                        Banner::Error(m) => (CRITICAL, m.as_str()),
+                        Banner::Saved(m) => (good(), m.as_str()),
+                        Banner::Warning(m) => (amber(), m.as_str()),
+                        Banner::Error(m) => (critical(), m.as_str()),
                     };
                     status_text(ui, color, msg);
                     ui.add_space(6.0);
@@ -889,14 +889,14 @@ impl DishSettingsPage {
                         "These actions can interrupt internet service. Copy debug data uses only \
                          information already in memory and leaves out personal details.",
                     )
-                    .color(MUTED)
+                    .color(muted())
                     .size(12.5),
                 );
                 if has_motors {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("To stow or unstow this dish, use the Starlink app.")
-                            .color(MUTED)
+                            .color(muted())
                             .size(12.5),
                     );
                 }
@@ -950,8 +950,8 @@ impl DishSettingsPage {
             let modal = egui::Modal::new(egui::Id::unique("confirm_dish_setting"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -961,19 +961,19 @@ impl DishSettingsPage {
                         RichText::new(&pending.title)
                             .size(17.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("Dish: {}", pending.dish_name))
                             .size(12.5)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&pending.body).color(TEXT).size(13.0));
+                    ui.label(RichText::new(&pending.body).color(text()).size(13.0));
                     if let Some(warn) = &pending.warning {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(warn).color(AMBER).size(12.5));
+                        ui.label(RichText::new(warn).color(amber()).size(12.5));
                     }
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -1029,8 +1029,8 @@ impl DishSettingsPage {
             let modal = egui::Modal::new(egui::Id::unique("confirm_dish_maintenance"))
                 .frame(
                     egui::Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, OUTLINE.gamma_multiply(0.7)))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::same(20)),
                 )
@@ -1040,19 +1040,19 @@ impl DishSettingsPage {
                         RichText::new(&pending.title)
                             .size(17.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text()),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("Dish: {}", pending.dish_name))
                             .size(12.5)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&pending.body).color(TEXT).size(13.0));
+                    ui.label(RichText::new(&pending.body).color(text()).size(13.0));
                     if let Some(warn) = &pending.warning {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(warn).color(AMBER).size(12.5));
+                        ui.label(RichText::new(warn).color(amber()).size(12.5));
                     }
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
@@ -1161,7 +1161,7 @@ fn render_dish_card_status(
                 RichText::new(
                     "Saving your change… Wait for it to finish before making another change.",
                 )
-                .color(MUTED),
+                .color(muted()),
             );
         });
     }
@@ -1170,9 +1170,9 @@ fn render_dish_card_status(
     {
         *banner_seen = true;
         let (color, msg) = match banner {
-            Banner::Saved(m) => (GOOD, m.as_str()),
-            Banner::Warning(m) => (AMBER, m.as_str()),
-            Banner::Error(m) => (CRITICAL, m.as_str()),
+            Banner::Saved(m) => (good(), m.as_str()),
+            Banner::Warning(m) => (amber(), m.as_str()),
+            Banner::Error(m) => (critical(), m.as_str()),
         };
         ui.add_space(8.0);
         status_text(ui, color, msg);
