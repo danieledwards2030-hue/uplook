@@ -123,22 +123,31 @@ pub fn write_private_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> st
     }
     let bytes = serde_json::to_vec(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let target = dir.join(name);
-    let partial = dir.join(format!("{name}.new"));
+    let partial = dir.join(format!("{name}.{}.{seq}.new", std::process::id()));
     let mut options = File::options();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&partial)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let res = (|| -> std::io::Result<()> {
+        let mut file = options.open(&partial)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&partial, &target)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&partial);
     }
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&partial, &target)?;
-    Ok(())
+    res
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -245,6 +254,11 @@ impl SavedRouterConfigs {
     /// Re-read the saved list from disk (used after acquiring the shared lock so the
     /// latest list written by another process is visible).
     pub fn reload(&mut self) {
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || self.reload_unlocked());
+    }
+
+    fn reload_unlocked(&mut self) {
         let Some(dir) = self.folder.as_deref() else {
             return;
         };
@@ -265,17 +279,29 @@ impl SavedRouterConfigs {
     }
 
     pub fn confirm_empty(&mut self, router_id: &str) {
-        let changed = self.empty_ok.confirmed.insert(router_id.to_owned());
-        self.empty_ok
-            .only_uplook_pauses
-            .entry(router_id.to_owned())
-            .or_default();
-        if changed {
-            self.save_empty_confirmed();
-        }
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            let changed = self.empty_ok.confirmed.insert(router_id.to_owned());
+            self.empty_ok
+                .only_uplook_pauses
+                .entry(router_id.to_owned())
+                .or_default();
+            if changed {
+                self.save_empty_confirmed();
+            }
+        });
     }
 
     pub fn clear_empty_confirmed(&mut self, router_id: &str) {
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            self.clear_empty_confirmed_unlocked(router_id);
+        });
+    }
+
+    fn clear_empty_confirmed_unlocked(&mut self, router_id: &str) {
         let a = self.empty_ok.confirmed.remove(router_id);
         let b = self.empty_ok.only_uplook_pauses.remove(router_id).is_some();
         if a || b {
@@ -285,47 +311,63 @@ impl SavedRouterConfigs {
 
     /// Remember that Uplook itself paused `client_id` while this router had no external settings.
     pub fn record_uplook_pause(&mut self, router_id: &str, client_id: u64) {
-        if !self.is_empty_confirmed(router_id) {
-            return;
-        }
-        if self
-            .empty_ok
-            .only_uplook_pauses
-            .entry(router_id.to_owned())
-            .or_default()
-            .insert(client_id)
-        {
-            self.save_empty_confirmed();
-        }
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            if !self.is_empty_confirmed(router_id) {
+                return;
+            }
+            if self
+                .empty_ok
+                .only_uplook_pauses
+                .entry(router_id.to_owned())
+                .or_default()
+                .insert(client_id)
+            {
+                self.save_empty_confirmed();
+            }
+        });
     }
 
     pub fn remove_uplook_pause(&mut self, router_id: &str, client_id: u64) {
-        let mut changed_empty = false;
-        if let Some(set) = self.empty_ok.only_uplook_pauses.get_mut(router_id) {
-            changed_empty = set.remove(&client_id);
-        }
-        if changed_empty {
-            self.save_empty_confirmed();
-            if self.is_empty_confirmed(router_id)
-                && let Some(entries) = self.routers.get_mut(router_id)
-            {
-                let mut single = HashSet::new();
-                single.insert(client_id);
-                let before_len = entries.len();
-                entries.retain(|e| !is_only_uplook_pause_entry(e, &single));
-                if entries.len() != before_len {
-                    if entries.is_empty() {
-                        self.routers.remove(router_id);
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            let mut changed_empty = false;
+            if let Some(set) = self.empty_ok.only_uplook_pauses.get_mut(router_id) {
+                changed_empty = set.remove(&client_id);
+            }
+            if changed_empty {
+                self.save_empty_confirmed();
+                if self.is_empty_confirmed(router_id)
+                    && let Some(entries) = self.routers.get_mut(router_id)
+                {
+                    let mut single = HashSet::new();
+                    single.insert(client_id);
+                    let before_len = entries.len();
+                    entries.retain(|e| !is_only_uplook_pause_entry(e, &single));
+                    if entries.len() != before_len {
+                        if entries.is_empty() {
+                            self.routers.remove(router_id);
+                        }
+                        self.save();
                     }
-                    self.save();
                 }
             }
-        }
+        });
     }
 
     /// Keep `confirmed` only if every entry carrying settings is one of Uplook's own pauses.
     /// As soon as any external custom name, schedule, or non-Uplook pause appears, clear it.
     pub fn reconcile_empty_confirmed(&mut self, router_id: &str, entries: &[Value]) {
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            self.reconcile_empty_confirmed_unlocked(router_id, entries);
+        });
+    }
+
+    fn reconcile_empty_confirmed_unlocked(&mut self, router_id: &str, entries: &[Value]) {
         if !self.is_empty_confirmed(router_id) {
             return;
         }
@@ -335,7 +377,7 @@ impl SavedRouterConfigs {
             .filter(|e| entry_has_settings(e))
             .all(|e| uplook_cids.is_some_and(|set| is_only_uplook_pause_entry(e, set)));
         if !only_ours {
-            self.clear_empty_confirmed(router_id);
+            self.clear_empty_confirmed_unlocked(router_id);
         }
     }
 
@@ -387,30 +429,34 @@ impl SavedRouterConfigs {
     /// is true (user chose "Save anyway"). Forgets any confirmed-empty answer as soon as
     /// any entry other than Uplook's own pause appears.
     pub fn update(&mut self, router_id: &str, entries: &[Value], allow_shorter: bool) -> bool {
-        if entries.is_empty() && !allow_shorter {
-            return false;
-        }
-        if !allow_shorter && let Some(existing) = self.routers.get(router_id) {
-            let missing_any = existing
-                .iter()
-                .filter(|p| entry_has_settings(p))
-                .any(|prev| {
-                    let cid = prev["clientId"].as_u64();
-                    let mac = prev["macAddress"].as_str();
-                    !entries.iter().any(|cur| entry_matches_id(cur, cid, mac))
-                });
-            if missing_any {
+        let folder = self.folder.clone();
+        with_configs_lock(folder.as_deref(), || {
+            self.reload_unlocked();
+            if entries.is_empty() && !allow_shorter {
                 return false;
             }
-        }
-        if entries.is_empty() {
-            self.routers.remove(router_id);
-        } else {
-            self.routers.insert(router_id.to_owned(), entries.to_vec());
-            self.reconcile_empty_confirmed(router_id, entries);
-        }
-        self.save();
-        true
+            if !allow_shorter && let Some(existing) = self.routers.get(router_id) {
+                let missing_any = existing
+                    .iter()
+                    .filter(|p| entry_has_settings(p))
+                    .any(|prev| {
+                        let cid = prev["clientId"].as_u64();
+                        let mac = prev["macAddress"].as_str();
+                        !entries.iter().any(|cur| entry_matches_id(cur, cid, mac))
+                    });
+                if missing_any {
+                    return false;
+                }
+            }
+            if entries.is_empty() {
+                self.routers.remove(router_id);
+            } else {
+                self.routers.insert(router_id.to_owned(), entries.to_vec());
+                self.reconcile_empty_confirmed_unlocked(router_id, entries);
+            }
+            self.save();
+            true
+        })
     }
 
     fn save(&self) {
@@ -428,6 +474,39 @@ impl SavedRouterConfigs {
         };
         let _ = write_private_json(dir, EMPTY_OK_FILE, &self.empty_ok);
     }
+}
+
+const CONFIGS_LOCK_FILE: &str = "router-configs.lock";
+
+fn with_configs_lock<R>(folder: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    let Some(dir) = folder else {
+        return f();
+    };
+    if fs::create_dir_all(dir).is_err() {
+        return f();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(CONFIGS_LOCK_FILE);
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(file) = options.open(&path) else {
+        return f();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    let _locked = file.lock().ok();
+    let res = f();
+    drop(file);
+    res
 }
 
 #[derive(Debug, Clone)]
@@ -979,9 +1058,32 @@ pub fn execute_device_write(
     let entry = after_entries
         .iter()
         .find(|c| c["clientId"].as_u64() == Some(req.client_id));
+    let other_live: Vec<Value> = req
+        .live_clients
+        .iter()
+        .filter(|c| c["clientId"].as_u64() != Some(req.client_id))
+        .cloned()
+        .collect();
+    let other_prev: Vec<Value> = previous
+        .iter()
+        .filter(|c| c["clientId"].as_u64() != Some(req.client_id))
+        .cloned()
+        .collect();
+    let unpause_missing_incomplete = req.paused == Some(false)
+        && entry.is_none()
+        && !(router_config_is_complete(&after)
+            && (req.allow_missing
+                || (!after_entries.is_empty()
+                    && find_missing_configs(&after_entries, &other_live, &other_prev).is_empty())
+                || saved_configs.empty_means_only_uplook_unpaused(
+                    req.router_id,
+                    &after,
+                    &after_entries,
+                    &other_live,
+                )));
     let confirmed = match (req.paused, trimmed_name, entry) {
         (Some(want_paused), _, Some(c)) => is_permanently_blocked(c) == want_paused,
-        (Some(false), _, None) => true,
+        (Some(false), _, None) => !unpause_missing_incomplete,
         (_, Some(want_name), Some(c)) => c["givenName"].as_str() == Some(want_name),
         _ => false,
     };
@@ -1029,6 +1131,19 @@ pub fn execute_device_write(
     }
 
     if !confirmed {
+        if unpause_missing_incomplete {
+            let mut msg = "Uplook couldn't confirm this device was unpaused because the router's device list was incomplete or missing.".to_owned();
+            if !changed_others.is_empty() {
+                msg.push_str(&format!(
+                    " Warning: another device's saved settings changed unexpectedly ({}). Check your Starlink app.",
+                    changed_others.join(", ")
+                ));
+            }
+            return DeviceWriteOutcome::Unconfirmed {
+                message: msg,
+                detail: None,
+            };
+        }
         let mut msg = match ambiguous_kind {
             Some("connection") => {
                 "Connection dropped before the router replied, and a check shows the change did not take effect."

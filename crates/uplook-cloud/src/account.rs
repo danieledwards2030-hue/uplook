@@ -897,3 +897,19 @@ pub fn main_router(status: &Value) -> Result<String, &'static str> {
     let main = main.ok_or("This dish has named no main router of its own.")?;
     Ok(main.0.clone())
 }
+
+/// The bypassed router on a dish, when the dish's own status reports a fresh router
+/// in `BYPASSED` role so Router settings can still read its config and turn bypass off.
+pub fn bypassed_router(status: &Value) -> Option<String> {
+    let routers = status["downstreamRouters"]
+        .as_object()
+        .into_iter()
+        .flatten();
+    let fresh_after = chrono::Utc::now().timestamp_millis() as f64 - 60_000.0;
+    routers
+        .filter(|(_, entry)| {
+            number(&entry["lastSeen"]).is_none_or(|ns| ns <= 0.0 || ns / 1e6 > fresh_after)
+        })
+        .find(|(_, entry)| entry["role"] == "BYPASSED")
+        .map(|(id, _)| id.clone())
+}

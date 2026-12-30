@@ -587,10 +587,9 @@ pub fn clear_all_host_prefs(folder: &Path) {
 /// Mark that a WiFi subnet change was sent so rules refuse pausing until this computer is recognized again.
 pub fn mark_subnet_changed(folder: &Path, dish_id: &str) {
     let _ = update_rules(folder, |file| {
-        file.dishes
-            .entry(dish_id.to_owned())
-            .or_default()
-            .host_recheck_after_subnet = true;
+        let dish = file.dishes.entry(dish_id.to_owned()).or_default();
+        dish.host_recheck_after_subnet = true;
+        dish.last_clients.clear();
     });
 }
 
@@ -2031,6 +2030,7 @@ pub fn evaluate_and_apply_dish(
             mac: Option<&'a str>,
             holding: &'a [String],
             live_clients: &'a [Value],
+            fresh_clients: bool,
             target: &'a Value,
             auto_host_override: Option<&'a HostNetworkIdentity>,
             now_ms: f64,
@@ -2056,11 +2056,12 @@ pub fn evaluate_and_apply_dish(
                 let (chosen_host, joined) =
                     effective_host_context(self.folder, self.dish_id, &dish_rules)?;
                 if dish_rules.host_recheck_after_subnet {
-                    let recognized = self.live_clients.iter().any(|c| {
-                        let ck = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
-                        client_matches_host(c, &fresh_host)
-                            || chosen_host.as_deref().is_some_and(|ch| ch == ck)
-                    });
+                    let recognized = self.fresh_clients
+                        && self.live_clients.iter().any(|c| {
+                            let ck = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+                            client_matches_host(c, &fresh_host)
+                                || chosen_host.as_deref().is_some_and(|ch| ch == ck)
+                        });
                     if recognized {
                         clear_subnet_recheck(self.folder, self.dish_id);
                     } else {
@@ -2138,6 +2139,7 @@ pub fn evaluate_and_apply_dish(
             mac: mac.as_deref(),
             holding: &holding,
             live_clients: &live_clients_snapshot,
+            fresh_clients: fresh_clients.is_some(),
             target: client,
             auto_host_override,
             now_ms,
@@ -2583,7 +2585,22 @@ pub fn release_devices_now(
                             o.last_error = None;
                             o.notified_release_stuck = false;
                         }
-                        d.pauses.shift_remove(&dev.client_key);
+                        if holding_rule_keys(&d.rules, &d.meta, &dev.client_key).is_empty() {
+                            d.pauses.shift_remove(&dev.client_key);
+                        } else {
+                            note_pause(
+                                &mut d.pauses,
+                                DevicePause {
+                                    client_key: dev.client_key.clone(),
+                                    state: PauseState::None,
+                                    checked_ms: Some(crate::now_ms()),
+                                    attempted: None,
+                                    error: None,
+                                    confirmed_ms: None,
+                                    overridden: Some(true),
+                                },
+                            );
+                        }
                     }
                 });
             }

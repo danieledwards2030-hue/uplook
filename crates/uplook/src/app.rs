@@ -1119,7 +1119,12 @@ impl App {
                         .as_ref()
                         .err()
                         .is_some_and(|m| m.to_ascii_lowercase().contains("bypass"));
-                    let rid = ov.main_router.as_ref().ok().cloned();
+                    let rid = ov
+                        .main_router
+                        .as_ref()
+                        .ok()
+                        .cloned()
+                        .or_else(|| ov.bypassed_router.clone());
                     let rs = ov
                         .router
                         .status

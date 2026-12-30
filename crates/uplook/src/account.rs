@@ -16,7 +16,7 @@ pub use uplook_cloud::DeviceWriteOutcome;
 use uplook_cloud::{
     Account, CloudError, Device, DeviceKind, DeviceWriteRequest, LOCK_TIMEOUT,
     MESH_LIST_UNREADABLE, Read, SavedMeshConfigs, SavedRouterConfigs, ServiceLine, Session,
-    SnowMeltMode, WriteHooks, execute_device_write, main_router, number,
+    SnowMeltMode, WriteHooks, bypassed_router, execute_device_write, main_router, number,
 };
 use uplook_core::client_rates::usage_key;
 use uplook_core::telemetry::{
@@ -105,6 +105,8 @@ pub struct Overview {
     pub h3_cell_id: Option<Value>,
     /// The chosen dish's main router id, or a plain-language reason there is none.
     pub main_router: Result<String, String>,
+    /// The chosen dish's bypassed router id, used only by Router settings to turn bypass off.
+    pub bypassed_router: Option<String>,
     pub router: Arc<Router>,
     /// The plan the chosen dish is on.
     pub plan: Option<Arc<ServiceLine>>,
@@ -164,6 +166,7 @@ impl Default for Overview {
             signal_quality: None,
             h3_cell_id: None,
             main_router: Err("Your dish has not named its router yet.".into()),
+            bypassed_router: None,
             router: Arc::default(),
             plan: None,
             loaded_ms: None,
@@ -3037,6 +3040,7 @@ impl Worker {
             overview.past_events = Arc::default();
             overview.skies = Arc::default();
             overview.main_router = Err("Your dish has not named its router yet.".into());
+            overview.bypassed_router = None;
             overview.router = Arc::default();
             overview.plan = self.plan_of(&dish.id);
             overview.h3_cell_id = dish.get("H3CellId").cloned();
@@ -3195,7 +3199,11 @@ impl Worker {
         let status = self.read_status(id)?;
         // Now, while the times it gives its routers are fresh.
         self.main_router = main_router(&status);
-        lock(&self.overview).main_router = self.main_router.clone().map_err(str::to_owned);
+        let bypassed = bypassed_router(&status);
+        let mut overview = lock(&self.overview);
+        overview.main_router = self.main_router.clone().map_err(str::to_owned);
+        overview.bypassed_router = bypassed;
+        drop(overview);
         self.read_history(id)?;
         self.status_read = Some(Instant::now());
         if let Some(store) = &self.store {

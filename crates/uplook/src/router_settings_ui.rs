@@ -601,7 +601,11 @@ impl RouterSettingsPage {
             feed.read_router_config(did.to_owned(), rid.to_owned(), tx);
         }
 
-        let is_bypass = router_bypass || self.loaded.as_ref().is_some_and(|c| c.bypass_mode);
+        let is_bypass = self
+            .loaded
+            .as_ref()
+            .map(|c| c.bypass_mode)
+            .unwrap_or(router_bypass);
         let can_write_bypass = signed_in
             && !login_expired
             && dish_off_reason.is_none()
@@ -2057,9 +2061,12 @@ impl RouterSettingsPage {
                             "Turn off bypass mode"
                         };
                         if ui
-                            .add_enabled_ui(ready && self.write_rx.is_none(), |ui| {
-                                primary_button(ui, btn)
-                            })
+                            .add_enabled_ui(
+                                ready
+                                    && self.write_rx.is_none()
+                                    && self.bypass_release_rx.is_none(),
+                                |ui| primary_button(ui, btn),
+                            )
                             .inner
                             .clicked()
                         {

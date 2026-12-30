@@ -9,7 +9,8 @@ pub mod vault;
 
 pub use account::{
     Account, CloudError, Device, DeviceKind, MAX_DEVICE_NAME_CHARS, Read, ServiceLine,
-    SnowMeltMode, UPDATE_WINDOW_HOURS, main_router, number, router_config_is_complete,
+    SnowMeltMode, UPDATE_WINDOW_HOURS, bypassed_router, main_router, number,
+    router_config_is_complete,
 };
 pub use router_write::{
     DeviceWriteOutcome, DeviceWriteRequest, EMPTY_OK_FILE, LIST_UNREADABLE, LOCK_FILE,
