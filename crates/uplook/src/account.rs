@@ -93,6 +93,8 @@ pub struct Overview {
     pub glances: Arc<Vec<Glance>>,
     pub chosen: usize,
     pub dish: Option<String>,
+    /// Dish ID the user most recently requested (set synchronously on switch).
+    pub requested_dish_id: Option<String>,
     /// What the recorder kept of its log.
     pub past_events: Arc<Vec<OutageEvent>>,
     /// Hourly copies of its map, oldest first.
@@ -155,6 +157,7 @@ impl Default for Overview {
             glances: Arc::default(),
             chosen: 0,
             dish: None,
+            requested_dish_id: None,
             past_events: Arc::default(),
             skies: Arc::default(),
             uptime_s: None,
@@ -373,6 +376,7 @@ pub enum RouterConfigReadOutcome {
 #[derive(Debug, Clone)]
 pub enum RouterConfigWriteOutcome {
     Saved {
+        dish_id: String,
         dish_name: String,
         config: RouterConfigState,
         message: String,
@@ -387,20 +391,24 @@ pub enum RouterConfigWriteOutcome {
         can_send_anyway: bool,
     },
     NoEffect {
+        dish_id: String,
         dish_name: String,
         config: RouterConfigState,
         message: String,
     },
     Unconfirmed {
+        dish_id: String,
         dish_name: String,
         read_back: Option<RouterConfigState>,
         message: String,
     },
     Refused {
+        dish_id: String,
         dish_name: String,
         message: String,
     },
     DishSwitched {
+        dish_id: String,
         dish_name: String,
     },
 }
@@ -504,14 +512,34 @@ impl AccountFeed {
         lock(&self.overview)
     }
 
-    /// Load a dish by its ID. Ignored while one is loading.
+    /// Load a dish by its ID. Implicit refreshes are ignored while one is loading,
+    /// while explicit dish switches are always queued so pending writes can see the switch.
     pub fn load(&self, dish: Option<String>) {
         let mut overview = self.overview();
+        if let Some(target_id) = dish {
+            let sent = self
+                .load
+                .send(WorkerMsg::Load(Load {
+                    dish: Some(target_id.clone()),
+                    timed: false,
+                    network: false,
+                }))
+                .is_ok();
+            if sent {
+                if let Some(idx) = overview.dish_ids.iter().position(|id| id == &target_id) {
+                    overview.chosen = idx;
+                }
+                overview.requested_dish_id = Some(target_id);
+                overview.loading = true;
+                overview.busy = true;
+            }
+            return;
+        }
         if !overview.loading {
             overview.loading = self
                 .load
                 .send(WorkerMsg::Load(Load {
-                    dish,
+                    dish: None,
                     timed: false,
                     network: false,
                 }))
@@ -1087,7 +1115,7 @@ impl Worker {
                     wake();
                 }
                 WorkerMsg::RefreshObstructionMap { dish_id } => {
-                    let map_read = if self.showing.as_deref() == Some(dish_id.as_str()) {
+                    let map_read = if self.dish_still_selected(&dish_id) {
                         match self.account.read(&dish_id, Read::ObstructionMap) {
                             Ok(map) => {
                                 self.live.read().obstruction = Some(Arc::new(map));
@@ -1110,6 +1138,14 @@ impl Worker {
         }
     }
 
+    fn dish_still_selected(&self, dish_id: &str) -> bool {
+        self.showing.as_deref() == Some(dish_id)
+            && lock(&self.overview)
+                .requested_dish_id
+                .as_deref()
+                .is_none_or(|req| req == dish_id)
+    }
+
     fn save_dish_config_cache(&self, dish_id: &str, cfg: &DishConfigState, read_ms: f64) {
         if let Some(folder) = self.saved_configs.folder() {
             let _ = save_dish_config(folder, dish_id, cfg, read_ms);
@@ -1117,7 +1153,7 @@ impl Worker {
     }
 
     fn run_read_dish_config(&mut self, dish_id: String) -> DishConfigReadOutcome {
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             return DishConfigReadOutcome::DishSwitched;
         }
         match self.account.dish_config(&dish_id) {
@@ -1152,7 +1188,7 @@ impl Worker {
         dish_id: String,
         change: DishConfigChange,
     ) -> DishConfigWriteOutcome {
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             return DishConfigWriteOutcome::DishSwitched;
         }
         // Check login BEFORE sending anything so we can honestly say nothing was sent.
@@ -1244,7 +1280,7 @@ impl Worker {
 
         // Never resend the write. If the user switched dishes after sending, don't claim it was
         // cancelled and don't read the other dish's config as proof.
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             let msg = match write_err {
                 None => {
                     "Sent, but you switched dishes before Uplook could check the result.".to_owned()
@@ -1347,7 +1383,7 @@ impl Worker {
         action: MaintenanceAction,
         baseline_uptime_s: Option<f64>,
     ) -> MaintenanceOutcome {
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             return MaintenanceOutcome::Cancelled {
                 dish_name,
                 message: "Cancelled because you switched dishes.".into(),
@@ -1392,7 +1428,7 @@ impl Worker {
         };
 
         // Re-check dish selection after waiting for lock.
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             return MaintenanceOutcome::Cancelled {
                 dish_name,
                 message: "Cancelled because you switched dishes.".into(),
@@ -1527,7 +1563,7 @@ impl Worker {
         dish_id: String,
         router_id: String,
     ) -> RouterConfigReadOutcome {
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             return RouterConfigReadOutcome::DishSwitched;
         }
         match self.account.router_config(&router_id) {
@@ -1634,28 +1670,34 @@ impl Worker {
         let trimmed = display_name.trim().to_owned();
         if uplook_core::router_config::mesh_name_refusal(&trimmed).is_some() {
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Enter a name for this mesh node.".into(),
             };
         }
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
-            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
         // Hold router-write.lock from the first read to the last.
         let _lock = match self.acquire_router_settings_lock() {
             Ok(g) => g,
             Err(message) => {
-                return RouterConfigWriteOutcome::Refused { dish_name, message };
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message,
+                };
             }
         };
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
-            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
         {
             lock(&self.overview).signed_out = true;
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
             };
@@ -1668,12 +1710,14 @@ impl Worker {
             Err(CloudError::SignedOut) => {
                 lock(&self.overview).signed_out = true;
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
                 };
             }
             Err(_) => {
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: "Could not check your router first. Nothing was sent.".into(),
                 };
@@ -1681,6 +1725,7 @@ impl Worker {
         };
         let Some(before) = parse_router_config(&raw_before) else {
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Your router returned settings that could not be read. Nothing was sent."
                     .into(),
@@ -1736,6 +1781,7 @@ impl Worker {
             }
             if self.saved_mesh_configs.start_over().is_err() {
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: "Couldn't set the damaged list aside. Nothing was sent.".into(),
                 };
@@ -1768,6 +1814,7 @@ impl Worker {
             Ok(w) => w,
             Err((true, msg)) => {
                 return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: None,
                     message: msg,
@@ -1775,13 +1822,14 @@ impl Worker {
             }
             Err((false, msg)) => {
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: msg,
                 };
             }
         };
 
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             let msg = match write_err {
                 None => {
                     "Sent, but you switched dishes before Uplook could check the result.".into()
@@ -1791,6 +1839,7 @@ impl Worker {
                 }
             };
             return RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: msg,
@@ -1836,6 +1885,7 @@ impl Worker {
             (None, Ok(raw)) => {
                 let Some(cfg) = parse_router_config(&raw) else {
                     return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_id,
                         dish_name,
                         read_back: None,
                         message: "Uplook couldn't confirm this because your router's reply could not be read.".into(),
@@ -1849,12 +1899,14 @@ impl Worker {
                 if verified(&cfg) {
                     if let Some(warn) = other_warn {
                         RouterConfigWriteOutcome::Unconfirmed {
+                            dish_id,
                             dish_name,
                             read_back: Some(cfg),
                             message: format!("Renamed to \"{trimmed}\". {warn}"),
                         }
                     } else {
                         RouterConfigWriteOutcome::Saved {
+                            dish_id,
                             dish_name,
                             config: cfg,
                             message: format!("Saved mesh node name \"{trimmed}\"."),
@@ -1864,12 +1916,14 @@ impl Worker {
                     let base = "Your router accepted this change, but it still shows the previous mesh node name.";
                     if let Some(warn) = other_warn {
                         RouterConfigWriteOutcome::Unconfirmed {
+                            dish_id,
                             dish_name,
                             read_back: Some(cfg),
                             message: format!("{base} {warn}"),
                         }
                     } else {
                         RouterConfigWriteOutcome::NoEffect {
+                            dish_id,
                             dish_name,
                             config: cfg,
                             message: base.into(),
@@ -1880,12 +1934,14 @@ impl Worker {
             (_, Err(CloudError::SignedOut)) => {
                 lock(&self.overview).signed_out = true;
                 RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: None,
                     message: "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
                 }
             }
             (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: "Uplook couldn't confirm this because your router couldn't be checked afterward.".into(),
@@ -1909,12 +1965,14 @@ impl Worker {
                     None => format!("Uplook couldn't confirm this. {reason} {finding}"),
                 };
                 RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: parsed,
                     message: msg,
                 }
             }
             (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: format!(
@@ -1934,28 +1992,34 @@ impl Worker {
         let Some(normalized) = uplook_core::router_config::normalize_nameservers(&nameservers)
         else {
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Enter up to 4 valid IP addresses. Nothing was sent.".into(),
             };
         };
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
-            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
         // Hold router-write.lock from the first read to the last.
         let _lock = match self.acquire_router_settings_lock() {
             Ok(g) => g,
             Err(message) => {
-                return RouterConfigWriteOutcome::Refused { dish_name, message };
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message,
+                };
             }
         };
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
-            return RouterConfigWriteOutcome::DishSwitched { dish_name };
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
         {
             lock(&self.overview).signed_out = true;
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
             };
@@ -1966,11 +2030,13 @@ impl Worker {
             if matches!(err, CloudError::SignedOut) {
                 lock(&self.overview).signed_out = true;
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
                 };
             }
             return RouterConfigWriteOutcome::Refused {
+                dish_id,
                 dish_name,
                 message: "Could not check your router first. Nothing was sent.".into(),
             };
@@ -1982,6 +2048,7 @@ impl Worker {
             Ok(w) => w,
             Err((true, msg)) => {
                 return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: None,
                     message: msg,
@@ -1989,13 +2056,14 @@ impl Worker {
             }
             Err((false, msg)) => {
                 return RouterConfigWriteOutcome::Refused {
+                    dish_id,
                     dish_name,
                     message: msg,
                 };
             }
         };
 
-        if self.showing.as_deref() != Some(dish_id.as_str()) {
+        if !self.dish_still_selected(&dish_id) {
             let msg = match write_err {
                 None => {
                     "Sent, but you switched dishes before Uplook could check the result.".into()
@@ -2005,6 +2073,7 @@ impl Worker {
                 }
             };
             return RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: msg,
@@ -2026,6 +2095,7 @@ impl Worker {
             (None, Ok(raw)) => {
                 let Some(cfg) = parse_router_config(&raw) else {
                     return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_id,
                         dish_name,
                         read_back: None,
                         message: "Uplook couldn't confirm this because your router's reply could not be read.".into(),
@@ -2033,12 +2103,14 @@ impl Worker {
                 };
                 if verified(&cfg) {
                     RouterConfigWriteOutcome::Saved {
+                        dish_id,
                         dish_name,
                         config: cfg,
                         message: format!("Saved DNS setting: {label}."),
                     }
                 } else {
                     RouterConfigWriteOutcome::NoEffect {
+                        dish_id,
                         dish_name,
                         config: cfg,
                         message: "Your router accepted this change, but it still shows the previous DNS setting.".into(),
@@ -2048,12 +2120,14 @@ impl Worker {
             (_, Err(CloudError::SignedOut)) => {
                 lock(&self.overview).signed_out = true;
                 RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: None,
                     message: "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
                 }
             }
             (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: "Uplook couldn't confirm this because your router couldn't be checked afterward.".into(),
@@ -2066,12 +2140,14 @@ impl Worker {
                     None => "Your router's reply could not be read.",
                 };
                 RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back: parsed,
                     message: format!("Uplook couldn't confirm this. {reason} {finding}"),
                 }
             }
             (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
                 dish_name,
                 read_back: None,
                 message: format!(
@@ -2109,9 +2185,14 @@ impl Worker {
 
         impl WriteHooks for AppWriteHooks<'_> {
             fn still_valid(&self) -> Result<(), String> {
-                let offline = {
+                let (offline, switch_requested) = {
                     let ov = lock(self.overview);
-                    ov.dish_unreachable || ov.dish_quiet || ov.internet_unreachable
+                    (
+                        ov.dish_unreachable || ov.dish_quiet || ov.internet_unreachable,
+                        ov.requested_dish_id
+                            .as_deref()
+                            .is_some_and(|req| req != self.dish_id),
+                    )
                 };
                 if offline {
                     return Err(
@@ -2119,7 +2200,7 @@ impl Worker {
                             .into(),
                     );
                 }
-                if self.showing != Some(self.dish_id) {
+                if self.showing != Some(self.dish_id) || switch_requested {
                     return Err("Cancelled because you switched dishes.".into());
                 }
                 if self.main_router != Ok(self.router_id) {
@@ -2246,7 +2327,7 @@ impl Worker {
         reply: &Sender<SpeedTestReply>,
         wake: &dyn Fn(),
     ) {
-        let outcome = if self.showing.as_deref() != Some(dish_id.as_str()) {
+        let outcome = if !self.dish_still_selected(&dish_id) {
             SpeedTestOutcome::Failed("Cancelled because you switched dishes.".into())
         } else if self.main_router.as_deref() != Ok(router_id.as_str()) {
             SpeedTestOutcome::Failed(
@@ -2286,7 +2367,7 @@ impl Worker {
         reply: &Sender<SpeedTestReply>,
         wake: &dyn Fn(),
     ) {
-        let outcome = if self.showing.as_deref() != Some(dish_id.as_str())
+        let outcome = if !self.dish_still_selected(&dish_id)
             || self.main_router.as_deref() != Ok(router_id.as_str())
         {
             SpeedTestOutcome::Failed("Cancelled because you switched dishes.".into())
@@ -2324,7 +2405,12 @@ impl Worker {
     }
 
     fn load(&mut self, asked: &Load, wake: &dyn Fn()) -> Result<(), CloudError> {
+        let switch_pending = lock(&self.overview)
+            .requested_dish_id
+            .as_deref()
+            .is_some_and(|req| Some(req) != self.showing.as_deref());
         if asked.timed
+            && !switch_pending
             && !due(self.status_read, STATUS_EVERY)
             && let Some(id) = self.showing.clone()
         {
@@ -2392,6 +2478,15 @@ impl Worker {
                 .collect();
             overview.glances = Arc::new(self.glances());
             overview.chosen = chosen;
+            if overview.requested_dish_id.as_deref() == Some(dish.id.as_str())
+                || (asked.dish.is_some()
+                    && !self
+                        .dishes
+                        .iter()
+                        .any(|d| Some(&d.id) == overview.requested_dish_id.as_ref()))
+            {
+                overview.requested_dish_id = None;
+            }
             overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
             overview.uptime_s = of("Uptime");
             overview.signal_quality = of("SignalQuality");

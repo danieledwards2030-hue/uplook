@@ -217,11 +217,12 @@ impl RouterSettingsPage {
             let update_dns = target == Some(WriteTarget::Dns);
             match outcome {
                 RouterConfigWriteOutcome::Saved {
+                    dish_id,
                     dish_name,
                     config,
                     message,
                 } => {
-                    if self.dish_name == dish_name {
+                    if self.dish_id.as_deref() == Some(dish_id.as_str()) {
                         if update_dns {
                             self.sync_dns_drafts(&config);
                         }
@@ -269,11 +270,12 @@ impl RouterSettingsPage {
                     }
                 }
                 RouterConfigWriteOutcome::NoEffect {
+                    dish_id,
                     dish_name,
                     config,
                     message,
                 } => {
-                    if self.dish_name == dish_name {
+                    if self.dish_id.as_deref() == Some(dish_id.as_str()) {
                         if update_dns {
                             self.sync_dns_drafts(&config);
                         }
@@ -284,12 +286,13 @@ impl RouterSettingsPage {
                     self.write_banner = Some(Banner::Warn(format!("{dish_name}: {message}")));
                 }
                 RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
                     dish_name,
                     read_back,
                     message,
                 } => {
                     if let Some(cfg) = read_back
-                        && self.dish_name == dish_name
+                        && self.dish_id.as_deref() == Some(dish_id.as_str())
                     {
                         if update_dns {
                             self.sync_dns_drafts(&cfg);
@@ -300,14 +303,28 @@ impl RouterSettingsPage {
                     self.write_banner_dish = Some(dish_name.clone());
                     self.write_banner = Some(Banner::Warn(format!("{dish_name}: {message}")));
                 }
-                RouterConfigWriteOutcome::Refused { dish_name, message } => {
-                    self.write_banner_dish = Some(dish_name.clone());
-                    self.write_banner = Some(Banner::Err(format!("{dish_name}: {message}")));
+                RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message,
+                } => {
+                    let label = if dish_name.is_empty() {
+                        dish_id
+                    } else {
+                        dish_name
+                    };
+                    self.write_banner_dish = Some(label.clone());
+                    self.write_banner = Some(Banner::Err(format!("{label}: {message}")));
                 }
-                RouterConfigWriteOutcome::DishSwitched { dish_name } => {
-                    self.write_banner_dish = Some(dish_name.clone());
+                RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name } => {
+                    let label = if dish_name.is_empty() {
+                        dish_id
+                    } else {
+                        dish_name
+                    };
+                    self.write_banner_dish = Some(label.clone());
                     self.write_banner = Some(Banner::Warn(format!(
-                        "{dish_name}: Cancelled because you switched dishes."
+                        "{label}: Cancelled because you switched dishes."
                     )));
                 }
             }

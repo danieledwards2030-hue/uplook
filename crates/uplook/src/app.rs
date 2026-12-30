@@ -479,25 +479,23 @@ impl App {
                         ui.label(RichText::new(label_at(0)).strong().color(TEXT).size(13.0));
                     }
                     _ => {
-                        ui.add_enabled_ui(!ov.loading, |ui| {
-                            egui::ComboBox::from_id_salt("top_dish_picker")
-                                .width(136.0)
-                                .selected_text(label_at(chosen))
-                                .show_ui(ui, |ui| {
-                                    for at in 0..count {
-                                        let item = raw_name(at)
-                                            .map(str::to_owned)
-                                            .unwrap_or_else(|| format!("Dish {}", at + 1));
-                                        if ui.selectable_label(at == chosen, item).clicked() {
-                                            switch_dish = ov.dish_ids.get(at).cloned();
-                                        }
+                        egui::ComboBox::from_id_salt("top_dish_picker")
+                            .width(136.0)
+                            .selected_text(label_at(chosen))
+                            .show_ui(ui, |ui| {
+                                for at in 0..count {
+                                    let item = raw_name(at)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| format!("Dish {}", at + 1));
+                                    if ui.selectable_label(at == chosen, item).clicked() {
+                                        switch_dish = ov.dish_ids.get(at).cloned();
                                     }
-                                    ui.separator();
-                                    if ui.selectable_label(false, "Compare dishes").clicked() {
-                                        compare = true;
-                                    }
-                                });
-                        });
+                                }
+                                ui.separator();
+                                if ui.selectable_label(false, "Compare dishes").clicked() {
+                                    compare = true;
+                                }
+                            });
                     }
                 };
                 if rtl {

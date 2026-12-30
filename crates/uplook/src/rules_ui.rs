@@ -425,6 +425,7 @@ pub enum RulesAction {
 
 #[derive(Default)]
 pub struct RulesPanel {
+    active_dish: Option<String>,
     pub form: Option<RuleForm>,
     pub form_error: Option<String>,
     pub banner: Option<(bool, String)>,
@@ -556,6 +557,14 @@ impl RulesPanel {
         demo_mode: bool,
     ) -> RulesAction {
         let mut action = RulesAction::None;
+        if dish_id != self.active_dish.as_deref() {
+            self.active_dish = dish_id.map(str::to_owned);
+            self.form = None;
+            self.form_error = None;
+            if self.release_rx.is_none() {
+                self.pending_delete = None;
+            }
+        }
         self.poll_release(folder);
         let now_ms = crate::feed::now_ms();
 
