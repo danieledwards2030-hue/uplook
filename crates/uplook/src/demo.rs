@@ -746,4 +746,34 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
         folder.join("rules.json"),
         serde_json::to_vec_pretty(&file).unwrap_or_default(),
     );
+
+    if let Ok(store) = uplook_recorder::Store::open(folder) {
+        let step_ms = 5.0 * 60_000.0;
+        let steps = 72usize; // 6 hours of 5-minute readings
+        let seeded_devices = [
+            (key_for(101), 14.0, 3.2, 0.0_f64),
+            (key_for(102), 26.0, 1.4, 1.1_f64),
+            (key_for(103), 8.5, 1.8, 2.3_f64),
+            (key_for(104), 3.0, 0.9, 3.5_f64),
+            (key_for(106), 6.2, 1.1, 4.7_f64),
+        ];
+        for i in 0..steps {
+            let at_ms = now_ms - (steps - 1 - i) as f64 * step_ms;
+            let t = i as f64 * 0.25;
+            let rows: Vec<(String, f64, f64)> = seeded_devices
+                .iter()
+                .filter(|(k, _, _, _)| !k.is_empty())
+                .map(|(k, base_d, base_u, phase)| {
+                    let wave = (t + phase).sin() * 0.45 + 1.0;
+                    let burst = if (i + (*phase * 5.0) as usize).is_multiple_of(13) {
+                        2.1
+                    } else {
+                        1.0
+                    };
+                    (k.clone(), base_d * wave * burst, base_u * wave)
+                })
+                .collect();
+            let _ = store.add_client_speeds(DEMO_DISH_ID, at_ms, &rows);
+        }
+    }
 }

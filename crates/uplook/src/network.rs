@@ -101,6 +101,16 @@ pub struct Network {
     device_notify_loaded_ms: Option<f64>,
     focus_rename: bool,
     open_settings: bool,
+    speed_history_hours: u64,
+    speed_history_cache: Option<SpeedHistoryCache>,
+}
+
+struct SpeedHistoryCache {
+    dish: String,
+    client_key: String,
+    hours: u64,
+    loaded_ms: f64,
+    points: Vec<uplook_recorder::ClientSpeedPoint>,
 }
 
 /// Say why device alerts would not arrive. True when the user wants to go to Settings.
@@ -150,6 +160,8 @@ impl Default for Network {
             device_notify_loaded_ms: None,
             focus_rename: false,
             open_settings: false,
+            speed_history_hours: 6,
+            speed_history_cache: None,
         }
     }
 }
@@ -2283,7 +2295,157 @@ impl Network {
                 dimmed: false,
             }
             .show(ui, speeds);
+
+            ui.add_space(12.0);
+            self.render_device_speed_history(ui, &ck, joined);
         });
+    }
+
+    fn render_device_speed_history(
+        &mut self,
+        ui: &mut egui::Ui,
+        client_key: &str,
+        joined: &[(String, String)],
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Speed history, Mbps")
+                    .color(text())
+                    .strong()
+                    .size(13.5),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                const WINDOWS: [(u64, &str); 2] = [(6, "6 hours"), (24, "24 hours")];
+                crate::look::segmented_control(ui, &mut self.speed_history_hours, &WINDOWS);
+            });
+        });
+        ui.add_space(6.0);
+
+        let Some(dish) = self.active_dish.clone() else {
+            ui.label(
+                RichText::new("Select a dish to see recorded device speeds.")
+                    .color(muted())
+                    .size(12.0),
+            );
+            return;
+        };
+        let Some(folder) = self
+            .prefs_folder
+            .clone()
+            .or_else(|| uplook_recorder::folder().ok())
+        else {
+            ui.label(
+                RichText::new("No history folder is available on this system.")
+                    .color(muted())
+                    .size(12.0),
+            );
+            return;
+        };
+
+        let now = crate::feed::now_ms();
+        let hours = self.speed_history_hours;
+        let fresh = self.speed_history_cache.as_ref().is_some_and(|c| {
+            c.dish == dish
+                && c.client_key == client_key
+                && c.hours == hours
+                && now - c.loaded_ms < 60_000.0
+        });
+        if !fresh {
+            let mut keys = vec![client_key.to_owned()];
+            for (from, _) in joined {
+                if resolve_joined_key(joined, from) == client_key && !keys.contains(from) {
+                    keys.push(from.clone());
+                }
+            }
+            let since_ms = (now - hours as f64 * 3_600_000.0) as i64;
+            let points = uplook_recorder::Store::open(&folder)
+                .ok()
+                .and_then(|store| store.client_speeds(&dish, &keys, since_ms).ok())
+                .unwrap_or_default();
+            self.speed_history_cache = Some(SpeedHistoryCache {
+                dish,
+                client_key: client_key.to_owned(),
+                hours,
+                loaded_ms: now,
+                points,
+            });
+        }
+
+        let points = self
+            .speed_history_cache
+            .as_ref()
+            .map_or(&[][..], |c| c.points.as_slice());
+        if points.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No recorded speeds for this device yet. The background recorder saves readings every five minutes.",
+                )
+                .color(muted())
+                .size(12.0),
+            );
+            return;
+        }
+
+        let window_start = now - hours as f64 * 3_600_000.0;
+        let to_x = |ms: i64| (ms as f64 - window_start) / 60_000.0; // minutes from window start
+        let max_y = points
+            .iter()
+            .map(|p| p.down_mbps.max(p.up_mbps))
+            .fold(1.0_f64, f64::max)
+            * 1.12;
+        let down_pts: egui_plot::PlotPoints = points
+            .iter()
+            .map(|p| [to_x(p.at_ms), p.down_mbps])
+            .collect();
+        let up_pts: egui_plot::PlotPoints =
+            points.iter().map(|p| [to_x(p.at_ms), p.up_mbps]).collect();
+        let x_span_min = hours as f64 * 60.0;
+
+        egui_plot::Plot::new(("device_speed_history", client_key, hours))
+            .height(170.0)
+            .allow_zoom(false)
+            .allow_drag(false)
+            .allow_scroll(false)
+            .allow_boxed_zoom(false)
+            .include_x(0.0)
+            .include_x(x_span_min)
+            .include_y(0.0)
+            .include_y(max_y)
+            .x_axis_formatter(move |mark, _range| {
+                let at_ms = window_start + mark.value * 60_000.0;
+                local(at_ms).format("%H:%M").to_string()
+            })
+            .label_formatter(move |hover| match hover {
+                egui_plot::HoverPosition::NearDataPoint {
+                    plot_name,
+                    position,
+                    ..
+                } => {
+                    let at_ms = window_start + position.x * 60_000.0;
+                    let time = local(at_ms).format("%H:%M");
+                    Some(format!("{plot_name}: {:.1} Mbps at {time}", position.y))
+                }
+                egui_plot::HoverPosition::Elsewhere { position } => {
+                    let at_ms = window_start + position.x * 60_000.0;
+                    Some(local(at_ms).format("%H:%M").to_string())
+                }
+            })
+            .show(ui, |plot| {
+                plot.line(
+                    egui_plot::Line::new("Download", down_pts)
+                        .color(crate::look::down())
+                        .width(1.7)
+                        .fill(0.0)
+                        .fill_alpha(0.06),
+                );
+                plot.line(
+                    egui_plot::Line::new("Upload", up_pts)
+                        .color(crate::look::up())
+                        .width(1.7)
+                        .fill(0.0)
+                        .fill_alpha(0.06),
+                );
+            });
     }
 }
 

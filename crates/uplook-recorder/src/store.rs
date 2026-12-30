@@ -27,6 +27,15 @@ const SUMMARIZED_AT_ONCE_SEC: i64 = 7 * 86_400;
 const SUMMARIZED_TO: &str = "minutes summarized to ";
 const TOLD_MOVE: &str = "moved by hand ";
 const EVENTS_KEPT_MS: f64 = 366.0 * 86_400_000.0;
+const CLIENT_SPEED_KEPT_MS: f64 = 24.0 * 3_600_000.0;
+
+/// One five-minute speed sample for a single device on a dish's router.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientSpeedPoint {
+    pub at_ms: i64,
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+}
 
 /// One finished speed test. A direction the router did not report is left out.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +83,10 @@ CREATE TABLE IF NOT EXISTS month (
     dish TEXT, month INTEGER, watt_seconds REAL, samples REAL,
     down_bits REAL, up_bits REAL, latency TEXT,
     PRIMARY KEY (dish, month)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS client_speed (
+    dish TEXT, client_key TEXT, at_ms INTEGER, down_mbps REAL, up_mbps REAL,
+    PRIMARY KEY (dish, client_key, at_ms)
 ) WITHOUT ROWID;
 ";
 
@@ -666,5 +679,78 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    /// Save five-minute speed rows for devices on a dish's router and prune rows older than 24h.
+    pub fn add_client_speeds(
+        &self,
+        dish: &str,
+        at_ms: f64,
+        rows: &[(String, f64, f64)],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("INSERT OR REPLACE INTO client_speed VALUES (?,?,?,?,?)")?;
+            for (client_key, down_mbps, up_mbps) in rows {
+                if !down_mbps.is_finite()
+                    || !up_mbps.is_finite()
+                    || *down_mbps < 0.0
+                    || *up_mbps < 0.0
+                {
+                    continue;
+                }
+                stmt.execute(params![dish, client_key, at_ms as i64, down_mbps, up_mbps])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM client_speed WHERE dish = ? AND at_ms < ?",
+            params![dish, (at_ms - CLIENT_SPEED_KEPT_MS) as i64],
+        )?;
+        tx.commit()
+    }
+
+    /// Five-minute speed history across one or more joined device keys, summing per timestamp.
+    pub fn client_speeds(
+        &self,
+        dish: &str,
+        keys: &[String],
+        since_ms: i64,
+    ) -> Result<Vec<ClientSpeedPoint>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_ts: std::collections::BTreeMap<i64, (f64, f64)> =
+            std::collections::BTreeMap::new();
+        let mut find = self.0.prepare_cached(
+            "SELECT at_ms, down_mbps, up_mbps FROM client_speed
+             WHERE dish = ? AND client_key = ? AND at_ms >= ? ORDER BY at_ms",
+        )?;
+        for key in keys {
+            let rows = find.query_map(params![dish, key, since_ms], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (at_ms, down_mbps, up_mbps) = row?;
+                let entry = by_ts.entry(at_ms).or_insert((0.0, 0.0));
+                entry.0 += down_mbps;
+                entry.1 += up_mbps;
+            }
+        }
+        Ok(by_ts
+            .into_iter()
+            .map(|(at_ms, (down_mbps, up_mbps))| ClientSpeedPoint {
+                at_ms,
+                down_mbps,
+                up_mbps,
+            })
+            .collect())
     }
 }

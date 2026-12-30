@@ -21,7 +21,7 @@ mod windows_registry;
 pub use file_cache::FileCache;
 pub use former::carry_over;
 pub use record::{Report, account, is_running, run};
-pub use store::{SkySnapshot, SpeedTestResult, Store};
+pub use store::{ClientSpeedPoint, SkySnapshot, SpeedTestResult, Store};
 pub use usage::{Usage, is_device};
 
 use std::path::PathBuf;

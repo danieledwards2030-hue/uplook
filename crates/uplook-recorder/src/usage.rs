@@ -82,13 +82,40 @@ pub(crate) fn count(
     if let Some(kept) = stored(store, dish)? {
         totals.load(kept);
     }
+    let prev_by_key: std::collections::HashMap<String, (f64, f64, f64)> = totals
+        .totals()
+        .into_iter()
+        .map(|d| {
+            (
+                uplook_core::client_rates::usage_key(d.client_id, Some(&d.mac_address)),
+                (d.last_seen_ms, d.rx_bytes, d.tx_bytes),
+            )
+        })
+        .collect();
     let live = totals.note_poll(devices.iter().map(|(_, id, mac)| (*id, *mac)));
+    let mut speed_rows = Vec::with_capacity(devices.len());
     for (client, client_id, mac_address) in devices {
+        let client_key = uplook_core::client_rates::usage_key(client_id, Some(mac_address));
         // The router sometimes leaves the counters out. That is no reading, not zero.
         let bytes = |stats: &str| number(&client[stats]["bytes"]);
         let (Some(rx_bytes), Some(tx_bytes)) = (bytes("rxStats"), bytes("txStats")) else {
+            let down = uplook_core::client_rates::throughput_mbps(&client["rxStats"]);
+            let up = uplook_core::client_rates::throughput_mbps(&client["txStats"]);
+            speed_rows.push((client_key, down.max(0.0), up.max(0.0)));
             continue;
         };
+        let (mut down_mbps, mut up_mbps) = (
+            uplook_core::client_rates::throughput_mbps(&client["rxStats"]).max(0.0),
+            uplook_core::client_rates::throughput_mbps(&client["txStats"]).max(0.0),
+        );
+        if let Some((prev_ms, prev_rx, prev_tx)) = prev_by_key.get(&client_key) {
+            let dt_s = (now_ms - prev_ms) / 1000.0;
+            if (30.0..=900.0).contains(&dt_s) && rx_bytes >= *prev_rx && tx_bytes >= *prev_tx {
+                down_mbps = (rx_bytes - prev_rx) * 8.0 / dt_s / 1_000_000.0;
+                up_mbps = (tx_bytes - prev_tx) * 8.0 / dt_s / 1_000_000.0;
+            }
+        }
+        speed_rows.push((client_key, down_mbps, up_mbps));
         let seen = Observation {
             client_id,
             mac_address,
@@ -101,6 +128,7 @@ pub(crate) fn count(
         };
         totals.observe(&seen, &live);
     }
+    let _ = store.add_client_speeds(dish, now_ms, &speed_rows);
     totals.compact(now_ms);
     let kept = serde_json::to_string(&totals.snapshot()).map_err(|e| e.to_string())?;
     let save = |name: &str, value: &str| store.note(name, value).map_err(|e| e.to_string());
