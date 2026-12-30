@@ -10,10 +10,11 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Live readings through the account, every five seconds while the window shows | Done |
 | Tiles for speed, latency, power, ping success and obstruction, with sparklines and detail panels | Done |
 | Throughput, latency and power over 15 minutes, 1 hour and 6 hours; latency by its worst; outages as red bands | Done |
-| Background recorder, on macOS and Linux | Done; Windows to do |
+| Background recorder, on macOS, Linux, and Windows | Done (LaunchAgent on macOS, systemd user unit on Linux, `Run` registry entry on Windows) |
 | Data and latency by day, week and month, from recorded history | Done |
 | Energy in kWh by day, week and month, with honest gaps | Done |
-| Folding minutes older than a year into months, to save space | Logic ported |
+| Folding minutes older than a year into months, to save space | Done (`month` table compacted during recording; shown under Activity → Monthly, this year) |
+| Exporting history (CSV and JSON) | Done (Settings → Export history: daily summary + archived months, outages, speed tests, or full JSON; Copy or Save with RFC-4180 formula-safe CSV; never exports login, IPs, MACs, or location) |
 | Bringing in history from the original Dishylink | To do |
 | Obstruction map as a sky dome | Done; read once per dish, colours to refine |
 | Obstruction time-lapse from hourly snapshots, a week back | Done |
@@ -26,9 +27,9 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done (with approximate Location card hidden until clicked: manual entry → `H3CellId` → registered address, labeled approximate, Open in Apple Maps, zero map tiles) |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | Done on macOS and Linux, each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. Windows to do |
+| Alert bell and system notifications | Done on macOS, Linux, and Windows (native WinRT toasts on Windows), each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. |
 | Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
-| Light, dark and system themes | To do; Material 3 dark only |
+| Light, dark and system themes | Done (Material 3 Dark, Light, and System in Settings → Appearance, saved in `theme.json`; 3D sky dome and satellite globe keep dark space backdrops) |
 
 ## Account
 
@@ -43,7 +44,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Feature | State |
 | :-- | :-- |
 | Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; disambiguates duplicate device names; confirm on real hardware) |
-| Speeds by device over hours, not only while the page is open | To do |
+| Speeds by device over hours, not only while the page is open | Done (`client_speed` table retained 24h from the existing 5-minute client read with zero new requests; 6h/24h chart on each device page) |
 | Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + missing/empty/shortened list guard persisted to `0600` disk cache + read-back check of other entries even on no-effect, reversible per-dish join/undo; try on real hardware) |
 | Data use by device this month | In progress (recorder reads main client list only; confirm on real hardware when devices are connected) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
@@ -63,12 +64,12 @@ confirmation where it interrupts service.
 | Reboot the dish and reset its obstruction map (stow/unstow stays in the Starlink app) | Done (Part 5B approved: narrow single-shot requests with confirmations, Stow/Unstow removed because a stowed dish loses its account link — motorized dishes note to use the Starlink app; `"Starlink doesn't allow this through your account."` only on permission/unsupported refusals, `"Couldn't do this right now."` otherwise, pre-send expiry says `"Nothing was sent"`, dish-named result banners stay across dish switches, `saw_silence`/lower-uptime 10-minute reboot grace via `pending-reboots.json` with neutral `"Restarting"` on Home; unproven through Starlink account) |
 | Router reboot | Done (Part 5B approved: `Router settings` page linked from Settings and Network, `reboot` sent under `router-write.lock` with confirmation and dish-switch banner persistence) |
 | Router details, mesh node rename, and custom DNS | Done (Part 5C: read-only firmware with `"Open Network to load this"` hint before Network is opened, country, and mesh nodes with trust state; mesh node rename with missing/empty/shortened list guard, Close-only when whole list or target node is missing, single-list missing-node warning, and post-write comparison of every other node ignoring `incarnation` using `build_mesh_configs` / `mesh_name_refusal`; custom DNS up to 4 addresses with `normalize_nameservers`, draft preservation across mesh renames, and "Automatic (Starlink)" disabled when already Automatic plus warning modal; card-local saving/waiting/result banners inside each card across Router and Dish settings; holds `router-write.lock` from pre-read to check afterward; bypass/offline/asleep gating; unproven on real hardware) |
-| WiFi networks: rename, password, subnet, add, remove | Logic ported (Part 5D; waits until after first Mac App Store release) |
-| Bypass mode | Logic ported (Part 5E; waits until after first Mac App Store release) |
+| WiFi networks: rename, password, subnet, add, remove | Done (Part 5D: `uplook_core::router_networks` validation, zeroized passwords never saved or logged, pre-read changed-list refusal, 45-second drop wait before single read-back, post-subnet host recheck guard; try on real hardware) |
+| Bypass mode | Done (Part 5E: narrow `set_bypass_mode` under `router-write.lock`, `BYPASS` typed confirmation and rule-pause release offer when turning on, recovery-only `"Turn off bypass mode"` when state is unknown; try on real hardware) |
 | Router address | Left out (Uplook reaches the router through the account) |
 | Copy debug data | Done (Part 5B approved: strict explicit allowlist JSON of in-memory status, config, and alerts — omits `wifi.config`, IPv4/IPv6 prefixes, ports, DHCP/HTTP domains, TLS certs, and embedded IDs; preview modal before copying, zero network requests) |
 | Audit fixes 1–8 | Done: a pause that could not be confirmed stays owned by its rule and is released; an expired login waits 30 minutes and is kept until replaced or signed out; an unreadable `rules.json` stops rules and is never overwritten; one settings read per release and none while a question is unanswered; minutes older than 90 days are added up by the hour; files and system status are cached while drawing; SQLite updated (checked against a stand-in on Linux, not on a Mac or real equipment) |
-| Security and concurrency hardening | Done: updated D-Bus crates, disabled SQLite trusted schemas during reads and imports, rejected symlinks and added size caps and `0700` staging on folder import, blocked CelesTrak redirects with a 32 MiB cap and private cache file, validated `SHORT_VERSION` in `testflight.yml`, cleared spent cycle state on rule edits and woke for unheld rule-paused devices, handed over devices on direct Sign out and Keep paused, cancelled pending writes and matched router outcomes by dish ID on dish switch, reset Rules forms on dish switch, serialized sign-in and sign-out, stopped Linux/Windows recorders on sign-out, restricted macOS sign-in navigation and cookie settling, switched to thread-safe `getpwuid_r`, and locked `device-prefs.json`, `dish-configs.json` and `pending-reboots.json` while keeping host choices synced with `rules.json` |
+| Security and concurrency hardening | Done: updated D-Bus crates, disabled SQLite trusted schemas during reads and imports, rejected symlinks and added size caps and `0700` staging on folder import, blocked CelesTrak redirects with a 32 MiB cap and private cache file, validated `SHORT_VERSION` in `testflight.yml`, cleared spent cycle state on rule edits and woke for unheld rule-paused devices, handed over devices on direct Sign out and Keep paused, cancelled pending writes and matched router outcomes by dish ID on dish switch, reset Rules forms on dish switch, serialized sign-in and sign-out, stopped Linux/Windows recorders on sign-out, restricted macOS, Linux, and Windows sign-in navigation (and blocked popups) plus cookie settling, switched to thread-safe `getpwuid_r`, and locked `device-prefs.json`, `dish-configs.json` and `pending-reboots.json` while keeping host choices synced with `rules.json` |
 
 ## Mac App Store (Apple silicon, macOS 13+)
 
