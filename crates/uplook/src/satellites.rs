@@ -361,12 +361,22 @@ fn read_cache(folder: &Path) -> Option<(String, CacheMeta)> {
 }
 
 fn save_cache(folder: &Path, csv: &str, fetched_ms: f64) {
+    use std::io::Write;
+
     let _ = fs::create_dir_all(folder);
     let target = folder.join(CACHE_CSV_FILE);
     let partial = folder.join(format!("{CACHE_CSV_FILE}.new"));
-    if fs::write(&partial, csv).is_ok() {
-        let _ = fs::rename(&partial, &target);
-    }
+    let write = || -> std::io::Result<()> {
+        let mut options = fs::File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&partial)?;
+        file.write_all(csv.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&partial, &target)
+    };
+    let _ = write();
     save_meta(
         folder,
         &CacheMeta {
@@ -393,6 +403,7 @@ fn fetch_celestrak_csv() -> Result<String, (FailureKind, String)> {
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
+        .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
         .build()
@@ -427,12 +438,17 @@ fn fetch_celestrak_csv() -> Result<String, (FailureKind, String)> {
         };
         return Err((FailureKind::Refused, msg));
     }
-    let body = resp.body_mut().read_to_string().map_err(|_| {
-        (
-            FailureKind::Connection,
-            "Couldn't read CelesTrak's reply.".to_owned(),
-        )
-    })?;
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(32 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|_| {
+            (
+                FailureKind::Connection,
+                "Couldn't read CelesTrak's reply.".to_owned(),
+            )
+        })?;
     if !body.contains("NORAD_CAT_ID") {
         return Err((
             FailureKind::Refused,

@@ -137,8 +137,13 @@ fn verify_source_stopped(src: &Path) -> Result<(), String> {
 /// Copy, verify, and atomically install the approved data files from `src` into `dst`.
 /// Refuses unless the old recorder is confirmed stopped. Never writes to `src`.
 pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String> {
-    if !src.is_dir() {
-        return Err("The chosen folder does not exist.".into());
+    const MAX_IMPORT_JSON_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_IMPORT_DB_BYTES: u64 = 512 * 1024 * 1024;
+
+    let src_meta =
+        fs::symlink_metadata(src).map_err(|_| "The chosen folder does not exist.".to_owned())?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Err("The chosen folder is not a regular folder.".into());
     }
     if src == dst {
         return Err("Choose the old Uplook data folder, not the App Store folder.".into());
@@ -147,9 +152,23 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
 
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let staging = dst.join(".import-staging");
-    if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
+    if let Ok(meta) = fs::symlink_metadata(&staging) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&staging);
+        } else {
+            let _ = fs::remove_dir_all(&staging);
+        }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
     let result = (|| -> Result<ImportReport, String> {
@@ -158,9 +177,24 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
 
         for name in IMPORT_FILES {
             let src_file = src.join(name);
-            if !src_file.is_file() {
-                skipped_missing.push((*name).to_owned());
-                continue;
+            let meta = match fs::symlink_metadata(&src_file) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    skipped_missing.push((*name).to_owned());
+                    continue;
+                }
+                Err(e) => return Err(format!("Could not read {name}: {e}")),
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!("{name} is not a regular file."));
+            }
+            let max_bytes = if *name == "history.db" {
+                MAX_IMPORT_DB_BYTES
+            } else {
+                MAX_IMPORT_JSON_BYTES
+            };
+            if meta.len() > max_bytes {
+                return Err(format!("{name} is too large to import safely."));
             }
             let staged = staging.join(name);
             fs::copy(&src_file, &staged).map_err(|e| format!("Could not copy {name}: {e}"))?;
@@ -168,12 +202,27 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
             if *name == "history.db" {
                 // The newest history can still be in the -wal file. SQLite rebuilds -shm itself.
                 let side = src.join(format!("{name}-wal"));
-                if side.is_file() {
-                    fs::copy(&side, staging.join(format!("{name}-wal")))
-                        .map_err(|e| format!("Could not copy your newest history: {e}"))?;
+                match fs::symlink_metadata(&side) {
+                    Ok(wal_meta) => {
+                        if wal_meta.file_type().is_symlink() || !wal_meta.file_type().is_file() {
+                            return Err("history.db-wal is not a regular file.".into());
+                        }
+                        if wal_meta.len() > MAX_IMPORT_DB_BYTES {
+                            return Err("history.db-wal is too large to import safely.".into());
+                        }
+                        fs::copy(&side, staging.join(format!("{name}-wal")))
+                            .map_err(|e| format!("Could not copy your newest history: {e}"))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Could not read history.db-wal: {e}")),
                 }
                 let conn = rusqlite::Connection::open(&staged)
                     .map_err(|e| format!("history.db could not be opened: {e}"))?;
+                conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+                    false,
+                )
+                .map_err(|e| format!("history.db could not be checked safely: {e}"))?;
                 let unmerged: i64 = conn
                     .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
                     .map_err(|e| format!("Could not add your newest history: {e}"))?;

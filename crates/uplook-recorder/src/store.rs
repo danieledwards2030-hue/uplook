@@ -118,6 +118,10 @@ impl SkySnapshot {
 impl Store {
     pub fn open(folder: &Path) -> Result<Self> {
         let store = Connection::open(folder.join("history.db"))?;
+        store.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
+            false,
+        )?;
         store.busy_timeout(Duration::from_secs(5))?;
         store.execute_batch(SCHEMA)?;
         Ok(Self(store))
