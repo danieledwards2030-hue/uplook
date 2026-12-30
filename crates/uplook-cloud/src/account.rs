@@ -706,6 +706,29 @@ impl Account {
         Ok(reply["wifiSetConfig"]["wifiConfig"].take())
     }
 
+    /// Replace the router's WiFi networks list via `wifiSetConfig`, validated by
+    /// `build_networks_write` in `uplook-core`. Sends only `networks` and `applyNetworks: true`.
+    /// Sent at most once (never retried automatically). Never logs or persists passwords.
+    pub fn set_wifi_networks(
+        &mut self,
+        router: &str,
+        current_networks: &[Value],
+        update: &Value,
+    ) -> Result<Value, CloudError> {
+        let body = uplook_core::router_config::build_router_config_request(
+            router,
+            &uplook_core::router_config::RouterConfigUpdate::Networks(update.clone()),
+            &uplook_core::router_config::RouterConfigContext {
+                networks: current_networks.to_vec(),
+                mesh_configs: serde_json::Map::new(),
+            },
+        )
+        .map_err(|_| CloudError::Unreadable("WiFi network change could not be built"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+    }
+
     /// Ensure a fresh auth token exists before sending a user-initiated write so we can
     /// tell whether a login expiry happened before anything was sent.
     pub fn ensure_signed_in(&mut self) -> Result<(), CloudError> {

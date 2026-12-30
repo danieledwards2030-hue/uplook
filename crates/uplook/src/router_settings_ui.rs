@@ -7,7 +7,7 @@
 
 use crate::account::{
     AccountFeed, MaintenanceAction, MaintenanceOutcome, RouterConfigReadOutcome, RouterConfigState,
-    RouterConfigWriteOutcome,
+    RouterConfigWriteOutcome, wifi_refusal_message,
 };
 use crate::debug_data::build_debug_json;
 use crate::look::{
@@ -15,9 +15,15 @@ use crate::look::{
     primary_button, status_text, text_button,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, channel};
 use uplook_core::router_config::{MAX_NAMESERVERS, mesh_name_refusal, normalize_nameservers};
+use uplook_core::router_networks::{
+    NetworkChange, NetworkMode, NetworkOptions, current_password_refusal, mode_change_allowed,
+    networks_update_refusal, new_password_refusal, passwords_needed, split_ssid_refusal,
+    ssid_refusal, subnets_available_to, summarize_networks,
+};
 
 #[derive(Clone)]
 enum Banner {
@@ -28,8 +34,101 @@ enum Banner {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteTarget {
+    Wifi,
     Mesh,
     Dns,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum WifiActionKind {
+    Edit {
+        domain: String,
+        original_ssid: String,
+        original_subnet: Option<String>,
+        original_split_ssid: Option<String>,
+        original_hidden: bool,
+        original_mode: NetworkMode,
+    },
+    Add,
+    Remove {
+        domain: String,
+        ssid: String,
+    },
+}
+
+struct WifiForm {
+    action: WifiActionKind,
+    opened_networks: Vec<Value>,
+    ssid: String,
+    use_split: bool,
+    split_ssid: String,
+    hidden: bool,
+    mode: NetworkMode,
+    subnet: String,
+    new_password: String,
+    current_passwords: BTreeMap<String, (String, String)>, // domain -> (ssid, password)
+    error: Option<String>,
+}
+
+struct PendingWifi {
+    dish_id: String,
+    dish_name: String,
+    router_id: String,
+    opened_networks: Vec<Value>,
+    update: Value,
+    change: NetworkChange,
+    changes_summary: Vec<String>,
+    password_changed: bool,
+    subnet_changed: bool,
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: overwriting valid UTF-8 bytes with 0x00 leaves valid UTF-8 (NULs) before clear.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+    s.shrink_to_fit();
+}
+
+fn zeroize_value_passwords(v: &mut Value) {
+    if let Some(arr) = v.get_mut("currentPasswords").and_then(Value::as_array_mut) {
+        for item in arr {
+            if let Some(Value::String(pw)) = item.get_mut("password") {
+                zeroize_string(pw);
+            }
+        }
+    }
+    if let Some(Value::String(pw)) = v.get_mut("change").and_then(|c| c.get_mut("password")) {
+        zeroize_string(pw);
+    }
+}
+
+fn zeroize_wifi_form(form: &mut WifiForm) {
+    zeroize_string(&mut form.new_password);
+    for (_, pw) in form.current_passwords.values_mut() {
+        zeroize_string(pw);
+    }
+}
+
+fn zeroize_pending_wifi(pending: &mut PendingWifi) {
+    zeroize_value_passwords(&mut pending.update);
+    match &mut pending.change {
+        NetworkChange::Edit { password, .. } | NetworkChange::Add { password, .. } => {
+            zeroize_string(password);
+        }
+        NetworkChange::Remove { .. } => {}
+    }
+}
+
+fn mode_label(mode: NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Default => "Ordinary",
+        NetworkMode::Guest => "Guest",
+        NetworkMode::Auto => "Off when Starlink is offline",
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +174,10 @@ pub struct RouterSettingsPage {
     write_banner: Option<Banner>,
     write_banner_seen: bool,
 
+    // WiFi networks drafts (never saved or logged; zeroized on close/cancel/send/drop).
+    wifi_form: Option<WifiForm>,
+    confirm_wifi: Option<PendingWifi>,
+
     // Mesh rename drafts
     editing_mesh_id: Option<String>,
     draft_mesh_name: String,
@@ -95,6 +198,12 @@ pub struct RouterSettingsPage {
     debug_preview: Option<String>,
     copied_note: bool,
     demo_mode: bool,
+}
+
+impl Drop for RouterSettingsPage {
+    fn drop(&mut self) {
+        self.clear_wifi_secrets();
+    }
 }
 
 fn draw_banner(ui: &mut egui::Ui, banner: &Banner) {
@@ -156,7 +265,17 @@ impl RouterSettingsPage {
         self.needs_initial_read = false;
     }
 
+    fn clear_wifi_secrets(&mut self) {
+        if let Some(mut form) = self.wifi_form.take() {
+            zeroize_wifi_form(&mut form);
+        }
+        if let Some(mut pending) = self.confirm_wifi.take() {
+            zeroize_pending_wifi(&mut pending);
+        }
+    }
+
     fn clear_dish_drafts(&mut self) {
+        self.clear_wifi_secrets();
         self.confirm_reboot = None;
         self.confirm_mesh = None;
         self.confirm_dns = None;
@@ -232,6 +351,8 @@ impl RouterSettingsPage {
                     if target == Some(WriteTarget::Mesh) {
                         self.editing_mesh_id = None;
                         self.draft_mesh_name.clear();
+                    } else if target == Some(WriteTarget::Wifi) {
+                        self.clear_wifi_secrets();
                     }
                     self.write_banner_dish = Some(dish_name.clone());
                     self.write_banner = Some(Banner::Ok(format!("{dish_name}: {message}")));
@@ -539,7 +660,19 @@ impl RouterSettingsPage {
 
                 ui.add_space(14.0);
 
-                // 2. Mesh nodes (read-only trust state + rename).
+                // 2. WiFi networks (Part 5D).
+                self.render_wifi_card(
+                    ui,
+                    can_write,
+                    waiting_lock,
+                    banner_is_other_dish,
+                    dish_id,
+                    router_id,
+                );
+
+                ui.add_space(14.0);
+
+                // 3. Mesh nodes (read-only trust state + rename).
                 card(ui, "Mesh nodes", |ui| {
                     if self.write_target == Some(WriteTarget::Mesh) {
                         if waiting_lock {
@@ -864,6 +997,9 @@ impl RouterSettingsPage {
                 });
             });
 
+        // Confirmation: WiFi network change (Part 5D).
+        self.show_wifi_confirm_modal(ui, account);
+
         // Confirmation: Mesh node rename (and missing-node guard).
         if let Some(pending) = self.confirm_mesh.clone() {
             if self.dish_id.as_deref() != Some(pending.dish_id.as_str()) {
@@ -1115,6 +1251,677 @@ impl RouterSettingsPage {
         // Redacted debug data preview modal.
         show_debug_modal(ui, &mut self.debug_preview, &mut self.copied_note);
     }
+
+    fn render_wifi_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        can_write: bool,
+        waiting_lock: bool,
+        banner_is_other_dish: bool,
+        dish_id: Option<&str>,
+        router_id: Option<&str>,
+    ) {
+        let mut cancel_form = false;
+        let mut open_confirm: Option<PendingWifi> = None;
+        let mut open_form: Option<WifiForm> = None;
+
+        card(ui, "WiFi networks", |ui| {
+            if self.write_target == Some(WriteTarget::Wifi) {
+                if waiting_lock {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Waiting for a rule to finish…").color(AMBER));
+                    });
+                    ui.add_space(6.0);
+                } else if self.write_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Waiting about 45 seconds for WiFi to restart before checking…",
+                            )
+                            .color(MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+            if !banner_is_other_dish
+                && self.write_banner_target == Some(WriteTarget::Wifi)
+                && let Some(banner) = &self.write_banner
+            {
+                self.write_banner_seen = true;
+                draw_banner(ui, banner);
+            }
+
+            if let Some(cfg) = &self.loaded {
+                if let Some(raw_nets) = &cfg.networks {
+                    if raw_nets.is_empty() {
+                        ui.label(
+                            RichText::new("No WiFi networks were reported by this router.")
+                                .color(MUTED)
+                                .size(12.5),
+                        );
+                    } else {
+                        let summaries = summarize_networks(raw_nets);
+                        let all_recognized = summaries.len() == raw_nets.len();
+                        if !all_recognized {
+                            status_text(
+                                ui,
+                                AMBER,
+                                "One or more WiFi networks aren't recognized, so WiFi editing is disabled to keep your settings safe.",
+                            );
+                            ui.add_space(6.0);
+                        }
+                        for net in &summaries {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(&net.options.ssid)
+                                        .strong()
+                                        .color(TEXT)
+                                        .size(13.5),
+                                );
+                                if net.main {
+                                    ui.label(RichText::new("Main").color(GOOD).size(11.5));
+                                }
+                                if net.options.mode != NetworkMode::Default {
+                                    ui.label(
+                                        RichText::new(mode_label(net.options.mode))
+                                            .color(AMBER)
+                                            .size(11.5),
+                                    );
+                                }
+                                if net.options.hidden {
+                                    ui.label(RichText::new("Hidden").color(MUTED).size(11.5));
+                                }
+                                if let Some(sub) = &net.subnet {
+                                    ui.label(RichText::new(sub).color(MUTED).size(12.0));
+                                }
+                                if let Some(split) = &net.options.split_ssid {
+                                    ui.label(
+                                        RichText::new(format!("2.4 GHz: {split}"))
+                                            .color(MUTED)
+                                            .size(12.0),
+                                    );
+                                }
+                                let can_edit_row = can_write
+                                    && all_recognized
+                                    && net.editable
+                                    && self.wifi_form.is_none();
+                                if !net.editable {
+                                    ui.label(
+                                        RichText::new("Not editable in Uplook")
+                                            .color(MUTED)
+                                            .size(11.5),
+                                    );
+                                } else if ui
+                                    .add_enabled_ui(can_edit_row, |ui| text_button(ui, "Edit"))
+                                    .inner
+                                    .clicked()
+                                {
+                                    let mut current_passwords = BTreeMap::new();
+                                    for (dom, name) in passwords_needed(raw_nets, Some(&net.domain))
+                                    {
+                                        current_passwords.insert(
+                                            dom.to_owned(),
+                                            (name.to_owned(), String::new()),
+                                        );
+                                    }
+                                    open_form = Some(WifiForm {
+                                        action: WifiActionKind::Edit {
+                                            domain: net.domain.clone(),
+                                            original_ssid: net.options.ssid.clone(),
+                                            original_subnet: net.subnet.clone(),
+                                            original_split_ssid: net.options.split_ssid.clone(),
+                                            original_hidden: net.options.hidden,
+                                            original_mode: net.options.mode,
+                                        },
+                                        opened_networks: raw_nets.clone(),
+                                        ssid: net.options.ssid.clone(),
+                                        use_split: net.options.split_ssid.is_some(),
+                                        split_ssid: net
+                                            .options
+                                            .split_ssid
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        hidden: net.options.hidden,
+                                        mode: net.options.mode,
+                                        subnet: net.subnet.clone().unwrap_or_default(),
+                                        new_password: String::new(),
+                                        current_passwords,
+                                        error: None,
+                                    });
+                                }
+                                if !net.main
+                                    && ui
+                                        .add_enabled_ui(
+                                            can_write && all_recognized && self.wifi_form.is_none(),
+                                            |ui| text_button(ui, "Remove"),
+                                        )
+                                        .inner
+                                        .clicked()
+                                {
+                                    let mut current_passwords = BTreeMap::new();
+                                    for (dom, name) in passwords_needed(raw_nets, Some(&net.domain))
+                                    {
+                                        current_passwords.insert(
+                                            dom.to_owned(),
+                                            (name.to_owned(), String::new()),
+                                        );
+                                    }
+                                    open_form = Some(WifiForm {
+                                        action: WifiActionKind::Remove {
+                                            domain: net.domain.clone(),
+                                            ssid: net.options.ssid.clone(),
+                                        },
+                                        opened_networks: raw_nets.clone(),
+                                        ssid: String::new(),
+                                        use_split: false,
+                                        split_ssid: String::new(),
+                                        hidden: false,
+                                        mode: NetworkMode::Default,
+                                        subnet: String::new(),
+                                        new_password: String::new(),
+                                        current_passwords,
+                                        error: None,
+                                    });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        let free_subnets = subnets_available_to(raw_nets, None);
+                        if !free_subnets.is_empty() && self.wifi_form.is_none() {
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled_ui(can_write && all_recognized, |ui| {
+                                    outlined_button(ui, "Add network")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                let mut current_passwords = BTreeMap::new();
+                                for (dom, name) in passwords_needed(raw_nets, None) {
+                                    current_passwords
+                                        .insert(dom.to_owned(), (name.to_owned(), String::new()));
+                                }
+                                open_form = Some(WifiForm {
+                                    action: WifiActionKind::Add,
+                                    opened_networks: raw_nets.clone(),
+                                    ssid: String::new(),
+                                    use_split: false,
+                                    split_ssid: String::new(),
+                                    hidden: false,
+                                    mode: NetworkMode::Guest,
+                                    subnet: free_subnets[0].to_owned(),
+                                    new_password: String::new(),
+                                    current_passwords,
+                                    error: None,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Unknown — your router did not list its WiFi networks.")
+                            .color(MUTED)
+                            .size(12.5),
+                    );
+                }
+            } else if self.read_rx.is_some() {
+                ui.label(
+                    RichText::new("Loading WiFi networks…")
+                        .color(MUTED)
+                        .size(12.5),
+                );
+            } else {
+                ui.label(RichText::new("Unknown").color(MUTED).size(12.5));
+            }
+
+            if let Some(form) = &mut self.wifi_form {
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                let heading = match &form.action {
+                    WifiActionKind::Edit { original_ssid, .. } => {
+                        format!("Edit \"{original_ssid}\"")
+                    }
+                    WifiActionKind::Add => "Add WiFi network".to_owned(),
+                    WifiActionKind::Remove { ssid, .. } => format!("Remove \"{ssid}\""),
+                };
+                ui.label(RichText::new(heading).strong().color(TEXT).size(14.0));
+                ui.add_space(6.0);
+
+                let allow_non_default = match &form.action {
+                    WifiActionKind::Edit { domain, .. } => {
+                        mode_change_allowed(&form.opened_networks, Some(domain))
+                    }
+                    WifiActionKind::Add => true,
+                    WifiActionKind::Remove { .. } => false,
+                };
+
+                if !matches!(form.action, WifiActionKind::Remove { .. }) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Network name").color(MUTED).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.ssid)
+                                .desired_width(220.0)
+                                .hint_text("SSID (up to 32 bytes)"),
+                        );
+                    });
+                    ui.checkbox(&mut form.use_split, "Separate 2.4 GHz network name");
+                    if form.use_split {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("2.4 GHz name").color(MUTED).size(12.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut form.split_ssid)
+                                    .desired_width(220.0),
+                            );
+                        });
+                    }
+                    ui.checkbox(&mut form.hidden, "Hide network name");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Type").color(MUTED).size(12.5));
+                        ui.radio_value(&mut form.mode, NetworkMode::Default, "Ordinary");
+                        ui.add_enabled_ui(allow_non_default, |ui| {
+                            ui.radio_value(&mut form.mode, NetworkMode::Guest, "Guest");
+                            ui.radio_value(
+                                &mut form.mode,
+                                NetworkMode::Auto,
+                                "Off when Starlink is offline",
+                            );
+                        });
+                    });
+                    if !allow_non_default {
+                        ui.label(
+                            RichText::new(
+                                "At least one ordinary network must remain, so this network must stay Ordinary.",
+                            )
+                            .color(MUTED)
+                            .size(11.5),
+                        );
+                    }
+                    if let WifiActionKind::Edit { domain, .. } = &form.action {
+                        let available = subnets_available_to(&form.opened_networks, Some(domain));
+                        if !available.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Subnet").color(MUTED).size(12.5));
+                                egui::ComboBox::from_id_salt("wifi_subnet_combo")
+                                    .selected_text(if form.subnet.is_empty() {
+                                        "Keep current"
+                                    } else {
+                                        form.subnet.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for preset in available {
+                                            ui.selectable_value(
+                                                &mut form.subnet,
+                                                preset.to_owned(),
+                                                preset,
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let pw_label = match &form.action {
+                            WifiActionKind::Edit { .. } => "Password (new or current)",
+                            WifiActionKind::Add => "Password",
+                            WifiActionKind::Remove { .. } => "",
+                        };
+                        ui.label(RichText::new(pw_label).color(MUTED).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.new_password)
+                                .password(true)
+                                .desired_width(220.0)
+                                .hint_text("8–63 characters"),
+                        );
+                    });
+                }
+
+                if !form.current_passwords.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Saving replaces every network on the router, and saved passwords read back as dots. Enter the current password for every network being kept. Uplook cannot check these passwords — a wrong one becomes that network's new password.",
+                        )
+                        .color(AMBER)
+                        .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                    for (ssid, pw) in form.current_passwords.values_mut() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Current password for \"{ssid}\""))
+                                    .color(MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(pw)
+                                    .password(true)
+                                    .desired_width(200.0)
+                                    .hint_text("Never saved or logged"),
+                            );
+                        });
+                    }
+                }
+
+                if let Some(err) = &form.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(CRITICAL).size(12.0));
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let submit_label = match &form.action {
+                        WifiActionKind::Edit { .. } => "Review changes",
+                        WifiActionKind::Add => "Review new network",
+                        WifiActionKind::Remove { .. } => "Review removal",
+                    };
+                    if primary_button(ui, submit_label).clicked()
+                        && let (Some(did), Some(rid)) = (dish_id, router_id)
+                    {
+                        match build_pending_wifi(form, did, &self.dish_name, rid) {
+                            Ok(pending) => open_confirm = Some(pending),
+                            Err(msg) => form.error = Some(msg),
+                        }
+                    }
+                    if text_button(ui, "Cancel").clicked() {
+                        cancel_form = true;
+                    }
+                });
+            }
+        });
+
+        if let Some(form) = open_form {
+            self.wifi_form = Some(form);
+        }
+        if let Some(pending) = open_confirm {
+            self.confirm_wifi = Some(pending);
+        }
+        if cancel_form {
+            self.clear_wifi_secrets();
+        }
+    }
+
+    fn show_wifi_confirm_modal(&mut self, ui: &mut egui::Ui, account: Option<&AccountFeed>) {
+        if let Some(ref p) = self.confirm_wifi
+            && self.dish_id.as_deref() != Some(p.dish_id.as_str())
+        {
+            self.clear_wifi_secrets();
+            return;
+        }
+        if self.confirm_wifi.is_none() {
+            return;
+        }
+        let (dish_name, changes_summary, subnet_changed) = {
+            let p = self.confirm_wifi.as_ref().unwrap();
+            (
+                p.dish_name.clone(),
+                p.changes_summary.clone(),
+                p.subnet_changed,
+            )
+        };
+        let mut close = false;
+        let mut send = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_wifi_networks"))
+            .frame(modal_frame())
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(320.0, 480.0));
+                ui.label(
+                    RichText::new("Apply WiFi network changes?")
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Dish: {dish_name}"))
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("What will change:")
+                        .color(MUTED)
+                        .size(12.5),
+                );
+                for line in &changes_summary {
+                    ui.label(RichText::new(format!("• {line}")).color(TEXT).size(12.5));
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "All WiFi on this router drops for about 45 seconds, and this computer may need to rejoin. Uplook cannot check passwords you typed — a wrong one becomes the new password.",
+                    )
+                    .color(AMBER)
+                    .size(12.5),
+                );
+                if subnet_changed {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Devices will get new addresses. Rules will not pause devices until Uplook confirms it still recognizes this computer on Network.",
+                        )
+                        .color(AMBER)
+                        .size(12.0),
+                    );
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if primary_button(ui, "Apply WiFi changes").clicked()
+                            && self.write_rx.is_none()
+                            && account.is_some()
+                        {
+                            send = true;
+                        }
+                        if text_button(ui, "Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if send && let Some(feed) = account {
+            if let Some(pending) = self.confirm_wifi.take() {
+                self.write_banner = None;
+                self.write_banner_target = None;
+                self.write_banner_dish = None;
+                self.write_banner_seen = false;
+                self.write_target = Some(WriteTarget::Wifi);
+                let (tx, rx) = channel();
+                self.write_rx = Some(rx);
+                feed.update_wifi_networks(
+                    pending.dish_id,
+                    pending.dish_name,
+                    pending.router_id,
+                    pending.opened_networks,
+                    pending.update,
+                    pending.change,
+                    pending.password_changed,
+                    pending.subnet_changed,
+                    tx,
+                );
+            }
+            self.clear_wifi_secrets();
+        } else if (close || modal.should_close())
+            && let Some(mut pending) = self.confirm_wifi.take()
+        {
+            zeroize_pending_wifi(&mut pending);
+        }
+    }
+}
+
+fn build_pending_wifi(
+    form: &WifiForm,
+    dish_id: &str,
+    dish_name: &str,
+    router_id: &str,
+) -> Result<PendingWifi, String> {
+    let mut current_passwords_json = Vec::new();
+    for (domain, (ssid, pw)) in &form.current_passwords {
+        if let Some(key) = current_password_refusal(pw) {
+            return Err(format!("\"{ssid}\": {}", wifi_refusal_message(key, &[])));
+        }
+        current_passwords_json.push(json!({
+            "domain": domain,
+            "ssid": ssid,
+            "password": pw,
+        }));
+    }
+
+    let mut summary = Vec::new();
+    let (change, change_json, password_changed, subnet_changed) = match &form.action {
+        WifiActionKind::Remove { domain, ssid } => {
+            summary.push(format!("Remove WiFi network \"{ssid}\""));
+            let c = NetworkChange::Remove {
+                domain: domain.clone(),
+            };
+            let j = json!({ "action": "remove", "domain": domain });
+            (c, j, false, false)
+        }
+        WifiActionKind::Add => {
+            let ssid = form.ssid.trim().to_owned();
+            let split = form.use_split.then(|| form.split_ssid.trim().to_owned());
+            if let Some(k) = ssid_refusal(&ssid) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            if let Some(k) = split_ssid_refusal(&ssid, split.as_deref()) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            if let Some(k) = new_password_refusal(&form.new_password) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            summary.push(format!(
+                "Add WiFi network \"{ssid}\" ({})",
+                mode_label(form.mode)
+            ));
+            if let Some(ref s) = split {
+                summary.push(format!("Separate 2.4 GHz name: \"{s}\""));
+            }
+            if form.hidden {
+                summary.push("Hidden network name".into());
+            }
+            summary.push("Set WiFi password (cannot be confirmed automatically)".into());
+            let opts = NetworkOptions {
+                ssid: ssid.clone(),
+                split_ssid: split.clone(),
+                hidden: form.hidden,
+                mode: form.mode,
+            };
+            let c = NetworkChange::Add {
+                options: opts,
+                password: form.new_password.clone(),
+            };
+            let j = json!({
+                "action": "add",
+                "ssid": ssid,
+                "splitSsid": split,
+                "hidden": form.hidden,
+                "mode": form.mode,
+                "password": form.new_password,
+            });
+            (c, j, true, false)
+        }
+        WifiActionKind::Edit {
+            domain,
+            original_ssid,
+            original_subnet,
+            original_split_ssid,
+            original_hidden,
+            original_mode,
+        } => {
+            let ssid = form.ssid.trim().to_owned();
+            let split = form.use_split.then(|| form.split_ssid.trim().to_owned());
+            if let Some(k) = ssid_refusal(&ssid) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            if let Some(k) = split_ssid_refusal(&ssid, split.as_deref()) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            if let Some(k) = new_password_refusal(&form.new_password) {
+                return Err(wifi_refusal_message(k, &[]));
+            }
+            if ssid != *original_ssid {
+                summary.push(format!("Rename \"{original_ssid}\" to \"{ssid}\""));
+            }
+            if split != *original_split_ssid {
+                match &split {
+                    Some(s) => summary.push(format!("Set 2.4 GHz name to \"{s}\"")),
+                    None => summary.push("Merge 2.4 GHz back under the main network name".into()),
+                }
+            }
+            if form.hidden != *original_hidden {
+                summary.push(if form.hidden {
+                    "Hide network name".into()
+                } else {
+                    "Show network name".into()
+                });
+            }
+            if form.mode != *original_mode {
+                summary.push(format!(
+                    "Change network type from {} to {}",
+                    mode_label(*original_mode),
+                    mode_label(form.mode)
+                ));
+            }
+            let subnet_opt = (!form.subnet.is_empty()).then(|| form.subnet.clone());
+            let sub_changed = subnet_opt != *original_subnet && subnet_opt.is_some();
+            if sub_changed && let Some(ref sub) = subnet_opt {
+                summary.push(format!("Change subnet to {sub}"));
+            }
+            summary.push("Apply the password you entered for this network".into());
+            let opts = NetworkOptions {
+                ssid: ssid.clone(),
+                split_ssid: split.clone(),
+                hidden: form.hidden,
+                mode: form.mode,
+            };
+            let c = NetworkChange::Edit {
+                domain: domain.clone(),
+                options: opts,
+                password: form.new_password.clone(),
+                subnet: subnet_opt.clone(),
+            };
+            let mut j = json!({
+                "action": "edit",
+                "domain": domain,
+                "ssid": ssid,
+                "splitSsid": split,
+                "hidden": form.hidden,
+                "mode": form.mode,
+                "password": form.new_password,
+            });
+            if let Some(sub) = subnet_opt {
+                j["subnet"] = json!(sub);
+            }
+            (c, j, true, sub_changed)
+        }
+    };
+
+    let update = json!({
+        "change": change_json,
+        "currentPasswords": current_passwords_json,
+    });
+    if let Some(key) = networks_update_refusal(&update) {
+        let mut tmp = update;
+        zeroize_value_passwords(&mut tmp);
+        return Err(wifi_refusal_message(key, &[]));
+    }
+
+    Ok(PendingWifi {
+        dish_id: dish_id.to_owned(),
+        dish_name: dish_name.to_owned(),
+        router_id: router_id.to_owned(),
+        opened_networks: form.opened_networks.clone(),
+        update,
+        change,
+        changes_summary: summary,
+        password_changed,
+        subnet_changed,
+    })
 }
 
 fn modal_frame() -> egui::Frame {

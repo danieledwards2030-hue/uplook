@@ -1032,6 +1032,7 @@ impl Network {
         }
         if let Some(dish_id) = nctx.dish_id {
             if let Some(host_choice) = pending_set_host {
+                let picked_host = host_choice.is_some();
                 self.prefs.set_host(dish_id, host_choice);
                 if !nctx.fake_mode || self.prefs_folder.is_some() {
                     self.save_prefs();
@@ -1046,6 +1047,9 @@ impl Network {
                             dp.host_client_key.as_deref(),
                             &dp.joined,
                         );
+                        if picked_host {
+                            uplook_recorder::rules::clear_subnet_recheck(dir, dish_id);
+                        }
                     }
                 }
             }

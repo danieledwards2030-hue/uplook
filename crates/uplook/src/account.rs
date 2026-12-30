@@ -339,6 +339,17 @@ enum WorkerMsg {
         nameservers: Vec<String>,
         reply: Sender<RouterConfigWriteOutcome>,
     },
+    UpdateWifiNetworks {
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        opened_networks: Vec<Value>,
+        update: Value,
+        change: uplook_core::router_networks::NetworkChange,
+        password_changed: bool,
+        subnet_changed: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +366,8 @@ pub struct RouterConfigState {
     /// `None` if `meshConfigs` was absent from the reply (missing is not proof of empty).
     pub mesh_configs: Option<serde_json::Map<String, Value>>,
     pub mesh_nodes: Vec<MeshNodeInfo>,
+    /// `None` if `networks` was absent from the reply (missing is not proof of empty).
+    pub networks: Option<Vec<Value>>,
     pub bypass_mode: bool,
 }
 
@@ -740,6 +753,35 @@ impl AccountFeed {
         });
     }
 
+    /// Update WiFi networks (rename, password, subnet, add, remove). Holds `router-write.lock`,
+    /// verifies networks did not change since the form opened, sends once, waits 45 seconds
+    /// without contacting the router, then reads `wifiGetConfig` once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_wifi_networks(
+        &self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        opened_networks: Vec<Value>,
+        update: Value,
+        change: uplook_core::router_networks::NetworkChange,
+        password_changed: bool,
+        subnet_changed: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::UpdateWifiNetworks {
+            dish_id,
+            dish_name,
+            router_id,
+            opened_networks,
+            update,
+            change,
+            password_changed,
+            subnet_changed,
+            reply,
+        });
+    }
+
     /// While the Setup Helper's Aim step is showing, each timed load reads the dish's status
     /// too. The worker looks when it starts a load, so leaving the step drops a waiting read.
     pub fn set_aiming(&self, aiming: bool) {
@@ -1111,6 +1153,30 @@ impl Worker {
                     reply,
                 } => {
                     let out = self.run_set_custom_dns(dish_id, dish_name, router_id, nameservers);
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::UpdateWifiNetworks {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    opened_networks,
+                    update,
+                    change,
+                    password_changed,
+                    subnet_changed,
+                    reply,
+                } => {
+                    let out = self.run_update_wifi_networks(
+                        dish_id,
+                        dish_name,
+                        router_id,
+                        opened_networks,
+                        update,
+                        change,
+                        password_changed,
+                        subnet_changed,
+                    );
                     let _ = reply.send(out);
                     wake();
                 }
@@ -2157,6 +2223,307 @@ impl Worker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_update_wifi_networks(
+        &mut self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        opened_networks: Vec<Value>,
+        mut update: Value,
+        mut change: uplook_core::router_networks::NetworkChange,
+        password_changed: bool,
+        subnet_changed: bool,
+    ) -> RouterConfigWriteOutcome {
+        use uplook_core::router_networks::{
+            build_networks_write, network_change_visible, summarize_networks,
+        };
+
+        let scrub_secrets =
+            |upd: &mut Value, chg: &mut uplook_core::router_networks::NetworkChange| {
+                fn zero(s: &mut String) {
+                    // SAFETY: overwriting valid UTF-8 bytes with 0x00 leaves valid UTF-8 (NULs) before clear.
+                    unsafe {
+                        for b in s.as_bytes_mut() {
+                            std::ptr::write_volatile(b, 0);
+                        }
+                    }
+                    s.clear();
+                    s.shrink_to_fit();
+                }
+                if let Some(arr) = upd
+                    .get_mut("currentPasswords")
+                    .and_then(Value::as_array_mut)
+                {
+                    for item in arr {
+                        if let Some(Value::String(pw)) = item.get_mut("password") {
+                            zero(pw);
+                        }
+                    }
+                }
+                if let Some(Value::String(pw)) =
+                    upd.get_mut("change").and_then(|c| c.get_mut("password"))
+                {
+                    zero(pw);
+                }
+                match chg {
+                    uplook_core::router_networks::NetworkChange::Edit { password, .. }
+                    | uplook_core::router_networks::NetworkChange::Add { password, .. } => {
+                        zero(password);
+                    }
+                    uplook_core::router_networks::NetworkChange::Remove { .. } => {}
+                }
+            };
+
+        if !self.dish_still_selected(&dish_id) {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        let _lock = match self.acquire_router_settings_lock() {
+            Ok(g) => g,
+            Err(message) => {
+                scrub_secrets(&mut update, &mut change);
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message,
+                };
+            }
+        };
+        if !self.dish_still_selected(&dish_id) {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
+
+        // Pre-read current router config under lock and verify networks have not changed.
+        let raw_before = match self.account.router_config(&router_id) {
+            Ok(raw) => raw,
+            Err(CloudError::SignedOut) => {
+                lock(&self.overview).signed_out = true;
+                scrub_secrets(&mut update, &mut change);
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+                };
+            }
+            Err(_) => {
+                scrub_secrets(&mut update, &mut change);
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message: "Could not check your router first. Nothing was sent.".into(),
+                };
+            }
+        };
+        let Some(before) = parse_router_config(&raw_before) else {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your router returned settings that could not be read. Nothing was sent."
+                    .into(),
+            };
+        };
+        let Some(fresh_networks) = before.networks.clone() else {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your router did not return its WiFi networks list. Nothing was sent."
+                    .into(),
+            };
+        };
+        if fresh_networks.is_empty() {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your router returned an empty WiFi networks list. Nothing was sent."
+                    .into(),
+            };
+        }
+        if fresh_networks.len() != opened_networks.len()
+            || summarize_networks(&fresh_networks) != summarize_networks(&opened_networks)
+        {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your router's WiFi networks changed since you opened this form. Refresh and try again. Nothing was sent.".into(),
+            };
+        }
+        if let Err(err) = build_networks_write(&fresh_networks, &update) {
+            let msg = wifi_refusal_message(err.key, &err.vars);
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: format!("{msg} Nothing was sent."),
+            };
+        }
+
+        // Single narrow write (never retried). Scrub passwords immediately afterward.
+        let write_res = self
+            .account
+            .set_wifi_networks(&router_id, &fresh_networks, &update);
+        scrub_secrets(&mut update, &mut change);
+
+        let write_err = match self.classify_router_write_error(write_res) {
+            Ok(w) => w,
+            Err((true, msg)) => {
+                if subnet_changed && let Some(folder) = self.saved_configs.folder() {
+                    uplook_recorder::rules::mark_subnet_changed(folder, &dish_id);
+                }
+                return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: None,
+                    message: msg,
+                };
+            }
+            Err((false, msg)) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message: msg,
+                };
+            }
+        };
+
+        // Once sent (or reply lost), mark subnet recheck immediately if the subnet changed.
+        if subnet_changed && let Some(folder) = self.saved_configs.folder() {
+            uplook_recorder::rules::mark_subnet_changed(folder, &dish_id);
+        }
+
+        // Losing the reply is normal when WiFi restarts: wait 45 seconds without contacting the router.
+        for _ in 0..90 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        let mut notes = String::new();
+        if password_changed {
+            notes.push_str(" Note: WiFi passwords cannot be confirmed automatically.");
+        }
+        if subnet_changed {
+            notes.push_str(
+                " Devices will receive new addresses — check Network to confirm Uplook still recognizes this computer before rules can pause devices.",
+            );
+        }
+
+        if !self.dish_still_selected(&dish_id) {
+            let base = match write_err {
+                None => {
+                    "Sent, but you switched dishes before Uplook could check the result.".into()
+                }
+                Some(reason) => {
+                    format!("Sent ({reason}), and you switched dishes before Uplook could check.")
+                }
+            };
+            return RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: format!("{base}{notes}"),
+            };
+        }
+
+        // Single check afterward.
+        let check = self.account.router_config(&router_id);
+        let visible = |cfg: &RouterConfigState| {
+            cfg.networks
+                .as_deref()
+                .is_some_and(|nets| network_change_visible(&change, nets))
+        };
+        match (write_err, check) {
+            (None, Ok(raw)) => {
+                let Some(cfg) = parse_router_config(&raw) else {
+                    return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_id,
+                        dish_name,
+                        read_back: None,
+                        message: format!(
+                            "Uplook couldn't confirm this because your router's reply could not be read.{notes}"
+                        ),
+                    };
+                };
+                if visible(&cfg) {
+                    RouterConfigWriteOutcome::Saved {
+                        dish_id,
+                        dish_name,
+                        config: cfg,
+                        message: format!("Saved WiFi network settings.{notes}"),
+                    }
+                } else {
+                    RouterConfigWriteOutcome::NoEffect {
+                        dish_id,
+                        dish_name,
+                        config: cfg,
+                        message: format!(
+                            "Your router accepted this change, but it does not show the new WiFi settings yet.{notes}"
+                        ),
+                    }
+                }
+            }
+            (_, Err(CloudError::SignedOut)) => {
+                lock(&self.overview).signed_out = true;
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: None,
+                    message: format!(
+                        "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.{notes}"
+                    ),
+                }
+            }
+            (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: format!(
+                    "Uplook couldn't confirm this because your router couldn't be checked after restarting.{notes}"
+                ),
+            },
+            (Some(reason), Ok(raw)) => {
+                let parsed = parse_router_config(&raw);
+                let finding = match &parsed {
+                    Some(cfg) if visible(cfg) => {
+                        "Checking afterward shows the new WiFi network settings."
+                    }
+                    Some(_) => {
+                        "Checking afterward does not show the new WiFi network settings yet."
+                    }
+                    None => "Your router's reply could not be read.",
+                };
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: parsed,
+                    message: format!("Uplook couldn't confirm this. {reason} {finding}{notes}"),
+                }
+            }
+            (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: format!(
+                    "Uplook couldn't confirm this. {reason} Checking afterward also failed.{notes}"
+                ),
+            },
+        }
+    }
+
     /// Delegate to the shared cross-process router write flow (locked with `router-write.lock`).
     #[allow(clippy::too_many_arguments)]
     fn run_device_write(
@@ -2821,6 +3188,7 @@ pub fn parse_router_config(raw: &Value) -> Option<RouterConfigState> {
         }
         mesh_nodes.sort_by(|a, b| a.display_name.cmp(&b.display_name).then(a.id.cmp(&b.id)));
     }
+    let networks = obj.get("networks").and_then(Value::as_array).cloned();
     let bypass_mode = obj
         .get("bypassMode")
         .and_then(Value::as_bool)
@@ -2830,8 +3198,55 @@ pub fn parse_router_config(raw: &Value) -> Option<RouterConfigState> {
         nameservers,
         mesh_configs,
         mesh_nodes,
+        networks,
         bypass_mode,
     })
+}
+
+/// Plain-English message for error keys returned by `uplook_core::router_networks`.
+pub fn wifi_refusal_message(key: &str, vars: &[(&str, String)]) -> String {
+    match key {
+        "errors.networkNameEmpty" => "Enter a WiFi network name.".into(),
+        "errors.networkNameTooLong" => "WiFi network names must be 32 characters or fewer.".into(),
+        "errors.networkSplitNameSame" => {
+            "The separate 2.4 GHz name must be different from the main network name.".into()
+        }
+        "errors.networkPasswordLength" => {
+            "WiFi passwords must be between 8 and 63 characters.".into()
+        }
+        "errors.networkPasswordCharacters" => {
+            "New WiFi passwords can contain only standard printable characters.".into()
+        }
+        "errors.networkPasswordMasked" => {
+            "Replace masked dots with the real password — dots cannot be saved.".into()
+        }
+        "errors.networkPasswordMissing" => {
+            let ssid = vars
+                .iter()
+                .find(|(k, _)| *k == "ssid")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("each network");
+            format!("Enter the current password for \"{ssid}\".")
+        }
+        "errors.networkSubnetUnsupported" => "Choose one of the supported subnets.".into(),
+        "errors.networkSubnetTaken" => "Another WiFi network already uses that subnet.".into(),
+        "errors.networkNoFreeSubnet" => "No free subnet is available for a new network.".into(),
+        "errors.networkMainRemoval" => "The main WiFi network cannot be removed.".into(),
+        "errors.networkNameTaken" => "Another WiFi network already uses that name.".into(),
+        "errors.networkNotEditable" => {
+            "This network uses settings Uplook cannot safely edit.".into()
+        }
+        "errors.networkNeedsDefault" => "At least one ordinary WiFi network must remain.".into(),
+        "errors.networksUnrecognized" => {
+            "Uplook does not recognize one or more networks on this router.".into()
+        }
+        "errors.networksChanged" => {
+            "Your router's WiFi networks changed since you opened this form. Refresh and try again."
+                .into()
+        }
+        "errors.routerNoNetworks" => "Your router did not return any WiFi networks.".into(),
+        _ => "Check your WiFi network settings and try again.".into(),
+    }
 }
 
 /// Compare every mesh node except `target_id` between `before` and `after`, ignoring

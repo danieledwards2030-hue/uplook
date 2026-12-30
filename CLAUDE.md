@@ -27,7 +27,8 @@ Called dishylink-rs before; that name stays only where old data is carried over.
   Only when the user opens or changes Router settings (never by the background recorder,
   no polling): one `wifiGetConfig` when the Router settings page opens, one immediately
   before a router settings change, one after it, and the single narrow write for that click
-  (never retried automatically).
+  (never retried automatically). WiFi network changes wait about 45 seconds without contacting
+  the router before the single check afterward.
   Only when the user clicks and confirms a maintenance action (never by the background
   recorder, never retried automatically, no new polling): `reboot` (dish or main router,
   router under `router-write.lock`) or `dishClearObstructionMap`.
@@ -53,9 +54,9 @@ Called dishylink-rs before; that name stays only where old data is carried over.
 - `uplook-cloud` can send a device only the reads in `Read`, plus one speed test the
   user has asked for, `dish_config` (`dishGetConfig`), `router_config` (`wifiGetConfig`),
   and the narrow `set_device_paused`, `rename_device`, `rename_mesh_node`,
-  `set_custom_dns`, `set_snow_melt_mode`, `set_sleep_schedule_changes`,
-  `set_update_window`, `set_update_deferral`, `reboot_dish`, `reboot_router`,
-  and `clear_obstruction_map` requests.
+  `set_custom_dns`, `set_wifi_networks`, `set_bypass_mode`, `set_snow_melt_mode`,
+  `set_sleep_schedule_changes`, `set_update_window`, `set_update_deferral`,
+  `reboot_dish`, `reboot_router`, and `clear_obstruction_map` requests.
   Do not add a general "send any request".
 
 ## Checking work

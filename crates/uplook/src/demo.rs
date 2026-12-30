@@ -462,6 +462,43 @@ fn build_router_config() -> RouterConfigState {
         "mesh-garage".into(),
         json!({ "displayName": "Garage Mesh", "auth": "AUTH_UNKNOWN" }),
     );
+    let networks = vec![
+        json!({
+            "domain": "lan",
+            "ipv4": "192.168.1.1/24",
+            "vlan": 100,
+            "basicServiceSets": [
+                {
+                    "band": "RF_2GHZ",
+                    "ssid": "Starlink Home",
+                    "authWpa2": { "password": "••••••••" }
+                },
+                {
+                    "band": "RF_5GHZ",
+                    "ssid": "Starlink Home",
+                    "authWpa2": { "password": "••••••••" }
+                }
+            ]
+        }),
+        json!({
+            "domain": "lan1",
+            "ipv4": "192.168.2.1/24",
+            "vlan": 200,
+            "guest": true,
+            "basicServiceSets": [
+                {
+                    "band": "RF_2GHZ",
+                    "ssid": "Starlink Guest",
+                    "authWpa2": { "password": "••••••••" }
+                },
+                {
+                    "band": "RF_5GHZ",
+                    "ssid": "Starlink Guest",
+                    "authWpa2": { "password": "••••••••" }
+                }
+            ]
+        }),
+    ];
     RouterConfigState {
         country_code: Some("US".into()),
         nameservers: vec!["1.1.1.1".into(), "9.9.9.9".into()],
@@ -478,6 +515,7 @@ fn build_router_config() -> RouterConfigState {
                 auth_label: "Pending / Untrusted".into(),
             },
         ],
+        networks: Some(networks),
         bypass_mode: false,
     }
 }

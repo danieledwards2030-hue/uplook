@@ -315,6 +315,9 @@ pub struct DishRules {
     /// Running totals of the devices with rules, by device key.
     #[serde(default)]
     pub counters: BTreeMap<String, SteadyCounter>,
+    /// Set after a WiFi subnet change until Uplook confirms it still recognizes this computer.
+    #[serde(default)]
+    pub host_recheck_after_subnet: bool,
 }
 
 /// The router's byte counters start again at zero when it restarts or a device rejoins.
@@ -577,6 +580,25 @@ pub fn clear_all_host_prefs(folder: &Path) {
         for dish in file.dishes.values_mut() {
             dish.chosen_host_key = None;
             dish.joined.clear();
+        }
+    });
+}
+
+/// Mark that a WiFi subnet change was sent so rules refuse pausing until this computer is recognized again.
+pub fn mark_subnet_changed(folder: &Path, dish_id: &str) {
+    let _ = update_rules(folder, |file| {
+        file.dishes
+            .entry(dish_id.to_owned())
+            .or_default()
+            .host_recheck_after_subnet = true;
+    });
+}
+
+/// Clear the post-subnet-change host recheck flag once this computer is recognized again.
+pub fn clear_subnet_recheck(folder: &Path, dish_id: &str) {
+    let _ = update_rules(folder, |file| {
+        if let Some(dish) = file.dishes.get_mut(dish_id) {
+            dish.host_recheck_after_subnet = false;
         }
     });
 }
@@ -2033,6 +2055,21 @@ pub fn evaluate_and_apply_dish(
                     .unwrap_or_default();
                 let (chosen_host, joined) =
                     effective_host_context(self.folder, self.dish_id, &dish_rules)?;
+                if dish_rules.host_recheck_after_subnet {
+                    let recognized = self.live_clients.iter().any(|c| {
+                        let ck = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
+                        client_matches_host(c, &fresh_host)
+                            || chosen_host.as_deref().is_some_and(|ch| ch == ck)
+                    });
+                    if recognized {
+                        clear_subnet_recheck(self.folder, self.dish_id);
+                    } else {
+                        return Err(
+                            "Subnet changed — check Network to confirm Uplook still recognizes this computer before rules can pause devices."
+                                .into(),
+                        );
+                    }
+                }
                 check_host_for_pause(
                     self.live_clients,
                     self.target,
