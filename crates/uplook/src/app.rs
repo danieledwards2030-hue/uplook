@@ -1874,10 +1874,22 @@ impl eframe::App for App {
                             }
                             Page::Network => self.network_page(ui),
                             Page::Settings => {
+                                let dish_id = self
+                                    .demo
+                                    .as_ref()
+                                    .map(|_| crate::demo::DEMO_DISH_ID.to_owned())
+                                    .or_else(|| {
+                                        self.account.as_ref().and_then(|a| a.overview().dish.clone())
+                                    });
                                 let dish_name =
                                     self.demo.as_ref().map(|d| d.dish_name.clone()).or_else(|| {
                                         self.account.as_ref().map(Self::current_dish_name)
                                     });
+                                let history_folder = self
+                                    .demo
+                                    .as_ref()
+                                    .map(|d| d.folder.clone())
+                                    .or_else(|| uplook_recorder::folder().ok());
                                 let plan =
                                     self.demo.as_ref().map(|d| d.plan.clone()).or_else(|| {
                                         self.account
@@ -1890,7 +1902,9 @@ impl eframe::App for App {
                                     self.account.is_some(),
                                     self.login_expired,
                                     self.demo.is_some(),
+                                    dish_id.as_deref(),
                                     dish_name.as_deref(),
+                                    history_folder.as_deref(),
                                     plan.as_ref(),
                                     &mut self.alerts,
                                     &mut self.theme_mode,

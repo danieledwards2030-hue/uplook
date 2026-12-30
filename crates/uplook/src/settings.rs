@@ -3,13 +3,14 @@
 
 use crate::account::AccountFeed;
 use crate::alerts::Alerts;
+use crate::export::{ExportDataset, ExportFormat, build_export, save_export};
 use crate::look::{
     ThemeMode, amber, card, critical, fact, good, muted, outline, outlined_button, primary_button,
     sample_data_note, save_theme_mode, segmented_control, status_text, surface, text, text_button,
     time_since,
 };
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use uplook_cloud::ServiceLine;
 use uplook_recorder::rules::{ReleaseBatchResult, RulePausedDevice, paused_by_rules};
@@ -44,6 +45,9 @@ pub struct Settings {
     running: bool,
     checked_ms: Option<f64>,
     checking: Option<Receiver<(Option<Report>, bool)>>,
+    export_dataset: ExportDataset,
+    export_format: ExportFormat,
+    export_status: Option<(bool, String)>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
@@ -90,7 +94,9 @@ impl Settings {
         signed_in: bool,
         login_expired: bool,
         demo_mode: bool,
+        dish_id: Option<&str>,
         dish_name: Option<&str>,
+        history_folder: Option<&Path>,
         plan: Option<&ServiceLine>,
         alerts: &mut Alerts,
         theme_mode: &mut ThemeMode,
@@ -437,6 +443,110 @@ impl Settings {
                     }
                 });
             }
+
+            ui.add_space(12.0);
+
+            // Export history
+            card(ui, "Export history", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Export recorded dish history from this device as CSV or JSON. Logins, account details, IP addresses, MAC addresses, and dish location are never included.",
+                    )
+                    .color(muted())
+                    .size(12.0),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    egui::ComboBox::from_id_salt("export_dataset")
+                        .selected_text(
+                            ExportDataset::ALL
+                                .iter()
+                                .find(|(d, _)| *d == self.export_dataset)
+                                .map_or("Daily summary", |(_, lbl)| *lbl),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (ds, lbl) in ExportDataset::ALL {
+                                ui.selectable_value(&mut self.export_dataset, ds, lbl);
+                            }
+                        });
+                    let force_json = self.export_dataset == ExportDataset::AllJson;
+                    if force_json {
+                        self.export_format = ExportFormat::Json;
+                    }
+                    ui.add_enabled_ui(!force_json, |ui| {
+                        segmented_control(ui, &mut self.export_format, &ExportFormat::ALL);
+                    });
+                });
+                ui.add_space(8.0);
+                let can_export = dish_id.is_some() && history_folder.is_some();
+                ui.add_enabled_ui(can_export, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if outlined_button(ui, "Copy").clicked()
+                            && let (Some(did), Some(folder)) = (dish_id, history_folder)
+                        {
+                            let dname = dish_name.unwrap_or("Dish");
+                            match build_export(
+                                folder,
+                                did,
+                                dname,
+                                self.export_dataset,
+                                self.export_format,
+                            ) {
+                                Ok((_, content, count)) => {
+                                    ui.ctx().copy_text(content);
+                                    self.export_status = Some((
+                                        true,
+                                        format!("Copied {count} row(s) to clipboard."),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.export_status = Some((false, err));
+                                }
+                            }
+                        }
+                        if primary_button(ui, "Save to file…").clicked()
+                            && let (Some(did), Some(folder)) = (dish_id, history_folder)
+                        {
+                            let dname = dish_name.unwrap_or("Dish");
+                            match build_export(
+                                folder,
+                                did,
+                                dname,
+                                self.export_dataset,
+                                self.export_format,
+                            )
+                            .and_then(|(name, content, count)| {
+                                save_export(&name, &content).map(|p| (p, count))
+                            }) {
+                                Ok((Some(path), count)) => {
+                                    self.export_status = Some((
+                                        true,
+                                        format!("Saved {count} row(s) to {}.", path.display()),
+                                    ));
+                                }
+                                Ok((None, _)) => {}
+                                Err(err) => {
+                                    self.export_status = Some((false, err));
+                                }
+                            }
+                        }
+                    });
+                });
+                if !can_export {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Sign in or enter demo mode to export dish history.")
+                            .color(muted())
+                            .size(12.0),
+                    );
+                }
+                if let Some((ok, msg)) = &self.export_status {
+                    ui.add_space(6.0);
+                    status_text(ui, if *ok { good() } else { critical() }, msg);
+                }
+            });
 
             ui.add_space(12.0);
 

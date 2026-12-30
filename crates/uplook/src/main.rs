@@ -13,6 +13,7 @@ mod devices;
 mod dish;
 mod dish_settings_ui;
 mod events;
+mod export;
 mod feed;
 mod globe_map;
 mod import_ui;
