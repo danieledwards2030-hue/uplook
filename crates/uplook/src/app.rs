@@ -1165,6 +1165,11 @@ impl App {
                 };
                 let effective_off = asleep_reason.as_deref().or(dish_off_reason);
                 let active_alerts = self.alerts.active_dish_alert_keys();
+                let prefs_folder = self.demo.as_ref().map(|d| d.folder.clone()).or_else(|| {
+                    self.persist_prefs
+                        .then(|| uplook_recorder::folder().ok())
+                        .flatten()
+                });
                 self.router_settings.show(
                     ui,
                     self.account.is_some(),
@@ -1179,6 +1184,7 @@ impl App {
                     router_status.as_ref(),
                     &active_alerts,
                     client_count,
+                    prefs_folder.as_deref(),
                     self.account.as_ref(),
                 );
             }

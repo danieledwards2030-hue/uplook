@@ -350,6 +350,13 @@ enum WorkerMsg {
         subnet_changed: bool,
         reply: Sender<RouterConfigWriteOutcome>,
     },
+    SetBypassMode {
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        enabled: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -782,6 +789,24 @@ impl AccountFeed {
         });
     }
 
+    /// Change router bypass mode (read -> write once -> read-back).
+    pub fn set_bypass_mode(
+        &self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        enabled: bool,
+        reply: Sender<RouterConfigWriteOutcome>,
+    ) {
+        let _ = self.load.send(WorkerMsg::SetBypassMode {
+            dish_id,
+            dish_name,
+            router_id,
+            enabled,
+            reply,
+        });
+    }
+
     /// While the Setup Helper's Aim step is showing, each timed load reads the dish's status
     /// too. The worker looks when it starts a load, so leaving the step drops a waiting read.
     pub fn set_aiming(&self, aiming: bool) {
@@ -1177,6 +1202,17 @@ impl Worker {
                         password_changed,
                         subnet_changed,
                     );
+                    let _ = reply.send(out);
+                    wake();
+                }
+                WorkerMsg::SetBypassMode {
+                    dish_id,
+                    dish_name,
+                    router_id,
+                    enabled,
+                    reply,
+                } => {
+                    let out = self.run_set_bypass_mode(dish_id, dish_name, router_id, enabled);
                     let _ = reply.send(out);
                     wake();
                 }
@@ -2519,6 +2555,183 @@ impl Worker {
                 read_back: None,
                 message: format!(
                     "Uplook couldn't confirm this. {reason} Checking afterward also failed.{notes}"
+                ),
+            },
+        }
+    }
+
+    fn run_set_bypass_mode(
+        &mut self,
+        dish_id: String,
+        dish_name: String,
+        router_id: String,
+        enabled: bool,
+    ) -> RouterConfigWriteOutcome {
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        let _lock = match self.acquire_router_settings_lock() {
+            Ok(g) => g,
+            Err(message) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message,
+                };
+            }
+        };
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
+        if lock(&self.overview).signed_out
+            || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
+        {
+            lock(&self.overview).signed_out = true;
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+            };
+        }
+
+        // One approved read immediately before the change.
+        if let Err(err) = self.account.router_config(&router_id) {
+            if matches!(err, CloudError::SignedOut) {
+                lock(&self.overview).signed_out = true;
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
+                };
+            }
+            let message = if enabled {
+                "Could not check your router first. Nothing was sent."
+            } else {
+                "Could not reach your router through your account. You may need another internet connection or a factory reset of the router. Nothing was sent."
+            };
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: message.into(),
+            };
+        }
+
+        // Single narrow write (never retried).
+        let write_res = self.account.set_bypass_mode(&router_id, enabled);
+        let write_err = match self.classify_router_write_error(write_res) {
+            Ok(w) => w,
+            Err((true, msg)) => {
+                return RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: None,
+                    message: msg,
+                };
+            }
+            Err((false, msg)) => {
+                return RouterConfigWriteOutcome::Refused {
+                    dish_id,
+                    dish_name,
+                    message: msg,
+                };
+            }
+        };
+
+        // If the reply was lost/timed out, wait briefly for the router to finish restarting.
+        if write_err.is_some() {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        if !self.dish_still_selected(&dish_id) {
+            let msg = match write_err {
+                None => {
+                    "Sent, but you switched dishes before Uplook could check the result.".into()
+                }
+                Some(reason) => {
+                    format!("Sent ({reason}), and you switched dishes before Uplook could check.")
+                }
+            };
+            return RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: msg,
+            };
+        }
+
+        let check = self.account.router_config(&router_id);
+        let label = if enabled { "On" } else { "Off" };
+        match (write_err, check) {
+            (None, Ok(raw)) => {
+                let Some(cfg) = parse_router_config(&raw) else {
+                    return RouterConfigWriteOutcome::Unconfirmed {
+                        dish_id,
+                        dish_name,
+                        read_back: None,
+                        message: "Uplook couldn't confirm this because your router's reply could not be read.".into(),
+                    };
+                };
+                if cfg.bypass_mode == enabled {
+                    RouterConfigWriteOutcome::Saved {
+                        dish_id,
+                        dish_name,
+                        config: cfg,
+                        message: format!("Bypass mode is now {label}."),
+                    }
+                } else {
+                    let current_label = if cfg.bypass_mode { "On" } else { "Off" };
+                    RouterConfigWriteOutcome::NoEffect {
+                        dish_id,
+                        dish_name,
+                        config: cfg,
+                        message: format!(
+                            "Your router accepted this change, but bypass mode still reports {current_label}."
+                        ),
+                    }
+                }
+            }
+            (_, Err(CloudError::SignedOut)) => {
+                lock(&self.overview).signed_out = true;
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: None,
+                    message: "Your Starlink login expired after sending this change, so it may have been applied. Sign in again to check.".into(),
+                }
+            }
+            (None, Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: "Uplook couldn't confirm this because your router couldn't be checked afterward.".into(),
+            },
+            (Some(reason), Ok(raw)) => {
+                let parsed = parse_router_config(&raw);
+                let finding = match &parsed {
+                    Some(cfg) if cfg.bypass_mode == enabled => {
+                        format!("Checking afterward shows bypass mode is {label}.")
+                    }
+                    Some(cfg) => format!(
+                        "Checking afterward shows bypass mode is {}.",
+                        if cfg.bypass_mode { "On" } else { "Off" }
+                    ),
+                    None => "Your router's reply could not be read.".to_owned(),
+                };
+                RouterConfigWriteOutcome::Unconfirmed {
+                    dish_id,
+                    dish_name,
+                    read_back: parsed,
+                    message: format!("Uplook couldn't confirm this. {reason} {finding}"),
+                }
+            }
+            (Some(reason), Err(_)) => RouterConfigWriteOutcome::Unconfirmed {
+                dish_id,
+                dish_name,
+                read_back: None,
+                message: format!(
+                    "Uplook couldn't confirm this. {reason} Checking afterward also failed."
                 ),
             },
         }

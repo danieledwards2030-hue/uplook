@@ -729,6 +729,20 @@ impl Account {
         Ok(reply["wifiSetConfig"]["wifiConfig"].take())
     }
 
+    /// Turn router bypass mode on or off via `wifiSetConfig`. Sends only `bypassMode` and
+    /// `applyBypassMode: true`. Sent at most once (never retried automatically).
+    pub fn set_bypass_mode(&mut self, router: &str, enabled: bool) -> Result<Value, CloudError> {
+        let body = uplook_core::router_config::build_router_config_request(
+            router,
+            &uplook_core::router_config::RouterConfigUpdate::Bypass { enabled },
+            &uplook_core::router_config::RouterConfigContext::default(),
+        )
+        .map_err(|_| CloudError::Unreadable("bypass mode request could not be built"))?;
+        self.mint(false)?;
+        let mut reply = self.relay_json(&body)?;
+        Ok(reply["wifiSetConfig"]["wifiConfig"].take())
+    }
+
     /// Ensure a fresh auth token exists before sending a user-initiated write so we can
     /// tell whether a login expiry happened before anything was sent.
     pub fn ensure_signed_in(&mut self) -> Result<(), CloudError> {

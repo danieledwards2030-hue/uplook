@@ -17,6 +17,7 @@ use crate::look::{
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use uplook_core::router_config::{MAX_NAMESERVERS, mesh_name_refusal, normalize_nameservers};
 use uplook_core::router_networks::{
@@ -24,6 +25,7 @@ use uplook_core::router_networks::{
     networks_update_refusal, new_password_refusal, passwords_needed, split_ssid_refusal,
     ssid_refusal, subnets_available_to, summarize_networks,
 };
+use uplook_recorder::rules::{ReleaseBatchResult, paused_by_rules};
 
 #[derive(Clone)]
 enum Banner {
@@ -37,6 +39,15 @@ enum WriteTarget {
     Wifi,
     Mesh,
     Dns,
+    Bypass,
+}
+
+#[derive(Clone)]
+struct PendingBypass {
+    dish_id: String,
+    dish_name: String,
+    router_id: String,
+    enable: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -190,6 +201,12 @@ pub struct RouterSettingsPage {
     dns_error: Option<String>,
     confirm_dns: Option<PendingDns>,
 
+    // Bypass mode (Part 5E)
+    confirm_bypass: Option<PendingBypass>,
+    bypass_confirm_text: String,
+    bypass_release_rx: Option<Receiver<ReleaseBatchResult>>,
+    bypass_release_status: Option<Banner>,
+
     // Maintenance (Part 5B)
     confirm_reboot: Option<PendingReboot>,
     rx: Option<Receiver<MaintenanceOutcome>>,
@@ -279,6 +296,10 @@ impl RouterSettingsPage {
         self.confirm_reboot = None;
         self.confirm_mesh = None;
         self.confirm_dns = None;
+        self.confirm_bypass = None;
+        self.bypass_confirm_text.clear();
+        self.bypass_release_rx = None;
+        self.bypass_release_status = None;
         self.editing_mesh_id = None;
         self.draft_mesh_name.clear();
         self.mesh_error = None;
@@ -471,6 +492,40 @@ impl RouterSettingsPage {
                 }
             });
         }
+
+        if let Some(rx) = &self.bypass_release_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.bypass_release_rx = None;
+                    if res.still_paused.is_empty() {
+                        let count = res.released.len();
+                        let msg = if count == 0 {
+                            "No devices needed to be released.".to_owned()
+                        } else if count == 1 {
+                            format!("Released {} from rule pause.", res.released[0])
+                        } else {
+                            format!("Released {} devices from rule pause.", count)
+                        };
+                        self.bypass_release_status = Some(Banner::Ok(msg));
+                    } else {
+                        let still: Vec<String> = res
+                            .still_paused
+                            .iter()
+                            .map(|(name, why)| format!("{name} ({why})"))
+                            .collect();
+                        self.bypass_release_status =
+                            Some(Banner::Warn(format!("Still paused: {}", still.join(", "))));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.bypass_release_rx = None;
+                    self.bypass_release_status = Some(Banner::Err(
+                        "Could not finish releasing paused devices.".into(),
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub fn open_debug_preview(
@@ -519,6 +574,7 @@ impl RouterSettingsPage {
         router_status: Option<&Value>,
         active_alerts: &[String],
         client_count: Option<usize>,
+        prefs_folder: Option<&Path>,
         account: Option<&AccountFeed>,
     ) {
         if self.dish_id.as_deref() != dish_id {
@@ -528,11 +584,11 @@ impl RouterSettingsPage {
         }
         self.poll_background();
 
-        // Read `wifiGetConfig` once when the page opens (no polling).
+        // Read `wifiGetConfig` once when the page opens (no polling), including while bypassed
+        // so the user can see and turn off bypass mode.
         if self.needs_initial_read
             && signed_in
             && !login_expired
-            && !router_bypass
             && dish_off_reason.is_none()
             && let (Some(feed), Some(did), Some(rid)) = (account, dish_id, router_id)
             && self.read_rx.is_none()
@@ -546,14 +602,14 @@ impl RouterSettingsPage {
         }
 
         let is_bypass = router_bypass || self.loaded.as_ref().is_some_and(|c| c.bypass_mode);
-        let can_write = signed_in
+        let can_write_bypass = signed_in
             && !login_expired
-            && !is_bypass
             && dish_off_reason.is_none()
             && router_id.is_some()
             && dish_id.is_some()
             && self.write_rx.is_none()
             && self.rx.is_none();
+        let can_write = can_write_bypass && !is_bypass;
 
         let banner_is_other_dish = self
             .write_banner_dish
@@ -940,7 +996,21 @@ impl RouterSettingsPage {
 
                 ui.add_space(20.0);
 
-                // 4. Maintenance at the bottom, away from everyday settings.
+                // 4. Bypass mode (Part 5E).
+                self.render_bypass_card(
+                    ui,
+                    is_bypass,
+                    router_bypass,
+                    can_write_bypass,
+                    waiting_lock,
+                    banner_is_other_dish,
+                    dish_id,
+                    router_id,
+                );
+
+                ui.add_space(14.0);
+
+                // 5. Maintenance at the bottom, away from everyday settings.
                 card(ui, "Maintenance", |ui| {
                     if self.rx.is_some() {
                         if waiting_lock {
@@ -999,6 +1069,9 @@ impl RouterSettingsPage {
 
         // Confirmation: WiFi network change (Part 5D).
         self.show_wifi_confirm_modal(ui, account);
+
+        // Confirmation: Bypass mode (Part 5E).
+        self.show_bypass_confirm_modal(ui, prefs_folder, account);
 
         // Confirmation: Mesh node rename (and missing-node guard).
         if let Some(pending) = self.confirm_mesh.clone() {
@@ -1750,6 +1823,281 @@ impl RouterSettingsPage {
             && let Some(mut pending) = self.confirm_wifi.take()
         {
             zeroize_pending_wifi(&mut pending);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_bypass_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_bypass: bool,
+        router_bypass: bool,
+        can_write_bypass: bool,
+        waiting_lock: bool,
+        banner_is_other_dish: bool,
+        dish_id: Option<&str>,
+        router_id: Option<&str>,
+    ) {
+        let state_label = if is_bypass {
+            "On"
+        } else if self.loaded.is_some() {
+            "Off"
+        } else {
+            "Unknown"
+        };
+        let state_color = if is_bypass {
+            AMBER
+        } else if self.loaded.is_some() {
+            GOOD
+        } else {
+            MUTED
+        };
+
+        card(ui, "Bypass mode", |ui| {
+            if self.write_target == Some(WriteTarget::Bypass) {
+                if waiting_lock {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Waiting for a rule to finish…").color(AMBER));
+                    });
+                    ui.add_space(6.0);
+                } else if self.write_rx.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Updating bypass mode…").color(MUTED));
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+            if !banner_is_other_dish
+                && self.write_banner_target == Some(WriteTarget::Bypass)
+                && let Some(banner) = &self.write_banner
+            {
+                self.write_banner_seen = true;
+                draw_banner(ui, banner);
+            }
+
+            fact(ui, "Status", state_label, state_color);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Turning bypass mode on switches off the Starlink router and its WiFi. You need your own router wired to the Starlink, and an internet connection to turn bypass mode off from Uplook (otherwise you may need to factory reset the router). Device lists, pausing, network rules, and router speed tests stop working in bypass mode.",
+                )
+                .color(MUTED)
+                .size(12.5),
+            );
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if self.loaded.is_some() && !is_bypass {
+                    ui.add_enabled_ui(can_write_bypass, |ui| {
+                        if outlined_button(ui, "Turn on bypass mode…").clicked()
+                            && let (Some(did), Some(rid)) = (dish_id, router_id)
+                        {
+                            self.bypass_confirm_text.clear();
+                            self.bypass_release_status = None;
+                            self.confirm_bypass = Some(PendingBypass {
+                                dish_id: did.to_owned(),
+                                dish_name: self.dish_name.clone(),
+                                router_id: rid.to_owned(),
+                                enable: true,
+                            });
+                        }
+                    });
+                } else if is_bypass || (self.loaded.is_none() && !router_bypass) {
+                    // When bypass state is on or unknown, offer only "Turn off bypass mode".
+                    ui.add_enabled_ui(can_write_bypass, |ui| {
+                        if primary_button(ui, "Turn off bypass mode").clicked()
+                            && let (Some(did), Some(rid)) = (dish_id, router_id)
+                        {
+                            self.bypass_confirm_text.clear();
+                            self.bypass_release_status = None;
+                            self.confirm_bypass = Some(PendingBypass {
+                                dish_id: did.to_owned(),
+                                dish_name: self.dish_name.clone(),
+                                router_id: rid.to_owned(),
+                                enable: false,
+                            });
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn show_bypass_confirm_modal(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefs_folder: Option<&Path>,
+        account: Option<&AccountFeed>,
+    ) {
+        let Some(pending) = self.confirm_bypass.clone() else {
+            return;
+        };
+        if self.dish_id.as_deref() != Some(pending.dish_id.as_str()) {
+            self.confirm_bypass = None;
+            self.bypass_confirm_text.clear();
+            self.bypass_release_rx = None;
+            self.bypass_release_status = None;
+            return;
+        }
+
+        let mut close = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_bypass_mode"))
+            .frame(modal_frame())
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(310.0, 480.0));
+                let title = if pending.enable {
+                    format!("Turn on bypass mode for {}?", pending.dish_name)
+                } else {
+                    format!("Turn off bypass mode for {}?", pending.dish_name)
+                };
+                ui.label(RichText::new(title).size(17.0).strong().color(TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Dish: {}", pending.dish_name))
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+
+                if pending.enable {
+                    ui.label(
+                        RichText::new(
+                            "This switches off the Starlink router and its WiFi. You need your own router wired to the Starlink, and an internet connection to turn bypass mode off from Uplook. If that doesn't work, you may need to factory reset the router.",
+                        )
+                        .color(AMBER)
+                        .size(12.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Device lists, pausing, network rules, and router speed tests will stop working while bypass mode is on.",
+                        )
+                        .color(MUTED)
+                        .size(12.5),
+                    );
+
+                    let paused = prefs_folder
+                        .map(|f| paused_by_rules(f, Some(&pending.dish_id), None))
+                        .unwrap_or_default();
+                    if !paused.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "These devices are currently paused by network rules:",
+                            )
+                            .strong()
+                            .color(AMBER)
+                            .size(12.5),
+                        );
+                        for dev in &paused {
+                            ui.label(
+                                RichText::new(format!("• {}", dev.label))
+                                    .color(TEXT)
+                                    .size(12.5),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        if self.bypass_release_rx.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Releasing paused devices…")
+                                        .color(MUTED)
+                                        .size(12.5),
+                                );
+                            });
+                        } else if let (Some(feed), Some(folder)) = (account, prefs_folder)
+                            && outlined_button(ui, "Release paused devices first").clicked()
+                        {
+                            self.bypass_release_status = None;
+                            let (tx, rx) = channel();
+                            self.bypass_release_rx = Some(rx);
+                            feed.release_rule_devices(folder.to_path_buf(), paused, tx);
+                        }
+                    }
+                    if let Some(status) = &self.bypass_release_status {
+                        ui.add_space(6.0);
+                        draw_banner(ui, status);
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Type BYPASS to confirm:")
+                            .color(TEXT)
+                            .size(12.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bypass_confirm_text)
+                            .desired_width(180.0)
+                            .hint_text("BYPASS"),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "This turns the Starlink router and its WiFi back on. Your router may restart while the change takes effect.",
+                        )
+                        .color(TEXT)
+                        .size(12.5),
+                    );
+                }
+
+                ui.add_space(14.0);
+                let ready = !pending.enable || self.bypass_confirm_text.trim() == "BYPASS";
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let btn = if pending.enable {
+                            "Turn on bypass mode"
+                        } else {
+                            "Turn off bypass mode"
+                        };
+                        if ui
+                            .add_enabled_ui(ready && self.write_rx.is_none(), |ui| {
+                                primary_button(ui, btn)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if text_button(ui, "Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if confirm {
+            if let Some(feed) = account
+                && self.write_rx.is_none()
+            {
+                self.write_banner = None;
+                self.write_banner_target = None;
+                self.write_banner_dish = None;
+                self.write_banner_seen = false;
+                self.write_target = Some(WriteTarget::Bypass);
+                let (tx, rx) = channel();
+                self.write_rx = Some(rx);
+                feed.set_bypass_mode(
+                    pending.dish_id,
+                    pending.dish_name,
+                    pending.router_id,
+                    pending.enable,
+                    tx,
+                );
+            }
+            self.confirm_bypass = None;
+            self.bypass_confirm_text.clear();
+            self.bypass_release_status = None;
+        } else if close || modal.should_close() {
+            self.confirm_bypass = None;
+            self.bypass_confirm_text.clear();
+            self.bypass_release_status = None;
         }
     }
 }
