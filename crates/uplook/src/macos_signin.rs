@@ -4,9 +4,9 @@
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use block2::RcBlock;
+    use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject, Sel};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, ProtocolObject, Sel};
     use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSView, NSWindow,
@@ -75,6 +75,98 @@ mod imp {
         }
     }
 
+    struct NavDelegateIvars {
+        site: String,
+        allow_local_http: bool,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = NavDelegateIvars]
+        struct NavDelegate;
+
+        unsafe impl NSObjectProtocol for NavDelegate {}
+
+        impl NavDelegate {
+            #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+            unsafe fn decide_policy(
+                &self,
+                _webview: &AnyObject,
+                action: &AnyObject,
+                decision_handler: &DynBlock<dyn Fn(isize)>,
+            ) {
+                const CANCEL: isize = 0;
+                const ALLOW: isize = 1;
+                let request: *const NSURLRequest = unsafe { msg_send![action, request] };
+                let url_opt: Option<Retained<NSURL>> = (!request.is_null())
+                    .then(|| unsafe { (*request).URL() })
+                    .flatten();
+                let url_s = url_opt
+                    .as_ref()
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let lower = url_s.to_ascii_lowercase();
+                if lower == "about:blank" {
+                    decision_handler.call((ALLOW,));
+                    return;
+                }
+                let open_external_https = |url: Option<&NSURL>| {
+                    if let (Some(u), Some(ws_cls)) = (url, AnyClass::get(c"NSWorkspace")) {
+                        unsafe {
+                            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+                            let _: Bool = msg_send![&ws, openURL: u];
+                        }
+                    }
+                };
+                let target_frame: *const AnyObject = unsafe { msg_send![action, targetFrame] };
+                if target_frame.is_null() {
+                    if lower.starts_with("https://") {
+                        open_external_https(url_opt.as_deref());
+                    }
+                    decision_handler.call((CANCEL,));
+                    return;
+                }
+                let is_local_http = self.ivars().allow_local_http
+                    && (lower.starts_with("http://127.0.0.1")
+                        || lower.starts_with("http://localhost")
+                        || lower.starts_with("http://[::1]"));
+                let is_main_frame: Bool = unsafe { msg_send![target_frame, isMainFrame] };
+                if !is_main_frame.as_bool() {
+                    let allowed = lower.starts_with("https://")
+                        || lower.starts_with("about:")
+                        || lower.starts_with("blob:")
+                        || is_local_http;
+                    decision_handler.call((if allowed { ALLOW } else { CANCEL },));
+                    return;
+                }
+                let allowed_main = (lower.starts_with("https://")
+                    && within(&site_of(&url_s), &self.ivars().site))
+                    || is_local_http;
+                if allowed_main {
+                    decision_handler.call((ALLOW,));
+                } else {
+                    let nav_type: isize = unsafe { msg_send![action, navigationType] };
+                    if nav_type == 0 && lower.starts_with("https://") {
+                        open_external_https(url_opt.as_deref());
+                    }
+                    decision_handler.call((CANCEL,));
+                }
+            }
+        }
+    );
+
+    impl NavDelegate {
+        fn new(mtm: MainThreadMarker, site: String, allow_local_http: bool) -> Retained<Self> {
+            let this = mtm.alloc::<NavDelegate>().set_ivars(NavDelegateIvars {
+                site,
+                allow_local_http,
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
     struct WebViewIvars {
         closed: Arc<AtomicBool>,
     }
@@ -91,7 +183,7 @@ mod imp {
             // Ensure Command-V/C/X/A/Z work inside winit/eframe even without a full Edit menu,
             // and allow Escape or Command-W to cancel sign-in cleanly.
             #[unsafe(method(performKeyEquivalent:))]
-            unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> objc2::runtime::Bool {
+            unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
                 let flags = event.modifierFlags();
                 let cmd = flags.contains(NSEventModifierFlags::Command);
                 let shift = flags.contains(NSEventModifierFlags::Shift);
@@ -99,7 +191,7 @@ mod imp {
                 if !cmd && key_code == 53 {
                     // Escape cancels sign-in.
                     self.ivars().closed.store(true, Ordering::SeqCst);
-                    return objc2::runtime::Bool::YES;
+                    return Bool::YES;
                 }
                 if cmd && let Some(chars) = event.charactersIgnoringModifiers() {
                     let key = chars.to_string().to_lowercase();
@@ -112,7 +204,7 @@ mod imp {
                         "z" => Some(sel!(undo:)),
                         "w" => {
                             self.ivars().closed.store(true, Ordering::SeqCst);
-                            return objc2::runtime::Bool::YES;
+                            return Bool::YES;
                         }
                         _ => None,
                     };
@@ -125,7 +217,7 @@ mod imp {
                                 msg_send![&app, sendAction: sel, to: nil_target, from: self]
                             };
                             if sent {
-                                return objc2::runtime::Bool::YES;
+                                return Bool::YES;
                             }
                         }
                     }
@@ -141,6 +233,7 @@ mod imp {
         window: Retained<NSWindow>,
         _delegate: Retained<CloseDelegate>,
         webview: Retained<SignInWebView>,
+        _nav_delegate: Retained<NavDelegate>,
         closed: Arc<AtomicBool>,
         site: String,
         last_check: Instant,
@@ -165,6 +258,10 @@ mod imp {
             let url_str = std::env::var("UPLOOK_SIGNIN_URL").unwrap_or_else(|_| LOGIN_URL.into());
             #[cfg(feature = "app-store")]
             let url_str = LOGIN_URL.to_owned();
+            #[cfg(not(feature = "app-store"))]
+            let allow_local_http = url_str != LOGIN_URL;
+            #[cfg(feature = "app-store")]
+            let allow_local_http = false;
             let site = site_of(&url_str);
 
             let rect = NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(1124.0, 800.0));
@@ -201,6 +298,11 @@ mod imp {
                 msg_send![super(this), initWithFrame: rect, configuration: &*config]
             };
 
+            let nav_delegate = NavDelegate::new(mtm, site.clone(), allow_local_http);
+            unsafe {
+                let (): () = msg_send![&webview, setNavigationDelegate: Some(&*nav_delegate)];
+            }
+
             let view_ref: &NSView = unsafe { &*(Retained::as_ptr(&webview) as *const NSView) };
             window.setContentView(Some(view_ref));
             let _ = window.makeFirstResponder(Some(view_ref));
@@ -220,6 +322,7 @@ mod imp {
                 window,
                 _delegate: delegate,
                 webview,
+                _nav_delegate: nav_delegate,
                 closed,
                 site,
                 last_check: Instant::now(),
@@ -242,17 +345,22 @@ mod imp {
             {
                 self.in_flight = false;
                 if cookies.iter().any(|(name, _)| name == SESSION_COOKIE) {
-                    if cookies == self.seen {
+                    let sso_cookies: Vec<(String, String)> = cookies
+                        .iter()
+                        .filter(|(name, _)| name.starts_with("Starlink.Com."))
+                        .cloned()
+                        .collect();
+                    if sso_cookies == self.seen {
                         self.unchanged += 1;
                     } else {
-                        self.seen = cookies;
+                        self.seen = sso_cookies;
                         self.unchanged = 0;
                     }
                     self.checks += 1;
                     if self.unchanged >= SETTLED || self.checks >= GIVE_UP_SETTLING {
-                        let pairs = std::mem::take(&mut self.seen);
+                        self.seen.clear();
                         self.close();
-                        return PollState::Completed(Session::new(pairs));
+                        return PollState::Completed(Session::new(cookies));
                     }
                 }
             }
@@ -305,6 +413,10 @@ mod imp {
         }
 
         pub fn close(&self) {
+            let nil_delegate: Option<&AnyObject> = None;
+            unsafe {
+                let (): () = msg_send![&self.webview, setNavigationDelegate: nil_delegate];
+            }
             self.window.orderOut(None);
         }
     }

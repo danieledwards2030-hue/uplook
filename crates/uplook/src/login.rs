@@ -1,10 +1,15 @@
 //! Signing in, staying signed in, and the recorder that depends on it.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 #[cfg(not(target_os = "macos"))]
 use uplook_cloud::signin;
 use uplook_cloud::{Session, Vault, vault};
 use uplook_recorder::autostart;
+
+static AUTH_GEN: AtomicU64 = AtomicU64::new(0);
+static AUTH_OP: Mutex<()> = Mutex::new(());
 
 pub struct Login {
     pub session: Session,
@@ -53,6 +58,8 @@ pub fn resume(wake: impl Fn() + Send + 'static) -> Option<Receiver<Outcome>> {
 #[cfg(target_os = "macos")]
 pub fn finish_sign_in(session: Session, wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
     let work = move || {
+        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
+        let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
             vault.keep(&session)?;
@@ -82,6 +89,8 @@ pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
         let Some(session) = signin::run()? else {
             return Ok(None);
         };
+        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
+        let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
             vault.keep(&session)?;
@@ -129,7 +138,12 @@ fn record() -> Option<String> {
 
 /// Forget the login everywhere on this computer. The history stays.
 pub fn sign_out() {
-    std::thread::spawn(|| {
+    let generation = AUTH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if AUTH_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         if let Ok(folder) = uplook_recorder::folder() {
             vault::forget(&folder);
         }

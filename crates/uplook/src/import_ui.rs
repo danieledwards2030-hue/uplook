@@ -28,16 +28,36 @@ pub struct ImportScreen {
 fn real_home_dir() -> Option<PathBuf> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() || (*pw).pw_dir.is_null() {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let uid = unsafe { libc::getuid() };
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize((buf.len() * 2).min(65_536), 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
             return None;
         }
-        let raw = CStr::from_ptr((*pw).pw_dir).to_bytes();
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_dir.is_null() {
+            return None;
+        }
+        let raw = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
         if raw.is_empty() {
             return None;
         }
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw)));
     }
 }
 

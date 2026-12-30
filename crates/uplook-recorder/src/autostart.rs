@@ -329,6 +329,12 @@ pub fn remove() {
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     {
         remove_entry(LABEL);
+        #[cfg(any(target_os = "linux", windows))]
+        if let Ok(folder) = crate::folder()
+            && is_running(&folder)
+        {
+            let _ = fs::write(stop_flag_path(&folder), "");
+        }
     }
 }
 
