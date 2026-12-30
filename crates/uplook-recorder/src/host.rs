@@ -79,6 +79,18 @@ pub struct DevicePrefs {
 }
 
 pub const PREFS_UNREADABLE: &str = "Refused to pause — Uplook can't read which device is this computer. Open Network to start over.";
+const PREFS_LOCK_FILE: &str = "device-prefs.lock";
+
+fn lock_prefs(folder: &Path) -> Result<std::fs::File, std::io::Error> {
+    // Not truncated: Windows can refuse that while another process holds the lock.
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(PREFS_LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
 
 impl DevicePrefs {
     pub fn load(folder: Option<&PathBuf>) -> Self {
@@ -89,6 +101,7 @@ impl DevicePrefs {
     }
 
     pub fn load_from(folder: &Path) -> Self {
+        let _lock = lock_prefs(folder).ok();
         let damaged = || Self {
             unreadable: true,
             ..Self::default()
@@ -109,12 +122,17 @@ impl DevicePrefs {
         let Some(folder) = folder else {
             return Ok(());
         };
-        if self.unreadable {
-            uplook_cloud::set_aside(folder, PREFS_FILE).map_err(|e| e.to_string())?;
-        }
-        write_private_json(folder, PREFS_FILE, self).map_err(|e| e.to_string())?;
-        self.unreadable = false;
-        Ok(())
+        let lock = lock_prefs(folder).map_err(|e| e.to_string())?;
+        let res = (|| {
+            if self.unreadable {
+                uplook_cloud::set_aside(folder, PREFS_FILE).map_err(|e| e.to_string())?;
+            }
+            write_private_json(folder, PREFS_FILE, self).map_err(|e| e.to_string())?;
+            self.unreadable = false;
+            Ok(())
+        })();
+        let _ = lock.unlock();
+        res
     }
 
     pub fn dish(&self, dish_id: &str) -> DishDevicePrefs {

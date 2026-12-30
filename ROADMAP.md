@@ -68,6 +68,7 @@ confirmation where it interrupts service.
 | Router address | Left out (Uplook reaches the router through the account) |
 | Copy debug data | Done (Part 5B approved: strict explicit allowlist JSON of in-memory status, config, and alerts — omits `wifi.config`, IPv4/IPv6 prefixes, ports, DHCP/HTTP domains, TLS certs, and embedded IDs; preview modal before copying, zero network requests) |
 | Audit fixes 1–8 | Done: a pause that could not be confirmed stays owned by its rule and is released; an expired login waits 30 minutes and is kept until replaced or signed out; an unreadable `rules.json` stops rules and is never overwritten; one settings read per release and none while a question is unanswered; minutes older than 90 days are added up by the hour; files and system status are cached while drawing; SQLite updated (checked against a stand-in on Linux, not on a Mac or real equipment) |
+| Security and concurrency hardening | Done: updated D-Bus crates, disabled SQLite trusted schemas during reads and imports, rejected symlinks and added size caps and `0700` staging on folder import, blocked CelesTrak redirects with a 32 MiB cap and private cache file, validated `SHORT_VERSION` in `testflight.yml`, cleared spent cycle state on rule edits and woke for unheld rule-paused devices, handed over devices on direct Sign out and Keep paused, cancelled pending writes and matched router outcomes by dish ID on dish switch, reset Rules forms on dish switch, serialized sign-in and sign-out, stopped Linux/Windows recorders on sign-out, restricted macOS sign-in navigation and cookie settling, switched to thread-safe `getpwuid_r`, and locked `device-prefs.json`, `dish-configs.json` and `pending-reboots.json` while keeping host choices synced with `rules.json` |
 
 ## Mac App Store (Apple silicon, macOS 13+)
 
@@ -77,7 +78,7 @@ confirmation where it interrupts service.
 | B: Embedded `UplookRecorder.app` via `SMAppService.agent` (off until turned on) and recorder-only `UNUserNotificationCenter` notifications with real status & System Settings link | Done (verify on real Mac) |
 | C: `"Prepare to move"` in cargo version and user-chosen verified import into App Group (`NSOpenPanel`, refuses if old recorder running, skips lock files & login, gates recording/rules until Import or Start fresh) | Done (verify on real Mac) |
 | D: Completely offline demo mode covering every screen, Privacy Policy link & draft (`docs/privacy-policy.md`), truthful encryption & non-affiliation notes, CLI/env test hooks stripped from store build | Done |
-| E: `macos/app-store/` bundle templates/entitlements/privacy manifest and `testflight.yml` building real `uplook` + `uplook-recorder` (`uplook-probe` & `uplook-signin` excluded; `trials/mas-trials/` kept until first real build works on Mac) | Done (awaiting validation & approval to upload) |
+| E: `macos/app-store/` bundle templates/entitlements/privacy manifest and `testflight.yml` building real `uplook` + `uplook-recorder` (`uplook-probe` & `uplook-signin` excluded; `trials/mas-trials/` removed after the first TestFlight build worked on Mac) | Done (awaiting validation & approval to upload) |
 
 ## Order
 

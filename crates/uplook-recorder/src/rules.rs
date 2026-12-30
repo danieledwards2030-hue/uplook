@@ -556,6 +556,31 @@ pub fn sync_dish_context(
     })
 }
 
+/// Keep the chosen host and manual joins in `rules.json` aligned with `device-prefs.json`.
+pub fn sync_host_prefs(
+    folder: &Path,
+    dish_id: &str,
+    chosen_host_key: Option<&str>,
+    joined: &[(String, String)],
+) {
+    let _ = update_rules(folder, |file| {
+        if let Some(dish) = file.dishes.get_mut(dish_id) {
+            dish.chosen_host_key = chosen_host_key.map(str::to_owned);
+            dish.joined = joined.to_vec();
+        }
+    });
+}
+
+/// Clear cached host picks and manual joins from `rules.json` when starting over from damaged prefs.
+pub fn clear_all_host_prefs(folder: &Path) {
+    let _ = update_rules(folder, |file| {
+        for dish in file.dishes.values_mut() {
+            dish.chosen_host_key = None;
+            dish.joined.clear();
+        }
+    });
+}
+
 /// Update when a dish last reported to Starlink (used by item 9 to skip quiet dishes).
 pub fn note_dish_reported(folder: &Path, dish_id: &str, reported_ms: f64) {
     let _ = update_rules(folder, |file| {

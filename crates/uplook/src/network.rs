@@ -771,6 +771,12 @@ impl Network {
                 ui.add_space(4.0);
                 if outlined_button(ui, "Start over").clicked() {
                     self.save_prefs();
+                    if !nctx.demo_mode
+                        && !nctx.fake_mode
+                        && let Some(dir) = self.prefs_folder.as_deref()
+                    {
+                        uplook_recorder::rules::clear_all_host_prefs(dir);
+                    }
                 }
                 ui.add_space(8.0);
             }
@@ -1029,6 +1035,18 @@ impl Network {
                 self.prefs.set_host(dish_id, host_choice);
                 if !nctx.fake_mode || self.prefs_folder.is_some() {
                     self.save_prefs();
+                    if !nctx.demo_mode
+                        && !nctx.fake_mode
+                        && let Some(dir) = self.prefs_folder.as_deref()
+                    {
+                        let dp = self.prefs.dish(dish_id);
+                        uplook_recorder::rules::sync_host_prefs(
+                            dir,
+                            dish_id,
+                            dp.host_client_key.as_deref(),
+                            &dp.joined,
+                        );
+                    }
                 }
             }
             if let Some((from_k, to_k)) = pending_join {
@@ -1036,6 +1054,18 @@ impl Network {
                     && (!nctx.fake_mode || self.prefs_folder.is_some())
                 {
                     self.save_prefs();
+                    if !nctx.demo_mode
+                        && !nctx.fake_mode
+                        && let Some(dir) = self.prefs_folder.as_deref()
+                    {
+                        let dp = self.prefs.dish(dish_id);
+                        uplook_recorder::rules::sync_host_prefs(
+                            dir,
+                            dish_id,
+                            dp.host_client_key.as_deref(),
+                            &dp.joined,
+                        );
+                    }
                 }
                 self.join_pick = None;
             }
@@ -1044,6 +1074,18 @@ impl Network {
                 && (!nctx.fake_mode || self.prefs_folder.is_some())
             {
                 self.save_prefs();
+                if !nctx.demo_mode
+                    && !nctx.fake_mode
+                    && let Some(dir) = self.prefs_folder.as_deref()
+                {
+                    let dp = self.prefs.dish(dish_id);
+                    uplook_recorder::rules::sync_host_prefs(
+                        dir,
+                        dish_id,
+                        dp.host_client_key.as_deref(),
+                        &dp.joined,
+                    );
+                }
             }
         }
         if let (Some(account), Some(dish_id), Some(router_id)) =

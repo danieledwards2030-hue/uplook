@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use uplook_cloud::{SnowMeltMode, write_private_json};
+use uplook_cloud::SnowMeltMode;
 
 pub const DISH_CONFIGS_FILE: &str = "dish-configs.json";
+const DISH_CONFIGS_LOCK_FILE: &str = "dish-configs.lock";
+const PENDING_REBOOTS_LOCK_FILE: &str = "pending-reboots.lock";
 /// After a scheduled wake time, wait this long before alerting that the dish is offline.
 pub const WAKE_GRACE_MS: f64 = 15.0 * 60_000.0;
 pub const WAKE_GRACE_MINUTES: u32 = 15;
@@ -288,20 +290,21 @@ pub fn save_dish_config(
     config: &DishConfigState,
     read_ms: f64,
 ) -> Result<(), String> {
-    let path = folder.join(DISH_CONFIGS_FILE);
-    let mut file: SavedDishConfigsFile = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    file.dishes.insert(
-        dish_id.to_owned(),
-        SavedDishConfigEntry {
-            read_ms,
-            config: config.clone(),
+    crate::shared_json::update::<SavedDishConfigsFile, _>(
+        folder,
+        DISH_CONFIGS_FILE,
+        DISH_CONFIGS_LOCK_FILE,
+        |file| {
+            file.dishes.insert(
+                dish_id.to_owned(),
+                SavedDishConfigEntry {
+                    read_ms,
+                    config: config.clone(),
+                },
+            );
         },
-    );
-    write_private_json(folder, DISH_CONFIGS_FILE, &file)
-        .map_err(|e| format!("Could not save dish config: {e}"))
+    )
+    .map_err(|e| format!("Could not save dish config: {e}"))
 }
 
 /// Check whether a saved sleep schedule suppresses offline alerts for `dish_id` right now.
@@ -395,17 +398,22 @@ pub fn record_reboot_started(
     started_ms: f64,
     baseline_uptime_s: Option<f64>,
 ) -> Result<(), String> {
-    let mut file = load_pending_reboots_file(folder);
-    file.dishes.insert(
-        dish_id.to_owned(),
-        PendingReboot {
-            started_ms,
-            baseline_uptime_s,
-            saw_silence: false,
+    crate::shared_json::update::<PendingRebootsFile, _>(
+        folder,
+        PENDING_REBOOTS_FILE,
+        PENDING_REBOOTS_LOCK_FILE,
+        |file| {
+            file.dishes.insert(
+                dish_id.to_owned(),
+                PendingReboot {
+                    started_ms,
+                    baseline_uptime_s,
+                    saw_silence: false,
+                },
+            );
         },
-    );
-    write_private_json(folder, PENDING_REBOOTS_FILE, &file)
-        .map_err(|e| format!("Could not save reboot state: {e}"))
+    )
+    .map_err(|e| format!("Could not save reboot state: {e}"))
 }
 
 pub fn load_pending_reboot(folder: &Path, dish_id: &str) -> Option<PendingReboot> {
@@ -425,21 +433,40 @@ pub fn reboot_in_grace(folder: &Path, dish_id: &str, now_ms: f64) -> Option<Pend
 /// Records that the dish stopped answering while a user-started reboot was pending.
 /// Once silence has been observed, the next real reply clears the reboot grace period.
 pub fn mark_reboot_saw_silence(folder: &Path, dish_id: &str, now_ms: f64) {
-    let mut file = load_pending_reboots_file(folder);
-    if let Some(entry) = file.dishes.get_mut(dish_id) {
-        let elapsed = now_ms - entry.started_ms;
-        if (0.0..REBOOT_GRACE_MS).contains(&elapsed) && !entry.saw_silence {
-            entry.saw_silence = true;
-            let _ = write_private_json(folder, PENDING_REBOOTS_FILE, &file);
-        }
+    let Some(cached) = load_pending_reboot(folder, dish_id) else {
+        return;
+    };
+    let elapsed = now_ms - cached.started_ms;
+    if !(0.0..REBOOT_GRACE_MS).contains(&elapsed) || cached.saw_silence {
+        return;
     }
+    let _ = crate::shared_json::update::<PendingRebootsFile, _>(
+        folder,
+        PENDING_REBOOTS_FILE,
+        PENDING_REBOOTS_LOCK_FILE,
+        |file| {
+            if let Some(entry) = file.dishes.get_mut(dish_id) {
+                let elapsed = now_ms - entry.started_ms;
+                if (0.0..REBOOT_GRACE_MS).contains(&elapsed) && !entry.saw_silence {
+                    entry.saw_silence = true;
+                }
+            }
+        },
+    );
 }
 
 pub fn clear_reboot(folder: &Path, dish_id: &str) {
-    let mut file = load_pending_reboots_file(folder);
-    if file.dishes.remove(dish_id).is_some() {
-        let _ = write_private_json(folder, PENDING_REBOOTS_FILE, &file);
+    if load_pending_reboot(folder, dish_id).is_none() {
+        return;
     }
+    let _ = crate::shared_json::update::<PendingRebootsFile, _>(
+        folder,
+        PENDING_REBOOTS_FILE,
+        PENDING_REBOOTS_LOCK_FILE,
+        |file| {
+            file.dishes.remove(dish_id);
+        },
+    );
 }
 
 /// Clears a pending reboot ONLY when a new reading shows a lower uptime, or when the dish
