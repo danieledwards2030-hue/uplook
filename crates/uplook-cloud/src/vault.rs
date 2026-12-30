@@ -30,6 +30,13 @@ fn turn(folder: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 mod mac_dp_vault {
     use super::{UNREADABLE, turn};
@@ -351,11 +358,13 @@ mod mac_dp_vault {
                 saved_at_ms: now_ms(),
                 pairs: session.pairs().to_vec(),
             };
-            let plain = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            let mut plain = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
             let group = cf_str(&self.access_group)?;
             let service = cf_str(SERVICE)?;
             let account = cf_str(ACCOUNT)?;
-            let data = cf_data(&plain)?;
+            let data = cf_data(&plain);
+            super::wipe_bytes(&mut plain);
+            let data = data?;
 
             let query = unsafe {
                 cf_dict(&[
@@ -421,7 +430,7 @@ mod mac_dp_vault {
 
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
 mod file_vault {
-    use super::{UNREADABLE, turn};
+    use super::{UNREADABLE, turn, wipe_bytes};
     use crate::Session;
     use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
     use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -463,27 +472,69 @@ mod file_vault {
             let why =
                 |error: keyring::Error| format!("the system keychain is not available: {error}");
             let entry = keyring::Entry::new(SERVICE, ENTRY).map_err(why)?;
-            let key = match entry.get_secret() {
-                Ok(key) if key.len() == 32 => *Key::from_slice(&key),
+            let mut key = match entry.get_secret() {
+                Ok(mut raw) if raw.len() == 32 => {
+                    let k = *Key::from_slice(&raw);
+                    wipe_bytes(&mut raw);
+                    k
+                }
                 // Only a missing key is replaced. A refusal is not.
-                Ok(_) | Err(keyring::Error::NoEntry) => {
+                Ok(mut raw) => {
+                    wipe_bytes(&mut raw);
                     let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
-                    let key = match former.get_secret() {
-                        Ok(key) if key.len() == 32 => *Key::from_slice(&key),
-                        Ok(_) | Err(keyring::Error::NoEntry) => {
+                    let k = match former.get_secret() {
+                        Ok(mut fraw) if fraw.len() == 32 => {
+                            let fk = *Key::from_slice(&fraw);
+                            wipe_bytes(&mut fraw);
+                            fk
+                        }
+                        Ok(mut fraw) => {
+                            wipe_bytes(&mut fraw);
                             XChaCha20Poly1305::generate_key(&mut OsRng)
                         }
+                        Err(keyring::Error::NoEntry) => XChaCha20Poly1305::generate_key(&mut OsRng),
                         Err(error) => return Err(why(error)),
                     };
-                    entry.set_secret(&key).map_err(why)?;
+                    let set_res = entry.set_secret(&k);
+                    if let Err(error) = set_res {
+                        let mut k = k;
+                        wipe_bytes(k.as_mut_slice());
+                        return Err(why(error));
+                    }
                     let _ = former.delete_credential();
-                    key
+                    k
+                }
+                Err(keyring::Error::NoEntry) => {
+                    let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
+                    let k = match former.get_secret() {
+                        Ok(mut fraw) if fraw.len() == 32 => {
+                            let fk = *Key::from_slice(&fraw);
+                            wipe_bytes(&mut fraw);
+                            fk
+                        }
+                        Ok(mut fraw) => {
+                            wipe_bytes(&mut fraw);
+                            XChaCha20Poly1305::generate_key(&mut OsRng)
+                        }
+                        Err(keyring::Error::NoEntry) => XChaCha20Poly1305::generate_key(&mut OsRng),
+                        Err(error) => return Err(why(error)),
+                    };
+                    let set_res = entry.set_secret(&k);
+                    if let Err(error) = set_res {
+                        let mut k = k;
+                        wipe_bytes(k.as_mut_slice());
+                        return Err(why(error));
+                    }
+                    let _ = former.delete_credential();
+                    k
                 }
                 Err(error) => return Err(why(error)),
             };
+            let cipher = XChaCha20Poly1305::new(&key);
+            wipe_bytes(key.as_mut_slice());
             Ok(Self {
                 file: file_in(folder),
-                cipher: XChaCha20Poly1305::new(&key),
+                cipher,
             })
         }
 
@@ -497,16 +548,20 @@ mod file_vault {
             let opened = || {
                 let (nonce, sealed) = bytes.split_at_checked(NONCE_LENGTH)?;
                 let nonce = XNonce::from_slice(nonce);
-                let plain = self.cipher.decrypt(nonce, sealed).ok()?;
-                serde_json::from_slice(&plain).ok().map(Session::new)
+                let mut plain = self.cipher.decrypt(nonce, sealed).ok()?;
+                let parsed = serde_json::from_slice(&plain).ok().map(Session::new);
+                wipe_bytes(&mut plain);
+                parsed
             };
             opened().map(Some).ok_or_else(|| UNREADABLE.to_owned())
         }
 
         pub fn save(&self, session: &Session) -> Result<(), String> {
-            let plain = serde_json::to_vec(session.pairs()).map_err(|error| error.to_string())?;
+            let mut plain =
+                serde_json::to_vec(session.pairs()).map_err(|error| error.to_string())?;
             let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
             let sealed = self.cipher.encrypt(&nonce, &plain[..]);
+            wipe_bytes(&mut plain);
             let sealed = sealed.map_err(|_| "the login could not be encrypted")?;
             let partial = self.file.with_extension("new");
             let write = || {

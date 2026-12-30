@@ -25,39 +25,79 @@ const CHECK_EVERY: Duration = Duration::from_millis(700);
 /// `https://www.starlink.com/account` → `starlink.com`.
 fn site_of(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port.split(':').next().unwrap_or(host_port);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
     let lower = host.to_ascii_lowercase();
-    lower.strip_prefix("www.").unwrap_or(&lower).to_owned()
+    let trimmed = lower.strip_prefix("www.").unwrap_or(&lower);
+    let valid = !trimmed.is_empty()
+        && (trimmed == "::1"
+            || trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
+    if valid {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 /// The session spans subdomains, so a cookie counts anywhere under the site.
 fn within(domain: &str, site: &str) -> bool {
     let domain = domain.trim_start_matches('.').to_ascii_lowercase();
     let site = site.to_ascii_lowercase();
+    if domain.is_empty() || site.is_empty() {
+        return false;
+    }
     domain == site
         || domain
             .strip_suffix(&site)
             .is_some_and(|rest| rest.ends_with('.'))
 }
 
+const LINUX_SSO_DOMAINS: &[&str] = &[
+    "starlink.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "google.com",
+    "gstatic.com",
+    "cloudflare.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "datadome.co",
+    "okta.com",
+    "auth0.com",
+    "microsoftonline.com",
+];
+
 fn navigation_allowed(target: &str, nav_site: &str, allow_local_http: bool) -> bool {
     let lower = target.to_ascii_lowercase();
     if lower == "about:blank" || lower == "about:srcdoc" || lower.starts_with("blob:") {
         return true;
     }
+    let host = site_of(target);
     if lower.starts_with("http://") {
-        return allow_local_http && within(&site_of(target), nav_site);
+        return allow_local_http && is_loopback_host(&host) && within(&host, nav_site);
     }
     if lower.starts_with("https://") {
+        if host.is_empty() {
+            return false;
+        }
         // WebView2 fires NavigationStarting only for top-level navigations, so restrict
         // HTTPS strictly to the login site. WebKitGTK fires decide-policy for iframes too,
-        // so allow HTTPS subframes while still blocking non-HTTPS schemes.
+        // so allow known Starlink/SSO/CAPTCHA HTTPS domains while blocking arbitrary hosts.
         if cfg!(windows) {
-            return within(&site_of(target), nav_site);
+            return within(&host, nav_site);
         }
-        return true;
+        return within(&host, nav_site) || LINUX_SSO_DOMAINS.iter().any(|d| within(&host, d));
     }
     false
 }
@@ -71,9 +111,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("uplook-signin is started by Uplook and writes to a pipe".into());
     }
     // A stand-in page, so the hand-over can be tried without a Starlink account.
-    let url = std::env::var("UPLOOK_SIGNIN_URL").unwrap_or_else(|_| LOGIN_URL.into());
+    let url = match std::env::var("UPLOOK_SIGNIN_URL") {
+        Ok(override_url) => {
+            let lower = override_url.to_ascii_lowercase();
+            let valid_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+            let host = site_of(&override_url);
+            if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&host)) {
+                return Err(
+                    "UPLOOK_SIGNIN_URL must be a loopback address in release builds".into(),
+                );
+            }
+            override_url
+        }
+        Err(_) => LOGIN_URL.into(),
+    };
     let site = site_of(&url);
-    let allow_local_http = url != LOGIN_URL;
+    let allow_local_http = url != LOGIN_URL && is_loopback_host(&site);
     let nav_site = site.clone();
 
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();

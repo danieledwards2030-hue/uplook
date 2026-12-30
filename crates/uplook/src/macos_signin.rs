@@ -32,17 +32,49 @@ mod imp {
     #[link(name = "WebKit", kind = "framework")]
     unsafe extern "C" {}
 
+    fn normalize_host(host: &str) -> String {
+        let lower = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        lower.strip_prefix("www.").unwrap_or(&lower).to_owned()
+    }
+
     fn site_of(url: &str) -> String {
-        let host = url.split("://").nth(1).unwrap_or(url);
-        let host = host.split(['/', ':']).next().unwrap_or(host);
-        host.strip_prefix("www.").unwrap_or(host).to_owned()
+        let rest = url.split("://").nth(1).unwrap_or(url);
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(after_open) = host_port.strip_prefix('[') {
+            after_open.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        if host.is_empty() {
+            return String::new();
+        }
+        normalize_host(host)
+    }
+
+    fn url_host(url: Option<&NSURL>) -> Option<String> {
+        let raw = url?.host()?.to_string();
+        let norm = normalize_host(&raw);
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    fn is_loopback_host(host: &str) -> bool {
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
     }
 
     fn within(domain: &str, site: &str) -> bool {
-        let domain = domain.trim_start_matches('.');
+        let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+        let site = site.to_ascii_lowercase();
+        if domain.is_empty() || site.is_empty() {
+            return false;
+        }
         domain == site
             || domain
-                .strip_suffix(site)
+                .strip_suffix(&site)
                 .is_some_and(|rest| rest.ends_with('.'))
     }
 
@@ -122,16 +154,17 @@ mod imp {
                 };
                 let target_frame: *const AnyObject = unsafe { msg_send![action, targetFrame] };
                 if target_frame.is_null() {
-                    if lower.starts_with("https://") {
+                    let nav_type: isize = unsafe { msg_send![action, navigationType] };
+                    if nav_type == 0 && lower.starts_with("https://") {
                         open_external_https(url_opt.as_deref());
                     }
                     decision_handler.call((CANCEL,));
                     return;
                 }
+                let parsed_host = url_host(url_opt.as_deref());
                 let is_local_http = self.ivars().allow_local_http
-                    && (lower.starts_with("http://127.0.0.1")
-                        || lower.starts_with("http://localhost")
-                        || lower.starts_with("http://[::1]"));
+                    && lower.starts_with("http://")
+                    && parsed_host.as_deref().is_some_and(is_loopback_host);
                 let is_main_frame: Bool = unsafe { msg_send![target_frame, isMainFrame] };
                 if !is_main_frame.as_bool() {
                     let allowed = lower.starts_with("https://")
@@ -142,7 +175,9 @@ mod imp {
                     return;
                 }
                 let allowed_main = (lower.starts_with("https://")
-                    && within(&site_of(&url_s), &self.ivars().site))
+                    && parsed_host
+                        .as_deref()
+                        .is_some_and(|h| within(h, &self.ivars().site)))
                     || is_local_http;
                 if allowed_main {
                     decision_handler.call((ALLOW,));
@@ -255,14 +290,29 @@ mod imp {
             let mtm = MainThreadMarker::new()
                 .ok_or("Sign-in window must be opened on the main thread.")?;
             #[cfg(not(feature = "app-store"))]
-            let url_str = std::env::var("UPLOOK_SIGNIN_URL").unwrap_or_else(|_| LOGIN_URL.into());
+            let url_str = match std::env::var("UPLOOK_SIGNIN_URL") {
+                Ok(override_url) => {
+                    let lower = override_url.to_ascii_lowercase();
+                    let valid_scheme =
+                        lower.starts_with("http://") || lower.starts_with("https://");
+                    let host = site_of(&override_url);
+                    if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&host)) {
+                        return Err(
+                            "UPLOOK_SIGNIN_URL must be a loopback address in release builds."
+                                .into(),
+                        );
+                    }
+                    override_url
+                }
+                Err(_) => LOGIN_URL.into(),
+            };
             #[cfg(feature = "app-store")]
             let url_str = LOGIN_URL.to_owned();
+            let site = site_of(&url_str);
             #[cfg(not(feature = "app-store"))]
-            let allow_local_http = url_str != LOGIN_URL;
+            let allow_local_http = url_str != LOGIN_URL && is_loopback_host(&site);
             #[cfg(feature = "app-store")]
             let allow_local_http = false;
-            let site = site_of(&url_str);
 
             let rect = NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(1124.0, 800.0));
             let style = NSWindowStyleMask::Titled
@@ -417,7 +467,14 @@ mod imp {
             unsafe {
                 let (): () = msg_send![&self.webview, setNavigationDelegate: nil_delegate];
             }
+            self.window.setDelegate(None);
             self.window.orderOut(None);
+        }
+    }
+
+    impl Drop for SignInWindow {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 }

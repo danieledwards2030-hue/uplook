@@ -309,6 +309,11 @@ impl App {
         self.account = None;
         self.login_expired = false;
         self.expired = None;
+        self.subview = None;
+        self.router_settings = RouterSettingsPage::default();
+        self.dish_settings = DishSettingsPage::default();
+        self.speedtest = SpeedTest::default();
+        self.plan = Plan::default();
         if !self.fake_mode {
             login::sign_out();
         }

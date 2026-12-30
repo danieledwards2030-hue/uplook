@@ -347,8 +347,7 @@ enum WorkerMsg {
         dish_name: String,
         router_id: String,
         opened_networks: Vec<Value>,
-        update: Value,
-        change: uplook_core::router_networks::NetworkChange,
+        secrets: WifiSecrets,
         password_changed: bool,
         subnet_changed: bool,
         reply: Sender<RouterConfigWriteOutcome>,
@@ -360,6 +359,56 @@ enum WorkerMsg {
         enabled: bool,
         reply: Sender<RouterConfigWriteOutcome>,
     },
+}
+
+struct WifiSecrets {
+    update: Value,
+    change: uplook_core::router_networks::NetworkChange,
+}
+
+impl Drop for WifiSecrets {
+    fn drop(&mut self) {
+        scrub_wifi_secrets(&mut self.update, &mut self.change);
+    }
+}
+
+fn scrub_wifi_secrets(upd: &mut Value, chg: &mut uplook_core::router_networks::NetworkChange) {
+    fn zero(s: &mut String) {
+        let cap = s.capacity();
+        if cap > 0 {
+            // SAFETY: `s.as_mut_ptr()` owns `cap` bytes; wiping with 0 and calling `clear()`
+            // leaves an empty valid UTF-8 String.
+            unsafe {
+                let ptr = s.as_mut_ptr();
+                for i in 0..cap {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+        s.clear();
+        s.shrink_to_fit();
+    }
+    if let Some(arr) = upd
+        .get_mut("currentPasswords")
+        .and_then(Value::as_array_mut)
+    {
+        for item in arr {
+            if let Some(Value::String(pw)) = item.get_mut("password") {
+                zero(pw);
+            }
+        }
+    }
+    if let Some(Value::String(pw)) = upd.get_mut("change").and_then(|c| c.get_mut("password")) {
+        zero(pw);
+    }
+    match chg {
+        uplook_core::router_networks::NetworkChange::Edit { password, .. }
+        | uplook_core::router_networks::NetworkChange::Add { password, .. } => {
+            zero(password);
+        }
+        uplook_core::router_networks::NetworkChange::Remove { .. } => {}
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,8 +833,7 @@ impl AccountFeed {
             dish_name,
             router_id,
             opened_networks,
-            update,
-            change,
+            secrets: WifiSecrets { update, change },
             password_changed,
             subnet_changed,
             reply,
@@ -1189,12 +1237,18 @@ impl Worker {
                     dish_name,
                     router_id,
                     opened_networks,
-                    update,
-                    change,
+                    mut secrets,
                     password_changed,
                     subnet_changed,
                     reply,
                 } => {
+                    let update = std::mem::take(&mut secrets.update);
+                    let change = std::mem::replace(
+                        &mut secrets.change,
+                        uplook_core::router_networks::NetworkChange::Remove {
+                            domain: String::new(),
+                        },
+                    );
                     let out = self.run_update_wifi_networks(
                         dish_id,
                         dish_name,
@@ -2280,38 +2334,7 @@ impl Worker {
 
         let scrub_secrets =
             |upd: &mut Value, chg: &mut uplook_core::router_networks::NetworkChange| {
-                fn zero(s: &mut String) {
-                    // SAFETY: overwriting valid UTF-8 bytes with 0x00 leaves valid UTF-8 (NULs) before clear.
-                    unsafe {
-                        for b in s.as_bytes_mut() {
-                            std::ptr::write_volatile(b, 0);
-                        }
-                    }
-                    s.clear();
-                    s.shrink_to_fit();
-                }
-                if let Some(arr) = upd
-                    .get_mut("currentPasswords")
-                    .and_then(Value::as_array_mut)
-                {
-                    for item in arr {
-                        if let Some(Value::String(pw)) = item.get_mut("password") {
-                            zero(pw);
-                        }
-                    }
-                }
-                if let Some(Value::String(pw)) =
-                    upd.get_mut("change").and_then(|c| c.get_mut("password"))
-                {
-                    zero(pw);
-                }
-                match chg {
-                    uplook_core::router_networks::NetworkChange::Edit { password, .. }
-                    | uplook_core::router_networks::NetworkChange::Add { password, .. } => {
-                        zero(password);
-                    }
-                    uplook_core::router_networks::NetworkChange::Remove { .. } => {}
-                }
+                scrub_wifi_secrets(upd, chg);
             };
 
         if !self.dish_still_selected(&dish_id) {

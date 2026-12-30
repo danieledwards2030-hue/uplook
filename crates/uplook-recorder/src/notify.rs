@@ -157,12 +157,7 @@ fn save_auth_status(folder: &std::path::Path, status: &str, error: Option<String
         "error": error,
         "checkedMs": crate::now_ms(),
     });
-    if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let tmp = folder.join("notify-status.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, folder.join(NOTIFY_STATUS_FILE));
-        }
-    }
+    let _ = uplook_cloud::write_private_json(folder, NOTIFY_STATUS_FILE, &payload);
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
@@ -175,7 +170,7 @@ const STATUS_REFRESH_MS: f64 = 30_000.0;
 pub fn process_pending_auth_request(folder: &std::path::Path) {
     use block2::RcBlock;
     use objc2::msg_send;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::NSError;
     use std::ptr::NonNull;
@@ -191,53 +186,56 @@ pub fn process_pending_auth_request(folder: &std::path::Path) {
         }
     }
 
-    let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
-        save_auth_status(
-            folder,
-            "Unavailable",
-            Some("UserNotifications framework unavailable.".into()),
-        );
-        return;
-    };
+    autoreleasepool(|_| {
+        let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+            save_auth_status(
+                folder,
+                "Unavailable",
+                Some("UserNotifications framework unavailable.".into()),
+            );
+            return;
+        };
 
-    let folder_for_cb = folder.to_path_buf();
-    unsafe {
-        let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
-        if ask_user {
-            let opts: usize = (1 << 1) | (1 << 2); // Sound | Alert
-            let auth_block = RcBlock::new(move |_granted: Bool, err: *mut NSError| {
-                let auth_err = if err.is_null() {
-                    None
-                } else {
-                    Some((*err).localizedDescription().to_string())
-                };
-                let folder_inner = folder_for_cb.clone();
-                let center2: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
-                let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
-                    let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
-                    save_auth_status(&folder_inner, auth_status_label(raw), auth_err.clone());
+        let folder_for_cb = folder.to_path_buf();
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
+            if ask_user {
+                let opts: usize = (1 << 1) | (1 << 2); // Sound | Alert
+                let auth_block = RcBlock::new(move |_granted: Bool, err: *mut NSError| {
+                    let auth_err = if err.is_null() {
+                        None
+                    } else {
+                        Some((*err).localizedDescription().to_string())
+                    };
+                    let folder_inner = folder_for_cb.clone();
+                    let center2: Retained<AnyObject> =
+                        msg_send![center_cls, currentNotificationCenter];
+                    let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
+                        let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
+                        save_auth_status(&folder_inner, auth_status_label(raw), auth_err.clone());
+                    });
+                    let (): () = msg_send![
+                        &center2,
+                        getNotificationSettingsWithCompletionHandler: &*settings_block
+                    ];
                 });
                 let (): () = msg_send![
-                    &center2,
+                    &center,
+                    requestAuthorizationWithOptions: opts,
+                    completionHandler: &*auth_block
+                ];
+            } else {
+                let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
+                    let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
+                    save_auth_status(&folder_for_cb, auth_status_label(raw), None);
+                });
+                let (): () = msg_send![
+                    &center,
                     getNotificationSettingsWithCompletionHandler: &*settings_block
                 ];
-            });
-            let (): () = msg_send![
-                &center,
-                requestAuthorizationWithOptions: opts,
-                completionHandler: &*auth_block
-            ];
-        } else {
-            let settings_block = RcBlock::new(move |settings: NonNull<AnyObject>| {
-                let raw: isize = msg_send![settings.as_ref(), authorizationStatus];
-                save_auth_status(&folder_for_cb, auth_status_label(raw), None);
-            });
-            let (): () = msg_send![
-                &center,
-                getNotificationSettingsWithCompletionHandler: &*settings_block
-            ];
+            }
         }
-    }
+    });
 }
 
 #[cfg(not(all(target_os = "macos", feature = "app-store")))]
@@ -346,15 +344,22 @@ pub fn detect_support() -> (bool, Option<String>) {
     )
 }
 
-#[cfg(all(target_os = "macos", not(feature = "app-store")))]
-fn escape_applescript(input: &str) -> String {
+#[cfg(target_os = "linux")]
+fn sanitize_notify_title(input: &str) -> String {
+    input.chars().filter(|ch| !ch.is_control()).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn sanitize_notify_body(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             _ => out.push(ch),
         }
     }
@@ -371,72 +376,81 @@ fn send_os_notification(title: String, body: String) {
         }
         use block2::RcBlock;
         use objc2::msg_send;
-        use objc2::rc::Retained;
+        use objc2::rc::{Retained, autoreleasepool};
         use objc2::runtime::{AnyClass, AnyObject};
         use objc2_foundation::{NSError, NSString};
 
-        let (Some(center_cls), Some(content_cls), Some(sound_cls), Some(req_cls)) = (
-            AnyClass::get(c"UNUserNotificationCenter"),
-            AnyClass::get(c"UNMutableNotificationContent"),
-            AnyClass::get(c"UNNotificationSound"),
-            AnyClass::get(c"UNNotificationRequest"),
-        ) else {
-            return;
-        };
-        unsafe {
-            let content: Retained<AnyObject> = msg_send![content_cls, new];
-            let ns_title = NSString::from_str(&title);
-            let ns_body = NSString::from_str(&body);
-            let (): () = msg_send![&content, setTitle: &*ns_title];
-            let (): () = msg_send![&content, setBody: &*ns_body];
-            let sound: Retained<AnyObject> = msg_send![sound_cls, defaultSound];
-            let (): () = msg_send![&content, setSound: &*sound];
-            let id = NSString::from_str(&format!("uplook-{}", crate::now_ms() as u64));
-            let nil_trigger: *const AnyObject = std::ptr::null();
-            let req: Retained<AnyObject> = msg_send![
-                req_cls,
-                requestWithIdentifier: &*id,
-                content: &*content,
-                trigger: nil_trigger
-            ];
-            let folder = crate::folder().ok();
-            let block = RcBlock::new(move |del_err: *mut NSError| {
-                if !del_err.is_null()
-                    && let Some(f) = &folder
-                {
-                    let msg = (*del_err).localizedDescription().to_string();
-                    let status = load_auth_status(f)
-                        .map(|s| s.status)
-                        .unwrap_or_else(|| "Unknown".into());
-                    save_auth_status(f, &status, Some(msg));
-                }
-            });
-            let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
-            let (): () = msg_send![
-                &center,
-                addNotificationRequest: &*req,
-                withCompletionHandler: &*block
-            ];
-        }
+        autoreleasepool(|_| {
+            let (Some(center_cls), Some(content_cls), Some(sound_cls), Some(req_cls)) = (
+                AnyClass::get(c"UNUserNotificationCenter"),
+                AnyClass::get(c"UNMutableNotificationContent"),
+                AnyClass::get(c"UNNotificationSound"),
+                AnyClass::get(c"UNNotificationRequest"),
+            ) else {
+                return;
+            };
+            unsafe {
+                let content: Retained<AnyObject> = msg_send![content_cls, new];
+                let ns_title = NSString::from_str(&title);
+                let ns_body = NSString::from_str(&body);
+                let (): () = msg_send![&content, setTitle: &*ns_title];
+                let (): () = msg_send![&content, setBody: &*ns_body];
+                let sound: Retained<AnyObject> = msg_send![sound_cls, defaultSound];
+                let (): () = msg_send![&content, setSound: &*sound];
+                let id = NSString::from_str(&format!("uplook-{}", crate::now_ms() as u64));
+                let nil_trigger: *const AnyObject = std::ptr::null();
+                let req: Retained<AnyObject> = msg_send![
+                    req_cls,
+                    requestWithIdentifier: &*id,
+                    content: &*content,
+                    trigger: nil_trigger
+                ];
+                let folder = crate::folder().ok();
+                let block = RcBlock::new(move |del_err: *mut NSError| {
+                    if !del_err.is_null()
+                        && let Some(f) = &folder
+                    {
+                        let msg = (*del_err).localizedDescription().to_string();
+                        let status = load_auth_status(f)
+                            .map(|s| s.status)
+                            .unwrap_or_else(|| "Unknown".into());
+                        save_auth_status(f, &status, Some(msg));
+                    }
+                });
+                let center: Retained<AnyObject> = msg_send![center_cls, currentNotificationCenter];
+                let (): () = msg_send![
+                    &center,
+                    addNotificationRequest: &*req,
+                    withCompletionHandler: &*block
+                ];
+            }
+        });
     }
     #[cfg(not(all(target_os = "macos", feature = "app-store")))]
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                escape_applescript(&body),
-                escape_applescript(&title)
-            );
             let _ = Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
+                .args([
+                    "-e",
+                    "on run {t, b}",
+                    "-e",
+                    "display notification b with title t",
+                    "-e",
+                    "end run",
+                    "--",
+                    &title,
+                    &body,
+                ])
                 .status();
         }
         #[cfg(target_os = "linux")]
         {
+            let safe_title = sanitize_notify_title(&title);
+            let safe_body = sanitize_notify_body(&body);
             // After "--", a device named like an option is still only text.
             let _ = Command::new("notify-send")
-                .args(["--", &title, &body])
+                .args(["--", &safe_title, &safe_body])
                 .status();
         }
         #[cfg(windows)]

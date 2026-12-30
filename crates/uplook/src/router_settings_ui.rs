@@ -94,11 +94,17 @@ struct PendingWifi {
 }
 
 fn zeroize_string(s: &mut String) {
-    // SAFETY: overwriting valid UTF-8 bytes with 0x00 leaves valid UTF-8 (NULs) before clear.
-    unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
+    let cap = s.capacity();
+    if cap > 0 {
+        // SAFETY: `s.as_mut_ptr()` owns `cap` valid bytes; wiping with 0 and immediately
+        // setting length to 0 leaves an empty valid UTF-8 String.
+        unsafe {
+            let ptr = s.as_mut_ptr();
+            for i in 0..cap {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
         }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
     s.clear();
     s.shrink_to_fit();
@@ -131,6 +137,18 @@ fn zeroize_pending_wifi(pending: &mut PendingWifi) {
             zeroize_string(password);
         }
         NetworkChange::Remove { .. } => {}
+    }
+}
+
+impl Drop for WifiForm {
+    fn drop(&mut self) {
+        zeroize_wifi_form(self);
+    }
+}
+
+impl Drop for PendingWifi {
+    fn drop(&mut self) {
+        zeroize_pending_wifi(self);
     }
 }
 
@@ -1802,7 +1820,7 @@ impl RouterSettingsPage {
                 });
             });
         if send && let Some(feed) = account {
-            if let Some(pending) = self.confirm_wifi.take() {
+            if let Some(mut pending) = self.confirm_wifi.take() {
                 self.write_banner = None;
                 self.write_banner_target = None;
                 self.write_banner_dish = None;
@@ -1810,13 +1828,20 @@ impl RouterSettingsPage {
                 self.write_target = Some(WriteTarget::Wifi);
                 let (tx, rx) = channel();
                 self.write_rx = Some(rx);
+                let update = std::mem::take(&mut pending.update);
+                let change = std::mem::replace(
+                    &mut pending.change,
+                    NetworkChange::Remove {
+                        domain: String::new(),
+                    },
+                );
                 feed.update_wifi_networks(
-                    pending.dish_id,
-                    pending.dish_name,
-                    pending.router_id,
-                    pending.opened_networks,
-                    pending.update,
-                    pending.change,
+                    pending.dish_id.clone(),
+                    pending.dish_name.clone(),
+                    pending.router_id.clone(),
+                    std::mem::take(&mut pending.opened_networks),
+                    update,
+                    change,
                     pending.password_changed,
                     pending.subnet_changed,
                     tx,
@@ -2109,18 +2134,33 @@ impl RouterSettingsPage {
     }
 }
 
+fn zeroize_json_array_passwords(items: &mut [Value]) {
+    for item in items {
+        if let Some(Value::String(pw)) = item.get_mut("password") {
+            zeroize_string(pw);
+        }
+    }
+}
+
 fn build_pending_wifi(
     form: &WifiForm,
     dish_id: &str,
     dish_name: &str,
     router_id: &str,
 ) -> Result<PendingWifi, String> {
-    let mut current_passwords_json = Vec::new();
+    struct PasswordsGuard(Vec<Value>);
+    impl Drop for PasswordsGuard {
+        fn drop(&mut self) {
+            zeroize_json_array_passwords(&mut self.0);
+        }
+    }
+
+    let mut current_passwords_json = PasswordsGuard(Vec::new());
     for (domain, (ssid, pw)) in &form.current_passwords {
         if let Some(key) = current_password_refusal(pw) {
             return Err(format!("\"{ssid}\": {}", wifi_refusal_message(key, &[])));
         }
-        current_passwords_json.push(json!({
+        current_passwords_json.0.push(json!({
             "domain": domain,
             "ssid": ssid,
             "password": pw,
@@ -2258,11 +2298,18 @@ fn build_pending_wifi(
 
     let update = json!({
         "change": change_json,
-        "currentPasswords": current_passwords_json,
+        "currentPasswords": std::mem::take(&mut current_passwords_json.0),
     });
     if let Some(key) = networks_update_refusal(&update) {
         let mut tmp = update;
         zeroize_value_passwords(&mut tmp);
+        let mut chg = change;
+        match &mut chg {
+            NetworkChange::Edit { password, .. } | NetworkChange::Add { password, .. } => {
+                zeroize_string(password);
+            }
+            NetworkChange::Remove { .. } => {}
+        }
         return Err(wifi_refusal_message(key, &[]));
     }
 

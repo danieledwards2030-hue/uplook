@@ -110,26 +110,86 @@ pub fn prepare_to_move(folder: &Path) -> Result<(), String> {
     write_atomic_private(&folder.join(READY_TO_MOVE_FILE), &bytes)
 }
 
+fn open_nofollow(path: &Path) -> Result<File, std::io::Error> {
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    opts.open(path)
+}
+
+fn copy_bounded(
+    src_path: &Path,
+    dst_path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    use std::io::Read;
+    let file = open_nofollow(src_path).map_err(|e| format!("Could not read {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect {label}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} is not a regular file."));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} is too large to import safely."));
+    }
+    let mut dst_opts = File::options();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut dst_opts, 0o600);
+    let mut dst = dst_opts
+        .open(dst_path)
+        .map_err(|e| format!("Could not copy {label}: {e}"))?;
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut dst)
+        .map_err(|e| format!("Could not copy {label}: {e}"))?;
+    if copied > max_bytes {
+        drop(dst);
+        let _ = fs::remove_file(dst_path);
+        return Err(format!("{label} is too large to import safely."));
+    }
+    Ok(())
+}
+
 /// Check non-destructively whether `src`'s recorder is stopped.
 /// Never creates, modifies, or deletes any file in `src`.
 fn verify_source_stopped(src: &Path) -> Result<(), String> {
-    if !src.join(READY_TO_MOVE_FILE).is_file() {
+    let ready = open_nofollow(&src.join(READY_TO_MOVE_FILE)).map_err(|_| {
+        "Run \"Prepare to move\" in the old Uplook app first so Uplook can confirm its recorder is stopped."
+            .to_owned()
+    })?;
+    if !ready
+        .metadata()
+        .map_err(|_| {
+            "Run \"Prepare to move\" in the old Uplook app first so Uplook can confirm its recorder is stopped."
+                .to_owned()
+        })?
+        .is_file()
+    {
         return Err(
             "Run \"Prepare to move\" in the old Uplook app first so Uplook can confirm its recorder is stopped."
                 .into(),
         );
     }
     let lock_path = src.join("recorder.lock");
-    if lock_path.exists() {
-        let file = File::open(&lock_path)
-            .map_err(|e| format!("Could not check whether the old recorder is stopped: {e}"))?;
-        if file.try_lock().is_err() {
-            return Err(
-                "The old recorder is still running. Run \"Prepare to move\" in the old Uplook app and wait for it to stop."
-                    .into(),
-            );
+    match open_nofollow(&lock_path) {
+        Ok(file) => {
+            if file.try_lock().is_err() {
+                return Err(
+                    "The old recorder is still running. Run \"Prepare to move\" in the old Uplook app and wait for it to stop."
+                        .into(),
+                );
+            }
+            let _ = file.unlock();
         }
-        let _ = file.unlock();
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Could not check whether the old recorder is stopped: {e}"
+            ));
+        }
     }
     Ok(())
 }
@@ -193,11 +253,8 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
             } else {
                 MAX_IMPORT_JSON_BYTES
             };
-            if meta.len() > max_bytes {
-                return Err(format!("{name} is too large to import safely."));
-            }
             let staged = staging.join(name);
-            fs::copy(&src_file, &staged).map_err(|e| format!("Could not copy {name}: {e}"))?;
+            copy_bounded(&src_file, &staged, max_bytes, name)?;
 
             if *name == "history.db" {
                 // The newest history can still be in the -wal file. SQLite rebuilds -shm itself.
@@ -207,11 +264,12 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
                         if wal_meta.file_type().is_symlink() || !wal_meta.file_type().is_file() {
                             return Err("history.db-wal is not a regular file.".into());
                         }
-                        if wal_meta.len() > MAX_IMPORT_DB_BYTES {
-                            return Err("history.db-wal is too large to import safely.".into());
-                        }
-                        fs::copy(&side, staging.join(format!("{name}-wal")))
-                            .map_err(|e| format!("Could not copy your newest history: {e}"))?;
+                        copy_bounded(
+                            &side,
+                            &staging.join(format!("{name}-wal")),
+                            MAX_IMPORT_DB_BYTES,
+                            "history.db-wal",
+                        )?;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(format!("Could not read history.db-wal: {e}")),

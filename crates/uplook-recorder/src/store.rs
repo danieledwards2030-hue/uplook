@@ -141,13 +141,24 @@ impl SkySnapshot {
 
 impl Store {
     pub fn open(folder: &Path) -> Result<Self> {
-        let store = Connection::open(folder.join("history.db"))?;
+        let db_path = folder.join("history.db");
+        let store = Connection::open(&db_path)?;
         store.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA,
             false,
         )?;
         store.busy_timeout(Duration::from_secs(5))?;
         store.execute_batch(SCHEMA)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["history.db", "history.db-wal", "history.db-shm"] {
+                let p = folder.join(name);
+                if p.exists() {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
         Ok(Self(store))
     }
 

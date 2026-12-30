@@ -319,14 +319,17 @@ fn read_adapters(macs: &mut Vec<String>, ips: &mut Vec<String>) {
         while let Some(address) = unsafe { unicast.as_ref() } {
             unicast = address.Next;
             let socket = address.Address.lpSockaddr;
+            let sock_len = address.Address.iSockaddrLength as usize;
             let Some(family) = (unsafe { socket.as_ref() }).map(|a| a.sa_family) else {
                 continue;
             };
-            let ip = if family == AF_INET {
-                let raw = unsafe { (*socket.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr };
+            let ip = if family == AF_INET && sock_len >= std::mem::size_of::<SOCKADDR_IN>() {
+                let sin = unsafe { std::ptr::read_unaligned(socket.cast::<SOCKADDR_IN>()) };
+                let raw = unsafe { sin.sin_addr.S_un.S_addr };
                 Ipv4Addr::from(u32::from_be(raw)).to_string()
-            } else if family == AF_INET6 {
-                let raw = unsafe { (*socket.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte };
+            } else if family == AF_INET6 && sock_len >= std::mem::size_of::<SOCKADDR_IN6>() {
+                let sin6 = unsafe { std::ptr::read_unaligned(socket.cast::<SOCKADDR_IN6>()) };
+                let raw = unsafe { sin6.sin6_addr.u.Byte };
                 Ipv6Addr::from(raw).to_string()
             } else {
                 continue;
@@ -355,16 +358,16 @@ fn read_getifaddrs(macs: &mut Vec<String>, ips: &mut Vec<String>) {
             let is_up = (flags & libc::IFF_UP) != 0;
             let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
             if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
-                let family = (*ifa.ifa_addr).sa_family as i32;
+                let family = std::ptr::read_unaligned(&raw const (*ifa.ifa_addr).sa_family) as i32;
                 if family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let sin = std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>());
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                     let s = ip.to_string();
                     if !is_ignored_ip(&s) {
                         ips.push(s);
                     }
                 } else if family == libc::AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let sin6 = std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>());
                     let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     let s = ip.to_string().to_lowercase();
                     if !is_ignored_ip(&s) {
@@ -373,19 +376,16 @@ fn read_getifaddrs(macs: &mut Vec<String>, ips: &mut Vec<String>) {
                 }
                 #[cfg(target_os = "macos")]
                 if family == libc::AF_LINK {
-                    let sdl = &*(ifa.ifa_addr as *const libc::sockaddr_dl);
-                    let alen = sdl.sdl_alen as usize;
-                    let nlen = sdl.sdl_nlen as usize;
-                    if alen == 6 && nlen + alen <= sdl.sdl_data.len() {
-                        let bytes = &sdl.sdl_data[nlen..nlen + 6];
+                    // BSD sockaddr_dl header: len(0), family(1), index(2..4), type(4), nlen(5), alen(6), slen(7), data(8..)
+                    let ptr = ifa.ifa_addr.cast::<u8>();
+                    let sdl_len = std::ptr::read_unaligned(ptr) as usize;
+                    let nlen = std::ptr::read_unaligned(ptr.add(5)) as usize;
+                    let alen = std::ptr::read_unaligned(ptr.add(6)) as usize;
+                    if alen == 6 && 8 + nlen + alen <= sdl_len {
+                        let bytes = std::slice::from_raw_parts(ptr.add(8 + nlen), 6);
                         let mac = format!(
                             "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                            bytes[0] as u8,
-                            bytes[1] as u8,
-                            bytes[2] as u8,
-                            bytes[3] as u8,
-                            bytes[4] as u8,
-                            bytes[5] as u8,
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
                         );
                         if !is_ignored_mac(&mac) {
                             macs.push(mac);
@@ -394,7 +394,7 @@ fn read_getifaddrs(macs: &mut Vec<String>, ips: &mut Vec<String>) {
                 }
                 #[cfg(target_os = "linux")]
                 if family == libc::AF_PACKET {
-                    let sll = &*(ifa.ifa_addr as *const libc::sockaddr_ll);
+                    let sll = std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_ll>());
                     if sll.sll_halen == 6 {
                         let b = &sll.sll_addr[..6];
                         let mac = format!(

@@ -96,23 +96,26 @@ fn forget_sm_agent_status() {
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 fn sm_agent_status() -> Option<isize> {
     use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::NSString;
 
-    let cls = AnyClass::get(c"SMAppService")?;
-    unsafe {
-        let name = NSString::from_str(AGENT_PLIST);
-        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
-        if svc.is_null() {
-            return None;
+    autoreleasepool(|_| {
+        let cls = AnyClass::get(c"SMAppService")?;
+        unsafe {
+            let name = NSString::from_str(AGENT_PLIST);
+            let svc: Option<Retained<AnyObject>> =
+                msg_send![cls, agentServiceWithPlistName: &*name];
+            let svc = svc?;
+            Some(msg_send![&svc, status])
         }
-        Some(msg_send![svc, status])
-    }
+    })
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 fn sm_agent_register() -> Result<(), RegisterErr> {
     use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSError, NSString};
 
@@ -128,64 +131,67 @@ fn sm_agent_register() -> Result<(), RegisterErr> {
         _ => {}
     }
 
-    let cls = AnyClass::get(c"SMAppService")
-        .ok_or_else(|| RegisterErr::Other("ServiceManagement is not available.".into()))?;
-    unsafe {
-        let name = NSString::from_str(AGENT_PLIST);
-        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
-        if svc.is_null() {
-            return Err(RegisterErr::Other(
-                "macOS could not find the background recorder service.".into(),
-            ));
-        }
-        let mut err: *mut NSError = std::ptr::null_mut();
-        let ok: bool = msg_send![svc, registerAndReturnError: &mut err];
-        if ok {
-            Ok(())
-        } else if !err.is_null() {
-            let code = (*err).code();
-            if code == SM_ERROR_ALREADY_REGISTERED {
+    autoreleasepool(|_| {
+        let cls = AnyClass::get(c"SMAppService")
+            .ok_or_else(|| RegisterErr::Other("ServiceManagement is not available.".into()))?;
+        unsafe {
+            let name = NSString::from_str(AGENT_PLIST);
+            let svc: Option<Retained<AnyObject>> =
+                msg_send![cls, agentServiceWithPlistName: &*name];
+            let svc = svc.ok_or_else(|| {
+                RegisterErr::Other("macOS could not find the background recorder service.".into())
+            })?;
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let ok: bool = msg_send![&svc, registerAndReturnError: &mut err];
+            if ok {
                 Ok(())
-            } else if code == SM_ERROR_LAUNCH_DENIED_BY_USER {
-                Err(RegisterErr::NeedsApproval(
-                    SYSTEM_SETTINGS_DISABLED_MSG.into(),
-                ))
+            } else if !err.is_null() {
+                let code = (*err).code();
+                if code == SM_ERROR_ALREADY_REGISTERED {
+                    Ok(())
+                } else if code == SM_ERROR_LAUNCH_DENIED_BY_USER {
+                    Err(RegisterErr::NeedsApproval(
+                        SYSTEM_SETTINGS_DISABLED_MSG.into(),
+                    ))
+                } else {
+                    Err(RegisterErr::Other(
+                        (*err).localizedDescription().to_string(),
+                    ))
+                }
             } else {
                 Err(RegisterErr::Other(
-                    (*err).localizedDescription().to_string(),
+                    "macOS could not enable the background recorder.".into(),
                 ))
             }
-        } else {
-            Err(RegisterErr::Other(
-                "macOS could not enable the background recorder.".into(),
-            ))
         }
-    }
+    })
 }
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 fn sm_agent_unregister() -> Result<(), String> {
     use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSError, NSString};
 
-    let cls = AnyClass::get(c"SMAppService").ok_or("ServiceManagement is not available.")?;
-    unsafe {
-        let name = NSString::from_str(AGENT_PLIST);
-        let svc: *mut AnyObject = msg_send![cls, agentServiceWithPlistName: &*name];
-        if svc.is_null() {
-            return Err("macOS could not find the background recorder service.".into());
+    autoreleasepool(|_| {
+        let cls = AnyClass::get(c"SMAppService").ok_or("ServiceManagement is not available.")?;
+        unsafe {
+            let name = NSString::from_str(AGENT_PLIST);
+            let svc: Option<Retained<AnyObject>> =
+                msg_send![cls, agentServiceWithPlistName: &*name];
+            let svc = svc.ok_or("macOS could not find the background recorder service.")?;
+            let mut err: *mut NSError = std::ptr::null_mut();
+            let ok: bool = msg_send![&svc, unregisterAndReturnError: &mut err];
+            if ok {
+                Ok(())
+            } else if !err.is_null() {
+                Err((*err).localizedDescription().to_string())
+            } else {
+                Err("macOS could not disable the background recorder.".into())
+            }
         }
-        let mut err: *mut NSError = std::ptr::null_mut();
-        let ok: bool = msg_send![svc, unregisterAndReturnError: &mut err];
-        if ok {
-            Ok(())
-        } else if !err.is_null() {
-            Err((*err).localizedDescription().to_string())
-        } else {
-            Err("macOS could not disable the background recorder.".into())
-        }
-    }
+    })
 }
 
 /// File-only check for the user's choice inside Uplook.
@@ -450,8 +456,21 @@ fn start_with_launchd(app: &Path) -> Result<(), String> {
 
 #[cfg(all(target_os = "linux", not(feature = "app-store")))]
 fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
-    let quoted = app.display().to_string().replace('\\', "\\\\");
-    let quoted = quoted.replace('"', "\\\"").replace('%', "%%");
+    let raw = app.display().to_string();
+    if raw.contains(['\n', '\r', '\0']) {
+        return Err("App path contains unsupported control characters.".into());
+    }
+    let mut quoted = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '$' => quoted.push_str("\\$"),
+            '`' => quoted.push_str("\\`"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
     write_entry(&format!(
         "[Desktop Entry]\nType=Application\nName=Uplook recorder\nExec=\"{quoted}\" {ARGUMENT}\n"
     ))?;
