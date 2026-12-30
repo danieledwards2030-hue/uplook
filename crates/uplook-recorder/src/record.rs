@@ -398,6 +398,9 @@ fn read_dish(
     if let Err(error) = store.summarize_old_minutes(dish, now) {
         let _ = store.note("history upkeep problem", &error.to_string());
     }
+    if let Err(error) = store.compact_old_months(dish, now) {
+        let _ = store.note("history upkeep problem", &error.to_string());
+    }
 
     let newest = store.newest_sky_ms(dish)?;
     if newest.is_none_or(|taken| now - taken >= SKY_EVERY_MS)

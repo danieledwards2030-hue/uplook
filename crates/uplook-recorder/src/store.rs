@@ -5,9 +5,15 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 use uplook_core::alignment::alignment;
-use uplook_core::energy_buckets::MinuteBucket;
+use uplook_core::energy_buckets::{
+    MinuteBucket, MonthBucket, fold_minutes_to_months as fold_energy_months,
+    minute_retention_start_sec,
+};
 use uplook_core::insights::{Aim, MOVED_DEG, Move};
-use uplook_core::latency_buckets::{LatencyMinuteBucket, LatencyTotals};
+use uplook_core::latency_buckets::{
+    LatencyMinuteBucket, LatencyMonthBucket, LatencyTotals,
+    fold_minutes_to_months as fold_latency_months,
+};
 use uplook_core::telemetry::{OutageEvent, TelemetrySample, canonical_cause};
 
 /// Seconds are kept for the charts' longest range, everything else for longer.
@@ -63,6 +69,11 @@ CREATE TABLE IF NOT EXISTS aim (
 CREATE TABLE IF NOT EXISTS speed_test (
     dish TEXT, at_ms INTEGER, down_mbps REAL, up_mbps REAL,
     PRIMARY KEY (dish, at_ms)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS month (
+    dish TEXT, month INTEGER, watt_seconds REAL, samples REAL,
+    down_bits REAL, up_bits REAL, latency TEXT,
+    PRIMARY KEY (dish, month)
 ) WITHOUT ROWID;
 ";
 
@@ -306,6 +317,139 @@ impl Store {
             params![mark, to.to_string()],
         )?;
         change.commit()
+    }
+
+    /// Fold minutes older than the one-year retention start into monthly summary rows.
+    /// Merges with any existing row for the same month in one transaction before deleting
+    /// the folded minutes.
+    pub(crate) fn compact_old_months(&mut self, dish: &str, now_ms: f64) -> Result<()> {
+        let cutoff = minute_retention_start_sec(now_ms as i64);
+        let (energy, latency) = self.minutes(dish, i64::MIN, cutoff)?;
+        if energy.is_empty() && latency.is_empty() {
+            return Ok(());
+        }
+        let energy_months = fold_energy_months(&energy);
+        let latency_months = fold_latency_months(&latency);
+        let mut lat_by_month = std::collections::HashMap::with_capacity(latency_months.len());
+        for lm in latency_months {
+            lat_by_month.insert(lm.month, lm.totals);
+        }
+
+        let change = self.0.transaction()?;
+        for em in energy_months {
+            let existing: Option<(f64, f64, f64, f64, String)> = change
+                .query_row(
+                    "SELECT watt_seconds, samples, down_bits, up_bits, latency
+                     FROM month WHERE dish = ? AND month = ?",
+                    params![dish, em.month],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let mut watt_seconds = em.watt_seconds;
+            let mut samples = em.samples;
+            let mut down_bits = em.downlink_bits;
+            let mut up_bits = em.uplink_bits;
+            let mut totals = lat_by_month.remove(&em.month).unwrap_or_default();
+            if let Some((ew, es, ed, eu, elat)) = existing {
+                watt_seconds += ew;
+                samples += es;
+                down_bits += ed;
+                up_bits += eu;
+                let mut prev: LatencyTotals = serde_json::from_str(&elat).unwrap_or_default();
+                prev.add(&totals);
+                totals = prev;
+            }
+            change.execute(
+                "INSERT OR REPLACE INTO month VALUES (?,?,?,?,?,?,?)",
+                params![
+                    dish,
+                    em.month,
+                    watt_seconds,
+                    samples,
+                    down_bits,
+                    up_bits,
+                    serde_json::to_string(&totals).unwrap_or_default(),
+                ],
+            )?;
+        }
+        for (month, lat_totals) in lat_by_month {
+            let existing: Option<(f64, f64, f64, f64, String)> = change
+                .query_row(
+                    "SELECT watt_seconds, samples, down_bits, up_bits, latency
+                     FROM month WHERE dish = ? AND month = ?",
+                    params![dish, month],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let (watt_seconds, samples, down_bits, up_bits, mut totals) = match existing {
+                Some((ew, es, ed, eu, elat)) => (
+                    ew,
+                    es,
+                    ed,
+                    eu,
+                    serde_json::from_str::<LatencyTotals>(&elat).unwrap_or_default(),
+                ),
+                None => (0.0, 0.0, 0.0, 0.0, LatencyTotals::default()),
+            };
+            totals.add(&lat_totals);
+            change.execute(
+                "INSERT OR REPLACE INTO month VALUES (?,?,?,?,?,?,?)",
+                params![
+                    dish,
+                    month,
+                    watt_seconds,
+                    samples,
+                    down_bits,
+                    up_bits,
+                    serde_json::to_string(&totals).unwrap_or_default(),
+                ],
+            )?;
+        }
+        change.execute(
+            "DELETE FROM minute WHERE dish = ? AND minute < ?",
+            params![dish, cutoff],
+        )?;
+        change.commit()
+    }
+
+    /// Archived monthly summaries older than the one-year minute window, oldest first.
+    pub fn months(&self, dish: &str) -> Result<(Vec<MonthBucket>, Vec<LatencyMonthBucket>)> {
+        let mut find = self.0.prepare_cached(
+            "SELECT month, watt_seconds, samples, down_bits, up_bits, latency
+             FROM month WHERE dish = ? ORDER BY month ASC",
+        )?;
+        let rows = find.query_map([dish], |row| {
+            let month = row.get(0)?;
+            let totals: LatencyTotals =
+                serde_json::from_str(row.get_ref(5)?.as_str()?).unwrap_or_default();
+            Ok((
+                MonthBucket {
+                    month,
+                    watt_seconds: row.get(1)?,
+                    samples: row.get(2)?,
+                    downlink_bits: row.get(3)?,
+                    uplink_bits: row.get(4)?,
+                },
+                LatencyMonthBucket { month, totals },
+            ))
+        })?;
+        rows.collect()
     }
 
     /// Oldest first.

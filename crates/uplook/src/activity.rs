@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use uplook_core::alert_definitions::AlertSource;
+use uplook_core::energy_buckets::MonthBucket;
 use uplook_core::energy_summary::{EnergySummary, Range, summarize_energy};
-use uplook_core::latency_summary::{GradeColor, LatencySummary, summarize_latency};
+use uplook_core::latency_buckets::LatencyMonthBucket;
+use uplook_core::latency_summary::{GradeColor, LatencySummary, percentile, summarize_latency};
 use uplook_core::telemetry::{EventKind, OutageEvent, outage_event_kind};
 use uplook_recorder::Store;
 
@@ -37,6 +39,7 @@ struct Loaded {
     dish: String,
     energy: EnergySummary,
     latency: LatencySummary,
+    archived_months: Vec<(MonthBucket, LatencyMonthBucket)>,
 }
 
 pub struct Activity {
@@ -71,10 +74,17 @@ fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
     let (energy, latency) = store
         .minutes(&dish, bounds.start_sec, bounds.end_sec)
         .map_err(why)?;
+    let archived_months = if range == Range::Months {
+        let (em, lm) = store.months(&dish).map_err(why)?;
+        em.into_iter().zip(lm).collect()
+    } else {
+        Vec::new()
+    };
     Ok(Loaded {
         dish,
         energy: summarize_energy(&energy, range, now),
         latency: summarize_latency(&latency, range, now),
+        archived_months,
     })
 }
 
@@ -305,6 +315,10 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
         card(ui, "Recorded history", |ui| {
             ui.label(RichText::new("Nothing was recorded in this time.").color(MUTED));
         });
+        if !loaded.archived_months.is_empty() {
+            ui.add_space(10.0);
+            archived_months_card(ui, &loaded.archived_months);
+        }
         return;
     }
     let ms = |value: Option<f64>| value.map_or("—".into(), |ms| format!("{ms:.0} ms"));
@@ -429,6 +443,60 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             "ms",
             &[("Latency", DOWN, slow)],
         );
+    });
+    if range == Range::Months && !loaded.archived_months.is_empty() {
+        ui.add_space(10.0);
+        archived_months_card(ui, &loaded.archived_months);
+    }
+}
+
+fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthBucket)]) {
+    card(ui, "Archived earlier months", |ui| {
+        ui.label(
+            RichText::new(
+                "Months older than a year are compacted into monthly summaries to keep history fast and small.",
+            )
+            .color(MUTED)
+            .size(12.0),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("archived_months_grid")
+            .num_columns(5)
+            .spacing([18.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for heading in [
+                    "Month",
+                    "Energy",
+                    "Downloaded",
+                    "Uploaded",
+                    "Typical latency",
+                ] {
+                    ui.label(RichText::new(heading).strong().color(MUTED).size(12.0));
+                }
+                ui.end_row();
+                for (em, lm) in months.iter().rev() {
+                    let label = DateTime::from_timestamp(em.month, 0).map_or_else(
+                        || em.month.to_string(),
+                        |at| at.with_timezone(&Local).format("%Y-%m").to_string(),
+                    );
+                    let kwh = em.watt_seconds / 3_600_000.0;
+                    let down_gb = em.downlink_bits / 8.0 / 1_000_000_000.0;
+                    let up_gb = em.uplink_bits / 8.0 / 1_000_000_000.0;
+                    let p50 = percentile(&lm.totals.dish.bins, 0.5)
+                        .map_or("—".into(), |ms| format!("{ms:.0} ms"));
+                    ui.label(RichText::new(label).color(TEXT).size(12.5));
+                    ui.label(
+                        RichText::new(format!("{kwh:.2} kWh"))
+                            .color(AMBER)
+                            .size(12.5),
+                    );
+                    ui.label(RichText::new(gb(down_gb)).color(DOWN).size(12.5));
+                    ui.label(RichText::new(gb(up_gb)).color(UP).size(12.5));
+                    ui.label(RichText::new(p50).color(TEXT).size(12.5));
+                    ui.end_row();
+                }
+            });
     });
 }
 
