@@ -59,16 +59,37 @@ pub struct Settings {
     export_status: Option<(bool, String)>,
     export_rx: Option<Receiver<ExportMsg>>,
     export_busy: bool,
+    quiet_hours: uplook_recorder::notify::QuietHours,
+    quiet_start_draft: String,
+    quiet_end_draft: String,
+    quiet_status: Option<(bool, String)>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_status: Option<(bool, String)>,
 }
 
+fn format_minute_hhmm(min: u16) -> String {
+    format!("{:02}:{:02}", (min / 60).min(23), min % 60)
+}
+
+fn parse_minute_hhmm(text: &str) -> Option<u16> {
+    let (h, m) = text.trim().split_once(':')?;
+    let hour: u16 = h.trim().parse().ok()?;
+    let min: u16 = m.trim().parse().ok()?;
+    (hour <= 23 && min <= 59).then_some(hour * 60 + min)
+}
+
 impl Settings {
     pub fn new() -> Self {
+        let qh = uplook_recorder::notify::load_quiet_hours();
+        let quiet_start_draft = format_minute_hhmm(qh.start_minute);
+        let quiet_end_draft = format_minute_hhmm(qh.end_minute);
         Self {
             folder: uplook_recorder::folder().ok(),
+            quiet_hours: qh,
+            quiet_start_draft,
+            quiet_end_draft,
             ..Self::default()
         }
     }
@@ -323,6 +344,101 @@ impl Settings {
                             ));
                         }
                     });
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                let mut qh_enabled = self.quiet_hours.enabled;
+                if ui
+                    .checkbox(&mut qh_enabled, "Silence notifications during quiet hours")
+                    .changed()
+                {
+                    self.quiet_hours.enabled = qh_enabled;
+                    self.quiet_status = match uplook_recorder::notify::save_quiet_hours(&self.quiet_hours) {
+                        Ok(()) => Some((true, "Quiet hours updated.".into())),
+                        Err(e) => Some((false, e)),
+                    };
+                }
+                if self.quiet_hours.enabled {
+                    ui.add_space(4.0);
+                    if uplook_recorder::notify::in_quiet_hours(
+                        &self.quiet_hours,
+                        crate::feed::now_ms(),
+                    ) {
+                        status_text(ui, amber(), "Quiet hours active right now.");
+                        ui.add_space(2.0);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new("From").color(muted()).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quiet_start_draft)
+                                .desired_width(60.0)
+                                .hint_text("23:00"),
+                        );
+                        ui.label(RichText::new("To").color(muted()).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quiet_end_draft)
+                                .desired_width(60.0)
+                                .hint_text("07:00"),
+                        );
+                        if outlined_button(ui, "Apply").clicked() {
+                            match (
+                                parse_minute_hhmm(&self.quiet_start_draft),
+                                parse_minute_hhmm(&self.quiet_end_draft),
+                            ) {
+                                (Some(start), Some(end)) if start != end => {
+                                    self.quiet_hours.start_minute = start;
+                                    self.quiet_hours.end_minute = end;
+                                    self.quiet_start_draft = format_minute_hhmm(start);
+                                    self.quiet_end_draft = format_minute_hhmm(end);
+                                    self.quiet_status = match uplook_recorder::notify::save_quiet_hours(
+                                        &self.quiet_hours,
+                                    ) {
+                                        Ok(()) => Some((true, "Quiet hours saved.".into())),
+                                        Err(e) => Some((false, e)),
+                                    };
+                                }
+                                (Some(_), Some(_)) => {
+                                    self.quiet_status = Some((
+                                        false,
+                                        "Start and end times must be different.".into(),
+                                    ));
+                                }
+                                _ => {
+                                    self.quiet_status = Some((
+                                        false,
+                                        "Use 24-hour HH:MM times, such as 23:00 and 07:00.".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let mut allow_crit = self.quiet_hours.allow_critical;
+                    if ui
+                        .checkbox(
+                            &mut allow_crit,
+                            "Still allow critical outages and offline dish alerts",
+                        )
+                        .changed()
+                    {
+                        self.quiet_hours.allow_critical = allow_crit;
+                        self.quiet_status =
+                            match uplook_recorder::notify::save_quiet_hours(&self.quiet_hours) {
+                                Ok(()) => Some((true, "Quiet hours updated.".into())),
+                                Err(e) => Some((false, e)),
+                            };
+                    }
+                    ui.label(
+                        RichText::new("Alerts are still logged in the bell and Activity.")
+                            .color(muted())
+                            .size(12.0),
+                    );
+                }
+                if let Some((ok, msg)) = &self.quiet_status {
+                    ui.add_space(4.0);
+                    status_text(ui, if *ok { good() } else { critical() }, msg);
                 }
             });
 

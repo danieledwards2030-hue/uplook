@@ -271,6 +271,23 @@ pub struct RuleMeta {
     pub mac_address: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    /// Temporary snooze expiry (epoch ms). When `> now_ms`, the rule does not hold or pause its device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<f64>,
+}
+
+impl RuleMeta {
+    pub fn is_snoozed_at(&self, now_ms: f64) -> bool {
+        self.snoozed_until_ms.is_some_and(|until| until > now_ms)
+    }
+
+    pub fn is_active_at(&self, now_ms: f64) -> bool {
+        self.enabled && !self.is_snoozed_at(now_ms)
+    }
+}
+
+fn rule_active_at(meta: &BTreeMap<String, RuleMeta>, rule_key: &str, now_ms: f64) -> bool {
+    meta.get(rule_key).is_none_or(|m| m.is_active_at(now_ms))
 }
 
 /// Per-dish rules, groups, ownership state, and last known router context.
@@ -718,17 +735,26 @@ pub fn note_manual_pause(
     })
 }
 
-/// Which enabled rules currently hold `client_key` paused.
+/// Which enabled (and non-snoozed) rules currently hold `client_key` paused.
 pub fn holding_rule_keys(
     rules: &[MeterRule],
     meta: &BTreeMap<String, RuleMeta>,
     client_key: &str,
 ) -> Vec<String> {
+    holding_rule_keys_at(rules, meta, client_key, crate::now_ms())
+}
+
+pub fn holding_rule_keys_at(
+    rules: &[MeterRule],
+    meta: &BTreeMap<String, RuleMeta>,
+    client_key: &str,
+    now_ms: f64,
+) -> Vec<String> {
     rules
         .iter()
         .filter(|r| r.client_key == client_key)
         .filter(|r| r.auto_pause)
-        .filter(|r| meta.get(&r.key()).is_none_or(|m| m.enabled))
+        .filter(|r| rule_active_at(meta, &r.key(), now_ms))
         .filter(|r| r.holds_device())
         .map(MeterRule::key)
         .collect()
@@ -910,6 +936,7 @@ pub fn upsert_device_rule(
                 client_id,
                 mac_address: mac_address.map(str::to_owned),
                 enabled,
+                snoozed_until_ms: None,
             },
         );
         if let Some(own) = dish.ownership.get_mut(client_key) {
@@ -1056,6 +1083,7 @@ pub fn upsert_group_rule(
                         .clone()
                         .or_else(|| prev.and_then(|m| m.mac_address.clone())),
                     enabled,
+                    snoozed_until_ms: None,
                 },
             );
             if let Some(own) = dish.ownership.get_mut(ck) {
@@ -1239,6 +1267,160 @@ pub fn set_rule_enabled(
             {
                 own.rule_keys.retain(|k| k != rule_key);
                 own.next_retry_ms = None;
+            }
+        }
+    })
+}
+
+/// Compute the next local 07:00 timestamp that is at least 60 minutes from `now_ms`.
+pub fn next_morning_7am_ms(now_ms: f64) -> f64 {
+    use chrono::{DateTime, Days, Local, NaiveTime};
+    let now_dt = DateTime::from_timestamp_millis(now_ms.round() as i64)
+        .map(|d| d.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+    let seven = NaiveTime::from_hms_opt(7, 0, 0).expect("valid time");
+    let min_ms = now_ms + 3_600_000.0;
+    for add_days in 0..=2u64 {
+        if let Some(day) = now_dt.date_naive().checked_add_days(Days::new(add_days)) {
+            let naive = day.and_time(seven);
+            if let Some(local) = naive
+                .and_local_timezone(Local)
+                .earliest()
+                .or_else(|| naive.and_local_timezone(Local).latest())
+            {
+                let ms = local.timestamp_millis() as f64;
+                if ms >= min_ms {
+                    return ms;
+                }
+            }
+        }
+    }
+    now_ms + 8.0 * 3_600_000.0
+}
+
+/// Temporarily snooze a rule until `until_ms`, returning any devices it exclusively owns that should be released.
+pub fn snooze_rule(
+    folder: &Path,
+    dish_id: &str,
+    rule_key: &str,
+    until_ms: f64,
+) -> Result<Vec<RulePausedDevice>, String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return Vec::new();
+        };
+        let meta = dish.meta.entry(rule_key.to_owned()).or_default();
+        meta.snoozed_until_ms = Some(until_ms);
+        let mut to_release = Vec::new();
+        if let Some(rule) = dish.rules.iter().find(|r| r.key() == rule_key) {
+            let ck = rule.client_key.clone();
+            let now = crate::now_ms();
+            let still_held = !holding_rule_keys_at(&dish.rules, &dish.meta, &ck, now).is_empty();
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.rule_keys.retain(|k| k != rule_key);
+                own.next_retry_ms = None;
+                if !still_held && own.is_owned_by_rules() {
+                    to_release.push(RulePausedDevice {
+                        dish_id: dish_id.to_owned(),
+                        router_id: dish.router_id.clone(),
+                        client_key: ck,
+                        client_id: own.client_id,
+                        label: own.label.clone(),
+                        mac_address: own.mac_address.clone(),
+                    });
+                }
+            }
+        }
+        to_release
+    })
+}
+
+/// End a rule's snooze immediately so it applies on the next tick.
+pub fn unsnooze_rule(folder: &Path, dish_id: &str, rule_key: &str) -> Result<(), String> {
+    let now = crate::now_ms();
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        if let Some(meta) = dish.meta.get_mut(rule_key) {
+            meta.snoozed_until_ms = None;
+        }
+        if let Some(ck) = dish
+            .rules
+            .iter()
+            .find(|r| r.key() == rule_key)
+            .map(|r| r.client_key.clone())
+            && let Some(own) = dish.ownership.get_mut(&ck)
+        {
+            own.next_retry_ms = Some(now);
+        }
+    })
+}
+
+/// Temporarily snooze every rule in a group until `until_ms`, returning any devices it exclusively owns to release.
+pub fn snooze_group(
+    folder: &Path,
+    dish_id: &str,
+    group_id: &str,
+    until_ms: f64,
+) -> Result<Vec<RulePausedDevice>, String> {
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return Vec::new();
+        };
+        let pairs: Vec<(String, String)> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+            .map(|r| (r.key(), r.client_key.clone()))
+            .collect();
+        for (rk, _) in &pairs {
+            dish.meta.entry(rk.clone()).or_default().snoozed_until_ms = Some(until_ms);
+        }
+        let now = crate::now_ms();
+        let mut to_release = Vec::new();
+        let mut seen = HashSet::new();
+        for (rk, ck) in pairs {
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.rule_keys.retain(|k| k != &rk);
+                own.next_retry_ms = None;
+                let still_held =
+                    !holding_rule_keys_at(&dish.rules, &dish.meta, &ck, now).is_empty();
+                if !still_held && own.is_owned_by_rules() && seen.insert(ck.clone()) {
+                    to_release.push(RulePausedDevice {
+                        dish_id: dish_id.to_owned(),
+                        router_id: dish.router_id.clone(),
+                        client_key: ck,
+                        client_id: own.client_id,
+                        label: own.label.clone(),
+                        mac_address: own.mac_address.clone(),
+                    });
+                }
+            }
+        }
+        to_release
+    })
+}
+
+/// End every rule's snooze in a group immediately.
+pub fn unsnooze_group(folder: &Path, dish_id: &str, group_id: &str) -> Result<(), String> {
+    let now = crate::now_ms();
+    update_rules(folder, |file| {
+        let Some(dish) = file.dishes.get_mut(dish_id) else {
+            return;
+        };
+        let pairs: Vec<(String, String)> = dish
+            .rules
+            .iter()
+            .filter(|r| r.group_id.as_deref() == Some(group_id))
+            .map(|r| (r.key(), r.client_key.clone()))
+            .collect();
+        for (rk, ck) in pairs {
+            if let Some(meta) = dish.meta.get_mut(&rk) {
+                meta.snoozed_until_ms = None;
+            }
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.next_retry_ms = Some(now);
             }
         }
     })
@@ -1460,9 +1642,16 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             now_ms,
         );
         for rule in &dish.rules {
-            let enabled = dish.meta.get(&rule.key()).is_none_or(|m| m.enabled);
-            if !enabled {
-                continue;
+            if let Some(meta) = dish.meta.get(&rule.key()) {
+                if !meta.enabled {
+                    continue;
+                }
+                if let Some(until) = meta.snoozed_until_ms {
+                    if now_ms >= until {
+                        return true;
+                    }
+                    continue;
+                }
             }
             if rule.schedule.is_some() && now_ms >= rule.window_end_ms.unwrap_or(0.0) {
                 return true;
@@ -1478,7 +1667,7 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
             }
         }
         for ck in dish.rules.iter().map(|r| r.client_key.as_str()) {
-            let holding = holding_rule_keys(&dish.rules, &dish.meta, ck);
+            let holding = holding_rule_keys_at(&dish.rules, &dish.meta, ck, now_ms);
             if holding.is_empty() {
                 continue;
             }
@@ -1508,7 +1697,7 @@ pub fn any_rule_due(folder: &Path, now_ms: f64) -> bool {
                 && (own.rule_paused || own.still_paused)
                 && own.client_id.is_some()
                 && own.next_retry_ms.is_none()
-                && holding_rule_keys(&dish.rules, &dish.meta, &own.client_key).is_empty()
+                && holding_rule_keys_at(&dish.rules, &dish.meta, &own.client_key, now_ms).is_empty()
             {
                 return true;
             }
@@ -1588,10 +1777,16 @@ pub fn evaluate_and_apply_dish(
             dish.last_clients = clients.to_vec();
         }
 
+        for meta in dish.meta.values_mut() {
+            if meta.snoozed_until_ms.is_some_and(|until| now_ms >= until) {
+                meta.snoozed_until_ms = None;
+            }
+        }
+
         let enabled_keys: HashSet<String> = dish
             .rules
             .iter()
-            .filter(|r| dish.meta.get(&r.key()).is_none_or(|m| m.enabled))
+            .filter(|r| rule_active_at(&dish.meta, &r.key(), now_ms))
             .map(MeterRule::key)
             .collect();
 

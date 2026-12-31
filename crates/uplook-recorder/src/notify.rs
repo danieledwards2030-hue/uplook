@@ -116,21 +116,86 @@ pub fn prefs_path() -> Option<PathBuf> {
     crate::folder().ok().map(|f| f.join(PREFS_FILE))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub start_minute: u16,
+    pub end_minute: u16,
+    #[serde(default = "default_true")]
+    pub allow_critical: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minute: 23 * 60,
+            end_minute: 7 * 60,
+            allow_critical: true,
+        }
+    }
+}
+
+fn load_prefs_value() -> Value {
+    let Some(path) = prefs_path() else {
+        return json!({});
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
 pub fn load_pref() -> Option<bool> {
-    let path = prefs_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let parsed: Value = serde_json::from_str(&content).ok()?;
-    parsed["systemNotifications"].as_bool()
+    let v = load_prefs_value();
+    v["systemNotifications"].as_bool()
 }
 
 pub fn save_pref(enabled: bool) {
     let Ok(folder) = crate::folder() else {
         return;
     };
-    let payload = json!({ "systemNotifications": enabled });
+    let mut payload = load_prefs_value();
+    payload["systemNotifications"] = json!(enabled);
     let _ = uplook_cloud::write_private_json(&folder, PREFS_FILE, &payload);
     if enabled {
         request_auth_via_recorder(&folder);
+    }
+}
+
+pub fn load_quiet_hours() -> QuietHours {
+    let v = load_prefs_value();
+    serde_json::from_value(v["quietHours"].clone()).unwrap_or_default()
+}
+
+pub fn save_quiet_hours(qh: &QuietHours) -> Result<(), String> {
+    let folder = crate::folder()?;
+    let mut payload = load_prefs_value();
+    payload["quietHours"] = serde_json::to_value(qh).map_err(|e| e.to_string())?;
+    uplook_cloud::write_private_json(&folder, PREFS_FILE, &payload).map_err(|e| e.to_string())
+}
+
+/// True when `now_ms` (in local time) falls inside `qh`. Overnight windows (`start > end`) are supported.
+pub fn in_quiet_hours(qh: &QuietHours, now_ms: f64) -> bool {
+    if !qh.enabled || qh.start_minute == qh.end_minute {
+        return false;
+    }
+    use chrono::Timelike;
+    let Some(utc) = chrono::DateTime::from_timestamp_millis(now_ms.round() as i64) else {
+        return false;
+    };
+    let local = utc.with_timezone(&chrono::Local);
+    let minute = (local.hour() * 60 + local.minute()) as u16;
+    if qh.start_minute < qh.end_minute {
+        minute >= qh.start_minute && minute < qh.end_minute
+    } else {
+        minute >= qh.start_minute || minute < qh.end_minute
     }
 }
 
@@ -468,6 +533,17 @@ fn wanted() -> bool {
     load_pref() == Some(true) && detect_support().0
 }
 
+fn should_send_os(is_critical: bool, now_ms: f64) -> bool {
+    if !wanted() {
+        return false;
+    }
+    let qh = load_quiet_hours();
+    if in_quiet_hours(&qh, now_ms) {
+        return is_critical && qh.allow_critical;
+    }
+    true
+}
+
 pub fn format_readable_seconds(seconds: f64) -> String {
     let whole = seconds.max(0.0).round() as u64;
     if whole == 0 {
@@ -530,7 +606,7 @@ pub fn outage(store: &Store, dish: &str, event: &OutageEvent, live: bool, now_ms
     let cause = canonical_cause(&event.cause);
     let key = format!("{prefix}{}:{cause}", event.start_ms as i64);
     // Noted whatever the preference, so that turning it on brings no old news.
-    if store.claim_notice(&key, now_ms).unwrap_or(false) && live && wanted() {
+    if store.claim_notice(&key, now_ms).unwrap_or(false) && live && should_send_os(true, now_ms) {
         send_os_notification("Starlink outage".into(), describe_outage(event));
     }
     let _ = store.forget_notices(&prefix, now_ms - KEEP_OUTAGES_MS);
@@ -560,7 +636,7 @@ pub fn sleep_wake_overdue(
     let first_unreach = store.claim_notice(&unreach_key, now_ms).unwrap_or(false);
     if first_wake && first_unreach {
         let _ = store.claim_notice(&pending_key, now_ms);
-        if wanted() {
+        if should_send_os(true, now_ms) {
             let stale_note = if is_stale {
                 " (Saved sleep schedule may be out of date.)"
             } else {
@@ -591,7 +667,7 @@ pub fn dish_back_after_sleep(store: &Store, dish: &str) -> bool {
     }
     let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
     let _ = store.release_notice(&unreach_key);
-    if wanted() {
+    if should_send_os(true, crate::now_ms()) {
         send_os_notification(
             "Dish is back".into(),
             "Your dish is answering again after its missed wake time.".into(),
@@ -612,12 +688,13 @@ pub fn alert(store: &Store, dish: &str, transition: &AlertTransition, live: bool
         return;
     };
     let spec = &transition.spec.spec;
+    let is_critical = spec.severity == uplook_core::telemetry::Severity::Critical;
     let key = alert_prefix(dish, transition.source) + &spec.key;
     let first = match transition.kind {
         TransitionKind::Fired => store.claim_notice(&key, now_ms),
         TransitionKind::Cleared => store.release_notice(&key),
     };
-    if first.unwrap_or(false) && live && wanted() {
+    if first.unwrap_or(false) && live && should_send_os(is_critical, now_ms) {
         send_os_notification(notice.title, notice.body);
     }
 }
@@ -640,14 +717,14 @@ pub fn rule_notice(title: &str, body: &str) {
     if is_non_recorder_app_store() {
         return;
     }
-    if wanted() {
+    if should_send_os(false, crate::now_ms()) {
         send_os_notification(title.to_owned(), body.to_owned());
     }
 }
 
 /// Sends a one-shot device join/leave notification when notifications are enabled.
 pub fn device_notice(title: &str, body: &str) {
-    if wanted() {
+    if should_send_os(false, crate::now_ms()) {
         send_os_notification(title.to_owned(), body.to_owned());
     }
 }

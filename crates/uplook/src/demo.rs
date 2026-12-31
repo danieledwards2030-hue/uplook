@@ -581,6 +581,7 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             client_id: Some(103),
             mac_address: Some("D0:81:7A:30:00:03".into()),
             enabled: true,
+            snoozed_until_ms: None,
         },
     );
     meta.insert(
@@ -590,6 +591,7 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             client_id: Some(104),
             mac_address: Some("00:1A:7D:40:00:04".into()),
             enabled: true,
+            snoozed_until_ms: None,
         },
     );
     meta.insert(
@@ -599,6 +601,7 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             client_id: Some(102),
             mac_address: Some("B8:27:EB:20:00:02".into()),
             enabled: true,
+            snoozed_until_ms: None,
         },
     );
     meta.insert(
@@ -608,6 +611,7 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             client_id: Some(106),
             mac_address: Some("3C:22:FB:60:00:06".into()),
             enabled: true,
+            snoozed_until_ms: None,
         },
     );
 

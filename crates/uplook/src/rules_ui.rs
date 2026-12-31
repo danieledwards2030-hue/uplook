@@ -23,10 +23,11 @@ use uplook_core::schedule::{Schedule, ScheduleMode, ScheduleWindow};
 use uplook_recorder::rules::{
     DishRules, PAUSE_STOPPED_MESSAGE, RULES_FILE, ReleaseBatchResult, RulePausedDevice, RulesFile,
     confirm_router_empty_ok, countdown_explanation, decline_router_empty_ok, delete_group,
-    delete_rule, format_next_apply, format_schedule_summary, paused_by_rules, read_rules,
-    recheck_router_settings, restart_group, restart_rule, retry_rule_pause, set_group_enabled,
-    set_rule_enabled, set_unreadable_rules_aside, upsert_device_rule, upsert_group_rule,
-    would_pause_immediately,
+    delete_rule, format_local_day_time, format_next_apply, format_schedule_summary,
+    next_morning_7am_ms, paused_by_rules, read_rules, recheck_router_settings, restart_group,
+    restart_rule, retry_rule_pause, set_group_enabled, set_rule_enabled,
+    set_unreadable_rules_aside, snooze_group, snooze_rule, unsnooze_group, unsnooze_rule,
+    upsert_device_rule, upsert_group_rule, would_pause_immediately,
 };
 use uplook_recorder::{FileCache, autostart};
 
@@ -898,6 +899,16 @@ impl RulesPanel {
                             .is_some_and(|o| o.rule_paused || o.still_paused)
                     })
                     .count();
+                let group_snooze_until = group_rules
+                    .iter()
+                    .filter_map(|r| {
+                        dish_rules
+                            .meta
+                            .get(&r.key())
+                            .and_then(|m| m.snoozed_until_ms)
+                            .filter(|u| *u > now_ms)
+                    })
+                    .max_by(f64::total_cmp);
                 card(ui, &format!("Group: {}", group.name), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mode_lbl = match group.mode {
@@ -906,6 +917,14 @@ impl RulesPanel {
                         };
                         let (hdr_color, hdr_text) = if !group_enabled {
                             (muted(), format!("Off · {mode_lbl}"))
+                        } else if let Some(until) = group_snooze_until {
+                            (
+                                amber(),
+                                format!(
+                                    "Snoozed until {} · {mode_lbl}",
+                                    format_local_day_time(until as i64, now_ms)
+                                ),
+                            )
                         } else if paused_count > 0 {
                             (
                                 amber(),
@@ -924,6 +943,45 @@ impl RulesPanel {
                         if text_button(ui, "Edit").clicked() {
                             self.form = Some(RuleForm::from_existing_group(group, &dish_rules));
                             self.form_error = None;
+                        }
+                        if group_enabled {
+                            if group_snooze_until.is_some() {
+                                if text_button(ui, "Resume now").clicked() {
+                                    let _ = unsnooze_group(dir, dish, &group.group_id);
+                                    self.banner =
+                                        Some((false, format!("Resumed group {}.", group.name)));
+                                }
+                            } else {
+                                let mut snooze_until = None;
+                                if text_button(ui, "Allow 1h").clicked() {
+                                    snooze_until = Some(now_ms + 3_600_000.0);
+                                }
+                                if text_button(ui, "Until 7 AM").clicked() {
+                                    snooze_until = Some(next_morning_7am_ms(now_ms));
+                                }
+                                if let Some(until) = snooze_until
+                                    && let Ok(to_release) =
+                                        snooze_group(dir, dish, &group.group_id, until)
+                                {
+                                    if !to_release.is_empty()
+                                        && let Some(feed) = account
+                                    {
+                                        let (tx, rx) = channel();
+                                        self.manual_unpause_rx = Some(rx);
+                                        self.manual_unpause_label =
+                                            Some(format!("group {}", group.name));
+                                        feed.release_rule_devices(dir.clone(), to_release, tx);
+                                    }
+                                    self.banner = Some((
+                                        false,
+                                        format!(
+                                            "Snoozed group {} until {}.",
+                                            group.name,
+                                            format_local_day_time(until as i64, now_ms)
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                         // Item 4: Restart button for group countdowns.
                         if group.countdown_ms.is_some()
@@ -1097,9 +1155,23 @@ impl RulesPanel {
                     .iter()
                     .any(|c| network::key(c) == rule.client_key);
 
+                let snooze_until = meta
+                    .and_then(|m| m.snoozed_until_ms)
+                    .filter(|u| *u > now_ms);
                 card(ui, label, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        let (status_color, status_label) = status_for(rule, enabled, is_online);
+                        let (status_color, status_label) =
+                            if let (true, Some(until)) = (enabled, snooze_until) {
+                                (
+                                    amber(),
+                                    format!(
+                                        "Snoozed until {}",
+                                        format_local_day_time(until as i64, now_ms)
+                                    ),
+                                )
+                            } else {
+                                status_for(rule, enabled, is_online)
+                            };
                         ui.label(
                             RichText::new(status_label)
                                 .color(status_color)
@@ -1117,6 +1189,42 @@ impl RulesPanel {
                                 enabled,
                             ));
                             self.form_error = None;
+                        }
+                        if enabled {
+                            if snooze_until.is_some() {
+                                if text_button(ui, "Resume now").clicked() {
+                                    let _ = unsnooze_rule(dir, dish, &rk);
+                                    self.banner =
+                                        Some((false, format!("Resumed rule for {label}.")));
+                                }
+                            } else {
+                                let mut picked_until = None;
+                                if text_button(ui, "Allow 1h").clicked() {
+                                    picked_until = Some(now_ms + 3_600_000.0);
+                                }
+                                if text_button(ui, "Until 7 AM").clicked() {
+                                    picked_until = Some(next_morning_7am_ms(now_ms));
+                                }
+                                if let Some(until) = picked_until
+                                    && let Ok(to_release) = snooze_rule(dir, dish, &rk, until)
+                                {
+                                    if !to_release.is_empty()
+                                        && let Some(feed) = account
+                                    {
+                                        let (tx, rx) = channel();
+                                        self.manual_unpause_rx = Some(rx);
+                                        self.manual_unpause_label = Some(label.to_owned());
+                                        feed.release_rule_devices(dir.clone(), to_release, tx);
+                                    }
+                                    self.banner = Some((
+                                        false,
+                                        format!(
+                                            "Snoozed rule for {label} until {}.",
+                                            format_local_day_time(until as i64, now_ms)
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                         if rule.countdown_ms.is_some()
                             && enabled
@@ -1243,6 +1351,58 @@ impl RulesPanel {
                 "New rule"
             };
             card(ui, title, |ui| {
+                if !form.editing_existing_rule && form.editing_group_id.is_none() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Quick presets:").color(muted()).size(12.0));
+                        if text_button(ui, "Bedtime (22:00–07:00)").clicked() {
+                            form.auto_pause = true;
+                            form.data_enabled = false;
+                            form.countdown_enabled = false;
+                            form.schedule_enabled = true;
+                            form.schedule_mode = ScheduleMode::Block;
+                            form.schedule_days = [true; 7];
+                            form.start_time = "22:00".into();
+                            form.end_time = "07:00".into();
+                        }
+                        if text_button(ui, "School nights (21:30–06:30)").clicked() {
+                            form.auto_pause = true;
+                            form.data_enabled = false;
+                            form.countdown_enabled = false;
+                            form.schedule_enabled = true;
+                            form.schedule_mode = ScheduleMode::Block;
+                            form.schedule_days = [true, true, true, true, true, false, false];
+                            form.start_time = "21:30".into();
+                            form.end_time = "06:30".into();
+                        }
+                        if text_button(ui, "2-hour timer").clicked() {
+                            form.auto_pause = true;
+                            form.data_enabled = false;
+                            form.schedule_enabled = false;
+                            form.countdown_enabled = true;
+                            form.countdown_hours = 2;
+                            form.countdown_minutes = 0;
+                        }
+                        if text_button(ui, "Daily 5 GB").clicked() {
+                            form.auto_pause = true;
+                            form.countdown_enabled = false;
+                            form.schedule_enabled = false;
+                            form.data_enabled = true;
+                            form.data_gb = "5".into();
+                            form.cycle = CycleChoice::Daily;
+                        }
+                        if text_button(ui, "Weekend 20 GB").clicked() {
+                            form.auto_pause = true;
+                            form.countdown_enabled = false;
+                            form.schedule_enabled = false;
+                            form.data_enabled = true;
+                            form.data_gb = "20".into();
+                            form.cycle = CycleChoice::Weekly;
+                            form.weekly_weekday = 6;
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 if form.is_group {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Group name");
