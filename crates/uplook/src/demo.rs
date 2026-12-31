@@ -786,5 +786,207 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
                 .collect();
             let _ = store.add_client_speeds(DEMO_DISH_ID, at_ms, &rows);
         }
+
+        // Seed energy & battery preferences for Activity cost estimates and Dish runtime.
+        let mut energy_prefs = uplook_recorder::energy_prefs::EnergyPrefsFile::default();
+        energy_prefs.dishes.insert(
+            DEMO_DISH_ID.to_owned(),
+            uplook_recorder::energy_prefs::DishEnergyPrefs {
+                rate_per_kwh: Some(0.16),
+                currency: Some("$".into()),
+                battery_wh: Some(1024.0),
+            },
+        );
+        let _ = fs::write(
+            folder.join("energy-prefs.json"),
+            serde_json::to_vec_pretty(&energy_prefs).unwrap_or_default(),
+        );
+
+        // Seed firmware timeline (dish updated 4 days ago so before/after comparison + chart markers show).
+        let day_ms = 86_400_000.0;
+        let _ = store.add_firmware_entry(
+            DEMO_DISH_ID,
+            "dish",
+            "2026.12.01.mr80123",
+            (now_ms - 9.0 * day_ms) as i64,
+            (now_ms - 4.0 * day_ms) as i64,
+        );
+        let _ = store.add_firmware_entry(
+            DEMO_DISH_ID,
+            "dish",
+            "2026.12.18.mr80456",
+            (now_ms - 4.0 * day_ms) as i64,
+            now_ms as i64,
+        );
+        let _ = store.add_firmware_entry(
+            DEMO_DISH_ID,
+            "router",
+            "2026.12.10.mr99012",
+            (now_ms - 8.0 * day_ms) as i64,
+            now_ms as i64,
+        );
+
+        // Seed 10 days of hourly-spaced 60s minute buckets (lightweight, realistic Activity + before/after + health report).
+        let now_sec = (now_ms / 1000.0) as i64;
+        let hour_sec = 3600_i64;
+        let mut before_bins = [0.0_f64; uplook_core::latency_buckets::BIN_COUNT];
+        before_bins[2] = 60.0; // 20-30 ms
+        before_bins[3] = 20.0; // 30-40 ms
+        before_bins[4] = 5.0; // 40-50 ms
+        let lat_before = serde_json::to_string(&uplook_core::latency_buckets::LatencyTotals {
+            samples: 85.0,
+            dish: uplook_core::latency_buckets::LatencyStats {
+                count: 85.0,
+                sum_ms: 85.0 * 32.0,
+                sum_sq_ms: 85.0 * 32.0 * 32.0,
+                min_ms: Some(21.0),
+                max_ms: Some(49.0),
+                bins: before_bins,
+            },
+            ..Default::default()
+        })
+        .unwrap_or_default();
+        let mut after_bins = [0.0_f64; uplook_core::latency_buckets::BIN_COUNT];
+        after_bins[2] = 65.0; // 20-30 ms
+        after_bins[3] = 18.0; // 30-40 ms
+        after_bins[4] = 2.0; // 40-50 ms
+        let lat_after = serde_json::to_string(&uplook_core::latency_buckets::LatencyTotals {
+            samples: 85.0,
+            dish: uplook_core::latency_buckets::LatencyStats {
+                count: 85.0,
+                sum_ms: 85.0 * 26.0,
+                sum_sq_ms: 85.0 * 26.0 * 26.0,
+                min_ms: Some(18.0),
+                max_ms: Some(42.0),
+                bins: after_bins,
+            },
+            ..Default::default()
+        })
+        .unwrap_or_default();
+        for h_back in (0..240_i64).rev() {
+            let min_sec = ((now_sec - h_back * hour_sec) / 60) * 60;
+            let after_update = h_back < 96;
+            let wave = ((h_back as f64) * 0.35).sin();
+            let watt_s = (if after_update { 46.0 } else { 51.0 } + wave * 4.0) * 3600.0;
+            let down_bits = (1.1 + 0.55 * (wave + 1.0)) * 8.0e9 / 24.0;
+            let up_bits = (0.18 + 0.08 * (wave + 1.0)) * 8.0e9 / 24.0;
+            let lat_json = if after_update {
+                &lat_after
+            } else {
+                &lat_before
+            };
+            let _ = store.add_history_minute(
+                DEMO_DISH_ID,
+                min_sec,
+                watt_s,
+                3600.0,
+                Some(down_bits),
+                Some(up_bits),
+                lat_json,
+            );
+        }
+
+        // Seed sample outage and sleep events.
+        let sample_events = [
+            OutageEvent {
+                cause: "OBSTRUCTED".into(),
+                start_ms: now_ms - 6.2 * day_ms,
+                duration_ms: 42_000.0,
+                severity: Severity::Warning,
+                band_switch: None,
+            },
+            OutageEvent {
+                cause: "NO_SATS".into(),
+                start_ms: now_ms - 5.1 * day_ms,
+                duration_ms: 19_000.0,
+                severity: Severity::Warning,
+                band_switch: None,
+            },
+            OutageEvent {
+                cause: "SLEEPING".into(),
+                start_ms: now_ms - 2.3 * day_ms,
+                duration_ms: 6.0 * 3_600_000.0,
+                severity: Severity::Advisory,
+                band_switch: None,
+            },
+            OutageEvent {
+                cause: "OBSTRUCTED".into(),
+                start_ms: now_ms - 1.4 * day_ms,
+                duration_ms: 18_000.0,
+                severity: Severity::Advisory,
+                band_switch: None,
+            },
+        ];
+        for ev in &sample_events {
+            let _ = store.add_history_event(DEMO_DISH_ID, ev);
+        }
+
+        // Seed sample speed tests before and after the firmware update.
+        for (days_ago, down, up) in [
+            (7.5, 178.0, 19.5),
+            (5.2, 186.0, 20.8),
+            (3.1, 214.0, 24.1),
+            (1.2, 226.5, 25.4),
+        ] {
+            let _ = store.add_speed_test(
+                DEMO_DISH_ID,
+                &uplook_recorder::SpeedTestResult {
+                    at_ms: now_ms - days_ago * day_ms,
+                    down_mbps: Some(down),
+                    up_mbps: Some(up),
+                },
+            );
+        }
+
+        // Seed 14 days of per-device daily usage for demo devices.
+        let today = chrono::Local::now().date_naive();
+        let cutoff_day = (today - chrono::Days::new(35))
+            .format("%Y-%m-%d")
+            .to_string();
+        for back in (0..14_u64).rev() {
+            let day = (today - chrono::Days::new(back))
+                .format("%Y-%m-%d")
+                .to_string();
+            let f = 0.75 + ((back as f64) * 0.6).sin().abs() * 0.8;
+            let deltas = vec![
+                (key_for(101), 4.2e9 * f, 0.9e9 * f),
+                (key_for(102), 11.8e9 * f, 0.6e9 * f),
+                (key_for(103), 3.6e9 * f, 0.5e9 * f),
+                (key_for(104), 5.4e9 * f, 0.4e9 * f),
+                (key_for(106), 1.9e9 * f, 0.3e9 * f),
+            ];
+            let _ = store.add_client_daily_deltas(DEMO_DISH_ID, &day, &cutoff_day, &deltas);
+        }
+
+        // Seed sample rule log entries for the demo Game Console.
+        let console_ck = key_for(104);
+        let _ = store.add_rule_log(
+            DEMO_DISH_ID,
+            &console_ck,
+            now_ms - 1_800_000.0,
+            "paused",
+            "Daily group limit reached (15 GB)",
+        );
+        let _ = store.add_rule_log(
+            DEMO_DISH_ID,
+            &console_ck,
+            now_ms - 21.0 * 3_600_000.0,
+            "released",
+            "Unpaused after daily reset",
+        );
+        let _ = store.add_rule_log(
+            DEMO_DISH_ID,
+            &console_ck,
+            now_ms - 26.0 * 3_600_000.0,
+            "resumed",
+            "Rule resumed by you",
+        );
+        let _ = store.add_rule_log(
+            DEMO_DISH_ID,
+            &console_ck,
+            now_ms - 27.0 * 3_600_000.0,
+            "snoozed",
+            "Snoozed for 1 hour",
+        );
     }
 }

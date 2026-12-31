@@ -109,6 +109,8 @@ pub struct Network {
     device_extra_cache: Option<DeviceExtraCache>,
     device_extra_rx: Option<Receiver<DeviceExtraCache>>,
     device_extra_loading: Option<(String, String, usize)>,
+    pub device_filter: String,
+    pub focus_device_filter: bool,
 }
 
 struct SpeedHistoryCache {
@@ -183,6 +185,8 @@ impl Default for Network {
             device_extra_cache: None,
             device_extra_rx: None,
             device_extra_loading: None,
+            device_filter: String::new(),
+            focus_device_filter: false,
         }
     }
 }
@@ -298,6 +302,29 @@ impl Network {
     /// True once after the user clicked a link to Settings.
     pub fn take_open_settings(&mut self) -> bool {
         std::mem::take(&mut self.open_settings)
+    }
+
+    pub fn focus_filter(&mut self) {
+        self.show_rules = false;
+        self.opened = None;
+        self.focus_device_filter = true;
+    }
+
+    pub fn is_on_device_list(&self) -> bool {
+        !self.show_rules && self.opened.is_none()
+    }
+
+    /// Close device detail or Rules view if open. Returns true if something closed.
+    pub fn close_inner_view(&mut self) -> bool {
+        if self.opened.is_some() {
+            self.opened = None;
+            true
+        } else if self.show_rules {
+            self.show_rules = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn use_temp_prefs_folder(&mut self, folder: Option<PathBuf>) {
@@ -980,22 +1007,99 @@ impl Network {
                         }
                         return;
                     }
-                    self.list(
-                        ui,
-                        router,
-                        devices,
-                        &dish_prefs.joined,
-                        &host_keys,
-                        host_unknown,
-                        chosen_host,
-                        can_write,
-                        &dish_notify.new_client_ids,
-                        &mut pending_pause_modal,
-                        &mut pending_unpause,
-                        &mut pending_set_host,
-                        &mut pending_ack_new,
-                        &mut pending_open_rename,
-                    );
+                    let total_devices = devices.len();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.device_filter)
+                                .desired_width((ui.available_width() - 80.0).clamp(160.0, 320.0))
+                                .hint_text("Filter by name, IP, vendor, or status…"),
+                        );
+                        if self.focus_device_filter {
+                            resp.request_focus();
+                            self.focus_device_filter = false;
+                        }
+                        if !self.device_filter.is_empty() && outlined_button(ui, "Clear").clicked()
+                        {
+                            self.device_filter.clear();
+                        }
+                    });
+                    let q = self.device_filter.trim().to_lowercase();
+                    let filtered_devices: Vec<&Value> = if q.is_empty() {
+                        devices
+                    } else {
+                        let dnames = disambiguated_names(&devices);
+                        devices
+                            .into_iter()
+                            .filter(|c| {
+                                let ck = key(c);
+                                let disp = dnames
+                                    .get(&ck)
+                                    .map(String::as_str)
+                                    .unwrap_or_else(|| name(c));
+                                let raw = name(c);
+                                let desc = about(c);
+                                let ip = c["ipAddress"].as_str().unwrap_or("");
+                                let mac = c["macAddress"].as_str().unwrap_or("");
+                                let link = if c["iface"] == "ETH" {
+                                    "ethernet wired eth"
+                                } else {
+                                    "wifi wireless"
+                                };
+                                let paused_s = if c["blocked"] == true { "paused" } else { "" };
+                                let is_new = !host_keys.contains(&ck)
+                                    && c["clientId"]
+                                        .as_u64()
+                                        .is_some_and(|id| dish_notify.new_client_ids.contains(&id));
+                                let new_s = if is_new { "new" } else { "" };
+                                disp.to_lowercase().contains(&q)
+                                    || raw.to_lowercase().contains(&q)
+                                    || desc.to_lowercase().contains(&q)
+                                    || ip.to_lowercase().contains(&q)
+                                    || mac.to_lowercase().contains(&q)
+                                    || link.contains(&q)
+                                    || paused_s.contains(&q)
+                                    || new_s.contains(&q)
+                            })
+                            .collect()
+                    };
+                    if !q.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if filtered_devices.is_empty() {
+                                format!(
+                                    "No devices match \"{}\".",
+                                    self.device_filter.trim()
+                                )
+                            } else {
+                                format!(
+                                    "Showing {} of {total_devices} devices",
+                                    filtered_devices.len()
+                                )
+                            })
+                            .color(muted())
+                            .size(11.5),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    if !filtered_devices.is_empty() {
+                        self.list(
+                            ui,
+                            router,
+                            filtered_devices,
+                            &dish_prefs.joined,
+                            &host_keys,
+                            host_unknown,
+                            chosen_host,
+                            can_write,
+                            &dish_notify.new_client_ids,
+                            &mut pending_pause_modal,
+                            &mut pending_unpause,
+                            &mut pending_set_host,
+                            &mut pending_ack_new,
+                            &mut pending_open_rename,
+                        );
+                    }
                 },
             );
             ui.add_space(12.0);

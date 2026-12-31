@@ -274,6 +274,68 @@ impl App {
         self.subview = Some((view, return_to));
     }
 
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.needs_setup {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let (go_1, go_2, go_3, go_4, go_5, close_sub, next_dish, jump_filter, slash) = ctx
+            .input_mut(|i| {
+                let cmd = Modifiers::COMMAND;
+                (
+                    i.consume_key(cmd, Key::Num1),
+                    i.consume_key(cmd, Key::Num2),
+                    i.consume_key(cmd, Key::Num3),
+                    i.consume_key(cmd, Key::Num4),
+                    i.consume_key(cmd, Key::Num5),
+                    i.consume_key(cmd, Key::OpenBracket),
+                    i.consume_key(cmd, Key::CloseBracket),
+                    i.consume_key(cmd, Key::K),
+                    i.consume_key(Modifiers::NONE, Key::Slash),
+                )
+            });
+
+        if go_1 {
+            self.show_page(Page::Home);
+        } else if go_2 {
+            self.show_page(Page::Activity);
+        } else if go_3 {
+            self.show_page(Page::Network);
+        } else if go_4 {
+            self.show_page(Page::Settings);
+        } else if go_5 && (self.account.is_some() || self.demo.is_some()) {
+            self.open_subview(Subview::Dish, self.page);
+        } else if close_sub {
+            if let Some((_, ret)) = self.subview.take() {
+                self.page = ret;
+            } else if self.page == Page::Network {
+                self.network.close_inner_view();
+            }
+        } else if next_dish && let Some(account) = &self.account {
+            let next_id = {
+                let ov = account.overview();
+                if ov.dish_ids.len() >= 2 {
+                    let next = (ov.chosen + 1) % ov.dish_ids.len();
+                    ov.dish_ids.get(next).cloned()
+                } else {
+                    None
+                }
+            };
+            if next_id.is_some() {
+                account.load(next_id);
+            }
+        } else if jump_filter {
+            self.show_page(Page::Network);
+            self.network.focus_filter();
+        } else if slash
+            && self.subview.is_none()
+            && self.page == Page::Network
+            && self.network.is_on_device_list()
+        {
+            self.network.focus_filter();
+        }
+    }
+
     fn account_shown(&self) -> Option<&AccountFeed> {
         self.account
             .as_ref()
@@ -1597,6 +1659,7 @@ impl eframe::App for App {
             }
             return;
         }
+        self.handle_shortcuts(ui.ctx());
         let mut shown = if self.login_expired {
             // Never fall back to sample data after a login expires.
             self.expired
@@ -1914,12 +1977,17 @@ impl eframe::App for App {
                                     .as_ref()
                                     .map(|d| d.dish_id.clone())
                                     .or_else(|| self.account.as_ref().and_then(AccountFeed::dish));
+                                let dish_name =
+                                    self.demo.as_ref().map(|d| d.dish_name.clone()).or_else(|| {
+                                        self.account.as_ref().map(Self::current_dish_name)
+                                    });
                                 let demo_folder = self.demo.as_ref().map(|d| d.folder.as_path());
                                 let last_read_ms = self.expired.as_ref().and_then(|e| e.loaded_ms);
                                 self.activity.show(
                                     ui,
                                     &shown,
                                     dish.as_deref(),
+                                    dish_name.as_deref(),
                                     self.account.is_some() || self.demo.is_some(),
                                     self.login_expired,
                                     last_read_ms,

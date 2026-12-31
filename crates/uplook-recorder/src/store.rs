@@ -857,6 +857,64 @@ impl Store {
         Ok(())
     }
 
+    /// Insert a single aggregated minute bucket (used to populate demo history).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_history_minute(
+        &self,
+        dish: &str,
+        minute_sec: i64,
+        watt_seconds: f64,
+        samples: f64,
+        downlink_bits: Option<f64>,
+        uplink_bits: Option<f64>,
+        latency_json: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO minute VALUES (?,?,?,?,?,?,?)",
+            params![
+                dish,
+                minute_sec,
+                watt_seconds,
+                samples,
+                downlink_bits,
+                uplink_bits,
+                latency_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a single outage/sleep event (used to populate demo history).
+    pub fn add_history_event(&self, dish: &str, event: &OutageEvent) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO event VALUES (?,?,?,?,?)",
+            params![
+                dish,
+                event.start_ms as i64,
+                canonical_cause(&event.cause),
+                event.duration_ms,
+                serde_json::to_string(event).unwrap_or_default()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a firmware timeline span at explicit timestamps (used to populate demo history).
+    pub fn add_firmware_entry(
+        &self,
+        dish: &str,
+        kind: &str,
+        version: &str,
+        at_ms: i64,
+        seen_ms: i64,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO firmware VALUES (?,?,?,?,?)",
+            params![dish, kind, at_ms, seen_ms, version],
+        )?;
+        Ok(())
+    }
+
     /// Recorded firmware spans for a dish and its router, oldest first.
     pub fn firmware_history(&self, dish: &str) -> Result<Vec<FirmwareEntry>> {
         let mut find = match self.0.prepare_cached(

@@ -15,6 +15,10 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Energy in kWh by day, week and month, with honest gaps | Done |
 | Folding minutes older than a year into months, to save space | Done (`month` table compacted during recording; shown under Activity → Monthly, this year) |
 | Exporting history (CSV and JSON) | Done (Settings → Export history: daily summary + archived months, outages, speed tests, or full JSON; Copy or Save with RFC-4180 formula-safe CSV; never exports login, IPs, MACs, or location) |
+| Redacted monthly health report | Done (Activity and Settings → Export history: `Last 30 days` or any recorded month; uptime, outage breakdown excluding scheduled sleep, latency, speed tests, data, energy/cost, and firmware changes; strict redaction omitting IDs, IPs, MACs, location, WiFi names, and device names; preview modal with Copy & Save) |
+| Energy cost & off-grid battery estimator | Done (per-dish electricity rate, currency, and battery Wh in `energy-prefs.json`; cost estimates on Activity energy totals/tooltips/months and estimated runtime on the Dish page) |
+| Firmware change timeline & before/after impact | Done (dish and router versions logged in `firmware` table from existing status reads; vertical markers on Activity charts and 7-day before/after comparison on the Dish page) |
+| Keyboard shortcuts & quick device filter | Done (`Cmd/Ctrl+1–5`, `Cmd/Ctrl+[`, `Cmd/Ctrl+]`, `Cmd/Ctrl+K`, `/` on Network list, collapsible shortcut reference in Settings → About; search bar filtering devices by name, vendor, IP, MAC, link, and status) |
 | Bringing in history from the original Dishylink | To do |
 | Obstruction map as a sky dome | Done; read once per dish, colours to refine |
 | Obstruction time-lapse from hourly snapshots, a week back | Done |
@@ -27,7 +31,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Events and outages, with what each one means | Done, a year back |
 | Dish panel: firmware, GPS, subsystems, links | Done (with approximate Location card hidden until clicked: manual entry → `H3CellId` → registered address, labeled approximate, Open in Apple Maps, zero map tiles) |
 | Dish alerts, graded by severity | Done |
-| Alert bell and system notifications | Done on macOS, Linux, and Windows (native WinRT toasts on Windows), each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts. With the window closed, dish alerts are checked hourly; router alerts only while Network is open. |
+| Alert bell and system notifications | Done on macOS, Linux, and Windows (native WinRT toasts on Windows), each told once by the app or the recorder: outages of ten seconds or more, a dish that stops answering (never cleared just by going quiet past an hour; only a real reply clears it), dish alerts, plus local quiet hours in `alerts-prefs.json` with optional critical alert override (still logs in bell and Activity). With the window closed, dish alerts are checked hourly; router alerts only while Network is open. |
 | Speed test on demand | Done (pre-start check, id/sample staleness guard, 3 poll retries) |
 | Light, dark and system themes | Done (Material 3 Dark, Light, and System in Settings → Appearance, saved in `theme.json`; 3D sky dome and satellite globe keep dark space backdrops) |
 
@@ -38,6 +42,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Plan, billing cycles, daily data use, allowance and overage | Done |
 | Amounts charged and invoices | No known source, in the original either |
 | Remembering the sign-in, encrypted | Done; expired login preserves last real readings (or `—`) without falling back to sample data |
+| Local backup & restore | Done (Settings → Backup & restore: strict allowlist of settings JSON files plus optional `history.db` snapshot via `VACUUM INTO`; validates JSON and SQLite integrity with trusted schemas disabled before atomic install; refuses while recording is active; never copies or restores the Starlink login, lock files, or satellite cache) |
 
 ## Network
 
@@ -45,12 +50,13 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | :-- | :-- |
 | Devices, their speeds, vendor, type and last seen | In progress (status fallback works in app; disambiguates duplicate device names; confirm on real hardware) |
 | Speeds by device over hours, not only while the page is open | Done (`client_speed` table retained 24h from the existing 5-minute client read with zero new requests; 6h/24h chart on each device page) |
+| Per-device daily usage chart (7d/30d) & rule log | Done (`client_daily` 35-day deltas and `rule_log` 30-day action history on each device page, from existing 5-minute reads and rule events with zero new requests) |
 | Naming devices, and joining two records of one device | Done (narrow router rename with 64-char limit, pre-read + missing/empty/shortened list guard persisted to `0600` disk cache + read-back check of other entries even on no-effect, reversible per-dish join/undo; try on real hardware) |
 | Data use by device this month | In progress (recorder reads main client list only; confirm on real hardware when devices are connected) |
 | Router status, alerts, temperatures, mesh nodes and event log | Done |
 | Pausing a device, never the one the app runs on | Done (narrow pause/unpause with pre-read + one-time per-router prompt when `clientConfigs` is empty and nothing is expected, skips harmless saved entries with no custom name/schedule, no duplicate banner+popup, duplicate-name host warning, `0600` per-router saved-list guard across restarts, post-write other-entry check, read-back without retry, refuses pausing this Mac with fresh address check; try on real hardware) |
 | Device alerts: new devices, and chosen devices joining or leaving | Done (from the recorder's existing five-minute client list, off by default, silent first list, `gone` only after three complete reads; says when recording or notifications are off; try on real hardware) |
-| Network rules: allowance, schedule or countdown, for a device or a group | Done (shared `uplook-cloud` router write + OS file lock with 30s timeout, shared `uplook-recorder` host detection reading `device-prefs.json`, pre-send crash-safe ownership, empty-`clientConfigs` question shown directly on Rules page instead of burning attempts, 3-failure pause stop with endless 5m/1h release retries, missing-list-safe release/reconcile, protobuf-omitted `blocked` handling for Starlink-app unpause override, offline Unpause, Keep paused handover, 15s schedule/countdown ticks without extra data polls, wake-from-sleep catch-up, quiet-dish skip, groups with shared/per-device allowance, member states, usage, Turn off/on, Restart and offline-member-safe editing, pre-action release prompts; try on real hardware) |
+| Network rules: allowance, schedule or countdown, for a device or a group | Done (shared `uplook-cloud` router write + OS file lock with 30s timeout, shared `uplook-recorder` host detection reading `device-prefs.json`, pre-send crash-safe ownership, empty-`clientConfigs` question shown directly on Rules page instead of burning attempts, 3-failure pause stop with endless 5m/1h release retries, missing-list-safe release/reconcile, protobuf-omitted `blocked` handling for Starlink-app unpause override, offline Unpause, Keep paused handover, 15s schedule/countdown ticks without extra data polls, wake-from-sleep catch-up, quiet-dish skip, groups with shared/per-device allowance, member states, usage, Turn off/on, Restart and offline-member-safe editing, rule snooze `Allow 1h` / `Until 7 AM` / `Resume now` with immediate release for exclusively held devices, quick rule presets, pre-action release prompts; try on real hardware) |
 
 ## Settings
 

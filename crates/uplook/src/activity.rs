@@ -53,6 +53,7 @@ pub struct Activity {
     asked: Option<(Instant, Range, String, PathBuf)>,
     shown: Option<Result<Loaded, String>>,
     pattern: crate::insights::PatternCard,
+    health_report: crate::export::HealthReportModal,
 }
 
 impl Default for Activity {
@@ -65,6 +66,7 @@ impl Default for Activity {
             asked: None,
             shown: None,
             pattern: crate::insights::PatternCard::default(),
+            health_report: crate::export::HealthReportModal::default(),
         }
     }
 }
@@ -105,6 +107,7 @@ impl Activity {
         ui: &mut egui::Ui,
         shown: &Shown,
         dish: Option<&str>,
+        dish_name: Option<&str>,
         signed_in: bool,
         login_expired: bool,
         last_read_ms: Option<f64>,
@@ -120,10 +123,10 @@ impl Activity {
             .map(Path::to_path_buf)
             .or_else(|| self.folder.clone());
         if !fake_mode
-            && let Some(folder) = active_folder
+            && let Some(folder) = &active_folder
             && let Some(dish_id) = dish
         {
-            self.keep_loaded(ui.ctx(), &folder, dish_id);
+            self.keep_loaded(ui.ctx(), folder, dish_id);
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -175,6 +178,14 @@ impl Activity {
             // One shared time range picker for past events & charts.
             ui.horizontal_wrapped(|ui| {
                 segmented_control(ui, &mut self.range, &RANGES);
+                if !fake_mode
+                    && let (Some(folder), Some(dish_id)) = (&active_folder, dish)
+                    && outlined_button(ui, "Monthly health report").clicked()
+                {
+                    let label = dish_name.unwrap_or("Starlink Dish").to_owned();
+                    self.health_report
+                        .open(folder.clone(), dish_id.to_owned(), label);
+                }
             });
             ui.add_space(10.0);
 
@@ -251,6 +262,7 @@ impl Activity {
                 });
             }
         });
+        self.health_report.show(ui.ctx());
     }
 
     fn keep_loaded(&mut self, ctx: &egui::Context, folder: &Path, dish: &str) {

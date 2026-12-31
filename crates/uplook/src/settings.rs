@@ -69,6 +69,7 @@ pub struct Settings {
     backup_status: Option<(bool, String)>,
     restore_preview: Option<uplook_recorder::backup::BackupPreview>,
     restore_include_history: bool,
+    health_report: crate::export::HealthReportModal,
     #[cfg(not(target_os = "macos"))]
     restore_path_draft: String,
     #[cfg(not(target_os = "macos"))]
@@ -808,6 +809,15 @@ impl Settings {
                             ui.spinner();
                             ui.label(RichText::new("Exporting…").color(muted()).size(12.0));
                         }
+                        if outlined_button(ui, "Monthly health report").clicked()
+                            && let (Some(did), Some(folder)) = (dish_id, history_folder)
+                        {
+                            self.health_report.open(
+                                folder.to_path_buf(),
+                                did.to_owned(),
+                                dish_name.unwrap_or("Starlink Dish").to_owned(),
+                            );
+                        }
                     });
                 });
                 if dish_id.is_none() || history_folder.is_none() {
@@ -1033,8 +1043,50 @@ impl Settings {
                     RichText::new("Privacy Policy (etherealpulse.net/uplook/privacy)").size(12.5),
                     "https://etherealpulse.net/uplook/privacy",
                 );
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("Keyboard shortcuts")
+                        .color(text())
+                        .size(12.5),
+                )
+                .id_salt("settings_keyboard_shortcuts")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let m = if cfg!(target_os = "macos") {
+                        "⌘"
+                    } else {
+                        "Ctrl"
+                    };
+                    egui::Grid::new("settings_shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            for (keys, desc) in [
+                                (format!("{m}+1"), "Home"),
+                                (format!("{m}+2"), "Activity"),
+                                (format!("{m}+3"), "Network"),
+                                (format!("{m}+4"), "Settings"),
+                                (format!("{m}+5"), "Dish details"),
+                                (format!("{m}+["), "Close open panel or subview"),
+                                (format!("{m}+]"), "Switch to next dish"),
+                                (format!("{m}+K"), "Jump to Network & filter devices"),
+                                ("/".to_owned(), "Filter devices (when on Network list)"),
+                            ] {
+                                ui.label(
+                                    RichText::new(keys)
+                                        .color(text())
+                                        .monospace()
+                                        .size(11.5),
+                                );
+                                ui.label(RichText::new(desc).color(muted()).size(12.0));
+                                ui.end_row();
+                            }
+                        });
+                });
             });
         });
+
+        self.health_report.show(ui.ctx());
 
         #[cfg(not(target_os = "macos"))]
         if self.restore_picker_open {
