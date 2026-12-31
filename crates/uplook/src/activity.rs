@@ -2,7 +2,7 @@
 //! and recorded history (energy, data, latency) under one shared time range picker.
 
 use crate::app::Shown;
-use crate::charts::{BarSeries, bar_chart};
+use crate::charts::{BarSeries, ChartMarker, bar_chart_with_markers};
 use crate::events::{alerts, row as event_row};
 use crate::feed::now_ms;
 use crate::look::{
@@ -21,7 +21,8 @@ use uplook_core::energy_summary::{EnergySummary, Range, summarize_energy};
 use uplook_core::latency_buckets::LatencyMonthBucket;
 use uplook_core::latency_summary::{GradeColor, LatencySummary, percentile, summarize_latency};
 use uplook_core::telemetry::{EventKind, OutageEvent, outage_event_kind};
-use uplook_recorder::Store;
+use uplook_recorder::energy_prefs::{DishEnergyPrefs, format_cost};
+use uplook_recorder::{FirmwareEntry, Store};
 
 /// Reads the disk only. The recorder adds to it every five minutes.
 const LOAD_EVERY: Duration = Duration::from_secs(60);
@@ -40,6 +41,8 @@ struct Loaded {
     energy: EnergySummary,
     latency: LatencySummary,
     archived_months: Vec<(MonthBucket, LatencyMonthBucket)>,
+    firmware: Vec<FirmwareEntry>,
+    energy_prefs: DishEnergyPrefs,
 }
 
 pub struct Activity {
@@ -47,7 +50,7 @@ pub struct Activity {
     show_all_events: bool,
     folder: Option<PathBuf>,
     loading: Option<Receiver<Result<Loaded, String>>>,
-    asked: Option<(Instant, Range, String)>,
+    asked: Option<(Instant, Range, String, PathBuf)>,
     shown: Option<Result<Loaded, String>>,
     pattern: crate::insights::PatternCard,
 }
@@ -80,11 +83,18 @@ fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
     } else {
         Vec::new()
     };
+    let firmware = store.firmware_history(&dish).unwrap_or_default();
+    let energy_prefs = uplook_recorder::energy_prefs::load(folder)
+        .dishes
+        .remove(&dish)
+        .unwrap_or_default();
     Ok(Loaded {
         dish,
         energy: summarize_energy(&energy, range, now),
         latency: summarize_latency(&latency, range, now),
         archived_months,
+        firmware,
+        energy_prefs,
     })
 }
 
@@ -99,14 +109,18 @@ impl Activity {
         login_expired: bool,
         last_read_ms: Option<f64>,
         fake_mode: bool,
+        folder_override: Option<&Path>,
     ) {
         let now = now_ms() as i64;
         let bounds = self.range.bounds(now);
         let start_ms = bounds.start_sec as f64 * 1000.0;
         let end_ms = bounds.end_sec as f64 * 1000.0;
 
+        let active_folder = folder_override
+            .map(Path::to_path_buf)
+            .or_else(|| self.folder.clone());
         if !fake_mode
-            && let Some(folder) = self.folder.clone()
+            && let Some(folder) = active_folder
             && let Some(dish_id) = dish
         {
             self.keep_loaded(ui.ctx(), &folder, dish_id);
@@ -244,14 +258,14 @@ impl Activity {
             self.loading = None;
             self.shown = Some(loaded);
         }
-        let current = self.asked.as_ref().is_some_and(|(at, range, asked)| {
-            at.elapsed() < LOAD_EVERY && *range == self.range && asked == dish
+        let current = self.asked.as_ref().is_some_and(|(at, range, asked, f)| {
+            at.elapsed() < LOAD_EVERY && *range == self.range && asked == dish && f == folder
         });
         if self.loading.is_none() && !current {
             let (send, loading) = channel();
             let (folder, range) = (folder.to_owned(), self.range);
             let (dish, ctx) = (dish.to_owned(), ctx.clone());
-            self.asked = Some((Instant::now(), range, dish.clone()));
+            self.asked = Some((Instant::now(), range, dish.clone(), folder.clone()));
             std::thread::spawn(move || {
                 let _ = send.send(load(&folder, dish, range));
                 ctx.request_repaint();
@@ -309,15 +323,50 @@ fn events_list(ui: &mut egui::Ui, events: &[&OutageEvent], show_all: bool) {
     }
 }
 
+fn firmware_markers(loaded: &Loaded) -> Vec<ChartMarker> {
+    let times: Vec<i64> = loaded.energy.buckets.iter().map(|b| b.t).collect();
+    if times.is_empty() {
+        return Vec::new();
+    }
+    let range_bounds = loaded.energy.range.bounds(now_ms() as i64);
+    let start_ms = range_bounds.start_sec * 1000;
+    let end_ms = range_bounds.end_sec * 1000;
+    let mut markers = Vec::new();
+    for kind in ["dish", "router"] {
+        let mut seen_first = false;
+        let label_kind = if kind == "router" { "Router" } else { "Dish" };
+        for entry in loaded.firmware.iter().filter(|e| e.kind == kind) {
+            if !seen_first {
+                seen_first = true;
+                continue;
+            }
+            if entry.at_ms < start_ms || entry.at_ms > end_ms {
+                continue;
+            }
+            let at_sec = entry.at_ms / 1000;
+            let idx = times
+                .iter()
+                .position(|&t| t >= at_sec)
+                .map_or(times.len() - 1, |pos| pos.saturating_sub(1));
+            markers.push(ChartMarker {
+                index: idx,
+                label: format!("{label_kind} firmware: {}", entry.version),
+            });
+        }
+    }
+    markers
+}
+
 fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
     let (energy, latency) = (&loaded.energy, &loaded.latency);
+    let energy_prefs = &loaded.energy_prefs;
     if energy.coverage.sampled_seconds == 0.0 {
         card(ui, "Recorded history", |ui| {
             ui.label(RichText::new("Nothing was recorded in this time.").color(muted()));
         });
         if !loaded.archived_months.is_empty() {
             ui.add_space(10.0);
-            archived_months_card(ui, &loaded.archived_months);
+            archived_months_card(ui, &loaded.archived_months, energy_prefs);
         }
         return;
     }
@@ -327,18 +376,17 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
         GradeColor::Warm => amber(),
         GradeColor::Critical => critical(),
     };
+    let energy_kpi = match format_cost(energy.total_kwh, energy_prefs) {
+        Some(cost) => format!("{:.2} kWh (~{cost})", energy.total_kwh),
+        None => format!("{:.2} kWh", energy.total_kwh),
+    };
     let narrow = ui.available_width() < 760.0;
     let cols = if narrow { 3 } else { 5 };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
         if cols == 5 {
             ui.columns(5, |columns| {
-                kpi_box(
-                    &mut columns[0],
-                    "Energy",
-                    &format!("{:.2} kWh", energy.total_kwh),
-                    amber(),
-                );
+                kpi_box(&mut columns[0], "Energy", &energy_kpi, amber());
                 kpi_box(
                     &mut columns[1],
                     "Downloaded",
@@ -361,12 +409,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
             });
         } else {
             ui.columns(3, |columns| {
-                kpi_box(
-                    &mut columns[0],
-                    "Energy",
-                    &format!("{:.2} kWh", energy.total_kwh),
-                    amber(),
-                );
+                kpi_box(&mut columns[0], "Energy", &energy_kpi, amber());
                 kpi_box(
                     &mut columns[1],
                     "Downloaded",
@@ -401,16 +444,26 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
         ),
     };
     ui.label(RichText::new(covered).color(muted()).size(12.5));
+    let markers = firmware_markers(loaded);
+    if !markers.is_empty() {
+        ui.label(
+            RichText::new("Dashed lines mark firmware updates.")
+                .color(muted())
+                .size(12.0),
+        );
+    }
     ui.add_space(10.0);
     let range = loaded.energy.range;
     let energy_bars: Vec<_> = energy.buckets.iter().map(|bar| (bar.t, bar.kwh)).collect();
     card(ui, "Energy, kWh", |ui| {
-        bars(
+        bars_with_markers(
             ui,
             range,
             "Energy, kWh",
             "kWh",
             &[("Energy", amber(), energy_bars)],
+            &markers,
+            Some(energy_prefs),
         );
     });
     ui.add_space(10.0);
@@ -425,7 +478,7 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
         .map(|bar| (bar.t, bar.up_gb))
         .collect();
     card(ui, "Data, GB", |ui| {
-        bars(
+        bars_with_markers(
             ui,
             range,
             "Data, GB",
@@ -434,26 +487,34 @@ fn figures(ui: &mut egui::Ui, loaded: &Loaded) {
                 ("Download", crate::look::down(), down),
                 ("Upload", crate::look::up(), up),
             ],
+            &markers,
+            None,
         );
     });
     ui.add_space(10.0);
     let slow: Vec<_> = latency.buckets.iter().map(|bar| (bar.t, bar.p95)).collect();
     card(ui, "Latency, ms (95th percentile)", |ui| {
-        bars(
+        bars_with_markers(
             ui,
             range,
             "Latency, ms: 95 in 100 pings were faster",
             "ms",
             &[("Latency", crate::look::down(), slow)],
+            &markers,
+            None,
         );
     });
     if range == Range::Months && !loaded.archived_months.is_empty() {
         ui.add_space(10.0);
-        archived_months_card(ui, &loaded.archived_months);
+        archived_months_card(ui, &loaded.archived_months, energy_prefs);
     }
 }
 
-fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthBucket)]) {
+fn archived_months_card(
+    ui: &mut egui::Ui,
+    months: &[(MonthBucket, LatencyMonthBucket)],
+    energy_prefs: &DishEnergyPrefs,
+) {
     card(ui, "Archived earlier months", |ui| {
         ui.label(
             RichText::new(
@@ -488,12 +549,12 @@ fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthB
                     let up_gb = em.uplink_bits / 8.0 / 1_000_000_000.0;
                     let p50 = percentile(&lm.totals.dish.bins, 0.5)
                         .map_or("—".into(), |ms| format!("{ms:.0} ms"));
+                    let energy_txt = match format_cost(kwh, energy_prefs) {
+                        Some(cost) => format!("{kwh:.2} kWh (~{cost})"),
+                        None => format!("{kwh:.2} kWh"),
+                    };
                     ui.label(RichText::new(label).color(text()).size(12.5));
-                    ui.label(
-                        RichText::new(format!("{kwh:.2} kWh"))
-                            .color(amber())
-                            .size(12.5),
-                    );
+                    ui.label(RichText::new(energy_txt).color(amber()).size(12.5));
                     ui.label(RichText::new(gb(down_gb)).color(down()).size(12.5));
                     ui.label(RichText::new(gb(up_gb)).color(up()).size(12.5));
                     ui.label(RichText::new(p50).color(text()).size(12.5));
@@ -506,7 +567,15 @@ fn archived_months_card(ui: &mut egui::Ui, months: &[(MonthBucket, LatencyMonthB
 type Series<'a> = (&'a str, Color32, Vec<(i64, Option<f64>)>);
 
 /// Side by side for each stretch of time. One with nothing recorded stays empty.
-fn bars(ui: &mut egui::Ui, range: Range, title: &str, unit: &str, series: &[Series<'_>]) {
+fn bars_with_markers(
+    ui: &mut egui::Ui,
+    range: Range,
+    title: &str,
+    unit: &str,
+    series: &[Series<'_>],
+    markers: &[ChartMarker],
+    energy_prefs: Option<&DishEnergyPrefs>,
+) {
     let Some(first) = series.first() else {
         return;
     };
@@ -529,7 +598,7 @@ fn bars(ui: &mut egui::Ui, range: Range, title: &str, unit: &str, series: &[Seri
             values,
         })
         .collect();
-    bar_chart(
+    bar_chart_with_markers(
         ui,
         title.to_owned(),
         140.0,
@@ -543,7 +612,11 @@ fn bars(ui: &mut egui::Ui, range: Range, title: &str, unit: &str, series: &[Seri
                     at.with_timezone(&Local).format(format).to_string()
                 })
         },
-        |v| format!("{v:.2} {unit}"),
+        |v| match energy_prefs.and_then(|p| format_cost(v, p)) {
+            Some(cost) => format!("{v:.2} {unit} (~{cost})"),
+            None => format!("{v:.2} {unit}"),
+        },
         &bar_series,
+        markers,
     );
 }

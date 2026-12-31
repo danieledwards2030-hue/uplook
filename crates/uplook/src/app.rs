@@ -120,6 +120,8 @@ pub struct App {
     satellites: crate::satellites::SatellitesView,
     setup_helper: crate::setup_helper::SetupHelper,
     move_card: crate::insights::MoveCard,
+    firmware_card: crate::insights::FirmwareCard,
+    energy_panel: dish::EnergyBatteryPanel,
     compare: crate::insights::Compare,
     theme_mode: ThemeMode,
 }
@@ -194,6 +196,8 @@ impl App {
             satellites: crate::satellites::SatellitesView::default(),
             setup_helper: crate::setup_helper::SetupHelper::default(),
             move_card: crate::insights::MoveCard::default(),
+            firmware_card: crate::insights::FirmwareCard::default(),
+            energy_panel: dish::EnergyBatteryPanel::default(),
             compare: crate::insights::Compare::default(),
             theme_mode,
         })
@@ -958,17 +962,38 @@ impl App {
                     ui.add_space(10.0);
                     ui.scope(|ui| {
                         ui.set_opacity(0.6);
-                        dish_action =
-                            dish::show(ui, shown, &mut self.dish_location, &loc_ctx, None);
+                        dish_action = dish::show(
+                            ui,
+                            shown,
+                            &mut self.dish_location,
+                            &loc_ctx,
+                            None,
+                            None,
+                            None,
+                        );
                     });
                 } else {
                     if self.account.is_none() && self.source == Source::Demo {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
+                    let active_folder = self.dish_configs_folder();
                     let moved =
                         (self.demo.is_none() && !self.fake_mode).then_some(&mut self.move_card);
-                    dish_action = dish::show(ui, shown, &mut self.dish_location, &loc_ctx, moved);
+                    let firmware = (!self.fake_mode).then_some(&mut self.firmware_card);
+                    let energy_panel = active_folder
+                        .as_deref()
+                        .filter(|_| !self.fake_mode)
+                        .map(|f| (&mut self.energy_panel, f));
+                    dish_action = dish::show(
+                        ui,
+                        shown,
+                        &mut self.dish_location,
+                        &loc_ctx,
+                        moved,
+                        firmware,
+                        energy_panel,
+                    );
                 }
                 match dish_action {
                     dish::DishAction::None => {}
@@ -1884,16 +1909,22 @@ impl eframe::App for App {
                                 }
                             }
                             Page::Activity => {
-                                let dish = self.account.as_ref().and_then(AccountFeed::dish);
+                                let dish = self
+                                    .demo
+                                    .as_ref()
+                                    .map(|d| d.dish_id.clone())
+                                    .or_else(|| self.account.as_ref().and_then(AccountFeed::dish));
+                                let demo_folder = self.demo.as_ref().map(|d| d.folder.as_path());
                                 let last_read_ms = self.expired.as_ref().and_then(|e| e.loaded_ms);
                                 self.activity.show(
                                     ui,
                                     &shown,
                                     dish.as_deref(),
-                                    self.account.is_some(),
+                                    self.account.is_some() || self.demo.is_some(),
                                     self.login_expired,
                                     last_read_ms,
                                     self.fake_mode,
+                                    demo_folder,
                                 );
                             }
                             Page::Network => self.network_page(ui),

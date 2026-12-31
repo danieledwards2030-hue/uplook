@@ -400,6 +400,314 @@ fn compared(ui: &mut egui::Ui, moved: &Moved) {
     );
 }
 
+// ---- Firmware change timeline & before/after impact ----
+
+struct FirmwareComparison {
+    from_version: String,
+    to_version: String,
+    at_ms: f64,
+    before: Spell,
+    after: Spell,
+    before_watts: Option<f64>,
+    after_watts: Option<f64>,
+    tests: [(Option<f64>, usize); 2],
+}
+
+struct FirmwareImpact {
+    entries: Vec<uplook_recorder::FirmwareEntry>,
+    comparison: Option<FirmwareComparison>,
+}
+
+pub struct FirmwareCard {
+    loader: Loader<(Option<PathBuf>, String), FirmwareImpact>,
+}
+
+impl Default for FirmwareCard {
+    fn default() -> Self {
+        Self {
+            loader: Loader::new(Duration::from_secs(60)),
+        }
+    }
+}
+
+fn read_firmware(store: &Store, dish: &str) -> Result<FirmwareImpact, String> {
+    let entries = store.firmware_history(dish).map_err(unread)?;
+    let dish_entries: Vec<_> = entries.iter().filter(|e| e.kind == "dish").collect();
+    let comparison = if dish_entries.len() >= 2 {
+        let idx = dish_entries.len() - 1;
+        let prev = dish_entries[idx - 1];
+        let curr = dish_entries[idx];
+        let at_ms = curr.at_ms as f64;
+        let now = now_ms();
+        let prev_start = if idx >= 2 {
+            dish_entries[idx - 2].at_ms as f64
+        } else {
+            at_ms - COMPARED_MS
+        };
+        let sides = [
+            (prev_start.max(at_ms - COMPARED_MS), at_ms),
+            (at_ms, now.min(at_ms + COMPARED_MS)),
+        ];
+        let events = store.events(dish).map_err(unread)?;
+        let speed_tests = store.speed_tests(dish).map_err(unread)?;
+        let mut spells = Vec::with_capacity(2);
+        let mut watts = [None, None];
+        let mut tests = [(None, 0); 2];
+        for (side, (from, to)) in sides.into_iter().enumerate() {
+            let sec = |ms: f64| (ms / 60_000.0).ceil() as i64 * 60;
+            let (energy, latency) = store.minutes(dish, sec(from), sec(to)).map_err(unread)?;
+            let total_ws: f64 = energy.iter().map(|b| b.watt_seconds).sum();
+            let total_s: f64 = energy.iter().map(|b| b.samples).sum();
+            if total_s > 0.0 {
+                watts[side] = Some(total_ws / total_s);
+            }
+            spells.push(spell(&energy, &latency, &events));
+            let mut down: Vec<f64> = speed_tests
+                .iter()
+                .filter(|t| (from..to).contains(&t.at_ms))
+                .filter_map(|t| t.down_mbps)
+                .collect();
+            down.sort_by(f64::total_cmp);
+            tests[side] = (down.get(down.len() / 2).copied(), down.len());
+        }
+        let after = spells.pop().unwrap_or_default();
+        let before = spells.pop().unwrap_or_default();
+        Some(FirmwareComparison {
+            from_version: prev.version.clone(),
+            to_version: curr.version.clone(),
+            at_ms,
+            before,
+            after,
+            before_watts: watts[0],
+            after_watts: watts[1],
+            tests,
+        })
+    } else {
+        None
+    };
+    Ok(FirmwareImpact {
+        entries,
+        comparison,
+    })
+}
+
+impl FirmwareCard {
+    pub fn show(&mut self, ui: &mut egui::Ui, dish: &str, folder_override: Option<&Path>) {
+        let key = (folder_override.map(Path::to_path_buf), dish.to_owned());
+        let id = dish.to_owned();
+        let folder_bg = key.0.clone();
+        if let Some(done) = self.loader.loading.as_ref().and_then(|l| l.try_recv().ok()) {
+            self.loader.loading = None;
+            self.loader.shown = Some(done);
+        }
+        let is_current = self
+            .loader
+            .asked
+            .as_ref()
+            .is_some_and(|(at, asked)| at.elapsed() < self.loader.every && asked == &key);
+        if self.loader.loading.is_none() && !is_current {
+            let (send, loading) = channel();
+            let ctx = ui.ctx().clone();
+            let key_bg = key.clone();
+            self.loader.asked = Some((Instant::now(), key.clone()));
+            std::thread::spawn(move || {
+                let opened = match folder_bg {
+                    Some(f) => open_in(&f),
+                    None => open(),
+                };
+                let _ = send.send((key_bg, opened.and_then(|store| read_firmware(&store, &id))));
+                ctx.request_repaint();
+            });
+            self.loader.loading = Some(loading);
+        }
+        ui.ctx().request_repaint_after(self.loader.every);
+        let loaded = self
+            .loader
+            .shown
+            .as_ref()
+            .filter(|(of, _)| of == &key)
+            .map(|(_, result)| result);
+
+        card(ui, "Firmware history", |ui| match loaded {
+            None => {
+                ui.spinner();
+            }
+            Some(Err(err)) => {
+                ui.label(RichText::new(err).color(critical()));
+            }
+            Some(Ok(impact)) if impact.entries.is_empty() => {
+                note(
+                    ui,
+                    "Uplook logs dish and router firmware versions automatically from status reads. \
+                         None have been recorded yet.",
+                );
+            }
+            Some(Ok(impact)) => {
+                if let Some(cmp) = &impact.comparison {
+                    let (color, msg) = match verdict(&cmp.before, &cmp.after) {
+                        Verdict::TooEarly(hours) => (
+                            muted(),
+                            format!(
+                                "Updated {} to {}. Too early to compare — needs about {:.0} more hours.",
+                                cmp.from_version,
+                                cmp.to_version,
+                                hours.ceil()
+                            ),
+                        ),
+                        Verdict::NothingBefore => (
+                            muted(),
+                            format!(
+                                "Updated {} to {}. Less than {JUDGED_AFTER_H:.0} hours recorded before the update.",
+                                cmp.from_version, cmp.to_version
+                            ),
+                        ),
+                        Verdict::Calm => (
+                            good(),
+                            "Hardly any dropouts before or since the update.".into(),
+                        ),
+                        Verdict::Same => (
+                            muted(),
+                            "Dropouts are about the same as before the update.".into(),
+                        ),
+                        Verdict::Fewer(part) => (
+                            good(),
+                            format!("{:.0}% fewer dropouts since the update", part * 100.0),
+                        ),
+                        Verdict::More(Some(part)) => (
+                            amber(),
+                            format!("{:.0}% more dropouts since the update", part * 100.0),
+                        ),
+                        Verdict::More(None) => {
+                            (amber(), "Dropouts started after the update".into())
+                        }
+                    };
+                    status_text(ui, color, &msg);
+                    let when = local(cmp.at_ms).format("%A, %b %-d at %H:%M");
+                    note(
+                        ui,
+                        format!(
+                            "Dish updated around {when} ({} → {}).",
+                            cmp.from_version, cmp.to_version
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    let known = |s: &Spell, val: String| {
+                        if s.recorded_hours > 0.0 {
+                            val
+                        } else {
+                            "—".into()
+                        }
+                    };
+                    let watts_txt =
+                        |w: Option<f64>| w.map_or("—".into(), |v| format!("{v:.1} W"));
+                    let test_txt = |(typical, count): (Option<f64>, usize)| match typical {
+                        Some(mbps) if count == 1 => format!("{mbps:.0} Mbps (1 test)"),
+                        Some(mbps) => format!("{mbps:.0} Mbps ({count} tests)"),
+                        None => "no tests".into(),
+                    };
+                    let rows = [
+                        (
+                            "Dropouts a day",
+                            [
+                                known(&cmp.before, format!("{:.1}", cmp.before.dropouts_per_day)),
+                                known(&cmp.after, format!("{:.1}", cmp.after.dropouts_per_day)),
+                            ],
+                        ),
+                        (
+                            "Typical latency",
+                            [
+                                known(
+                                    &cmp.before,
+                                    cmp.before
+                                        .latency_ms
+                                        .map_or("—".into(), |ms| format!("{ms:.0} ms")),
+                                ),
+                                known(
+                                    &cmp.after,
+                                    cmp.after
+                                        .latency_ms
+                                        .map_or("—".into(), |ms| format!("{ms:.0} ms")),
+                                ),
+                            ],
+                        ),
+                        (
+                            "Average power",
+                            [watts_txt(cmp.before_watts), watts_txt(cmp.after_watts)],
+                        ),
+                        ("Download speed test", cmp.tests.map(test_txt)),
+                        (
+                            "Recorded",
+                            [
+                                known(
+                                    &cmp.before,
+                                    duration((cmp.before.recorded_hours * 3600.0).max(10.0)),
+                                ),
+                                known(
+                                    &cmp.after,
+                                    duration((cmp.after.recorded_hours * 3600.0).max(10.0)),
+                                ),
+                            ],
+                        ),
+                    ];
+                    egui::Grid::new("firmware_before_after")
+                        .num_columns(3)
+                        .spacing([28.0, 6.0])
+                        .show(ui, |ui| {
+                            for h in ["", "Before", "After"] {
+                                ui.label(RichText::new(h).color(muted()).size(12.5));
+                            }
+                            ui.end_row();
+                            for (label, [b, a]) in &rows {
+                                ui.label(RichText::new(*label).color(muted()).size(12.5));
+                                ui.label(RichText::new(b).color(text()).size(12.5));
+                                ui.label(RichText::new(a).color(text()).size(12.5));
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+                let newest_first: Vec<_> = impact.entries.iter().rev().collect();
+                let render_rows = |ui: &mut egui::Ui, slice: &[&uplook_recorder::FirmwareEntry]| {
+                    for e in slice {
+                        let label = if e.kind == "router" { "Router" } else { "Dish" };
+                        let first = local(e.at_ms as f64).format("%b %-d, %Y %H:%M");
+                        let last = local(e.seen_ms as f64).format("%b %-d, %H:%M");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new(label).strong().color(muted()).size(12.0));
+                            ui.label(
+                                RichText::new(&e.version)
+                                    .color(text())
+                                    .monospace()
+                                    .size(12.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("(seen {first} – {last})"))
+                                    .color(muted())
+                                    .size(11.5),
+                            );
+                        });
+                    }
+                };
+                let head = &newest_first[..newest_first.len().min(5)];
+                render_rows(ui, head);
+                if newest_first.len() > 5 {
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Show all ({})", newest_first.len()))
+                            .color(muted())
+                            .size(12.0),
+                    )
+                    .id_salt("firmware_timeline_all")
+                    .show(ui, |ui| {
+                        render_rows(ui, &newest_first[5..]);
+                    });
+                }
+            }
+        });
+    }
+}
+
 // ---- When dropouts happen ----
 
 pub struct PatternCard(Loader<String, DropoutPattern>);

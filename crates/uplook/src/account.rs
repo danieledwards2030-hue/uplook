@@ -3294,7 +3294,11 @@ impl Worker {
         let status = self.account.read(id, Read::DishStatus);
         if let Ok(status) = &status {
             if let Some(store) = &self.store {
-                let _ = store.note_aim(id, status, now_ms());
+                let now = now_ms();
+                let _ = store.note_aim(id, status, now);
+                if let Some(version) = status["deviceInfo"]["softwareVersion"].as_str() {
+                    let _ = store.note_firmware(id, "dish", version, now);
+                }
             }
             self.live.read().status = status.clone();
         }
@@ -3374,7 +3378,15 @@ impl Worker {
         if due(self.router_read, ROUTER_EVERY) {
             self.router_read = Some(Instant::now());
             self.router.status = self.account.read(id, Read::RouterStatus)?;
-            self.router.status_read_ms = Some(now_ms());
+            let now = now_ms();
+            self.router.status_read_ms = Some(now);
+            if let (Some(store), Some(dish), Some(version)) = (
+                &self.store,
+                &self.showing,
+                self.router.status["deviceInfo"]["softwareVersion"].as_str(),
+            ) {
+                let _ = store.note_firmware(dish, "router", version, now);
+            }
             // Some firmware refuses this one through the account. The rest still counts.
             if self.router.radios_problem.is_none() {
                 match self.account.read(id, Read::RouterRadios) {

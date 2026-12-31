@@ -27,12 +27,180 @@ pub enum DishAction {
     OpenSetupHelper,
 }
 
+#[derive(Default)]
+pub struct EnergyBatteryPanel {
+    dish_id: Option<String>,
+    folder: Option<std::path::PathBuf>,
+    rate_draft: String,
+    currency_draft: String,
+    battery_draft: String,
+    saved: uplook_recorder::energy_prefs::DishEnergyPrefs,
+    status: Option<(bool, String)>,
+}
+
+impl EnergyBatteryPanel {
+    fn sync(&mut self, dish_id: &str, folder: &std::path::Path) {
+        if self.dish_id.as_deref() == Some(dish_id) && self.folder.as_deref() == Some(folder) {
+            return;
+        }
+        let prefs = uplook_recorder::energy_prefs::load(folder)
+            .dishes
+            .remove(dish_id)
+            .unwrap_or_default();
+        self.rate_draft = prefs
+            .rate_per_kwh
+            .map(|r| {
+                format!("{r:.4}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        self.currency_draft = prefs.currency.clone().unwrap_or_else(|| "$".into());
+        self.battery_draft = prefs
+            .battery_wh
+            .map(|b| format!("{b:.0}"))
+            .unwrap_or_default();
+        self.saved = prefs;
+        self.dish_id = Some(dish_id.to_owned());
+        self.folder = Some(folder.to_path_buf());
+        self.status = None;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        dish_id: &str,
+        folder: &std::path::Path,
+        live_watts: Option<f64>,
+    ) {
+        self.sync(dish_id, folder);
+        crate::look::card(ui, "Energy cost & off-grid battery", |ui| {
+            if let (Some(watts), Some(wh)) = (live_watts, self.saved.battery_wh)
+                && let Some(hours) =
+                    uplook_recorder::energy_prefs::estimate_battery_hours(watts, wh)
+            {
+                let h = hours.floor() as u64;
+                let m = ((hours - hours.floor()) * 60.0).round() as u64;
+                let dur = if h > 0 {
+                    format!("~{h}h {m:02}m")
+                } else {
+                    format!("~{m}m")
+                };
+                status_text(
+                    ui,
+                    good(),
+                    &format!(
+                        "Estimated battery runtime: {dur} on {wh:.0} Wh at {watts:.0} W (estimate)"
+                    ),
+                );
+                ui.add_space(4.0);
+            }
+            ui.label(
+                RichText::new(
+                    "Optional local settings for Activity electricity cost estimates and battery runtime.",
+                )
+                .color(muted())
+                .size(12.0),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(RichText::new("Currency").color(muted()).size(12.5));
+                ui.add(egui::TextEdit::singleline(&mut self.currency_draft).desired_width(42.0));
+                ui.label(RichText::new("Rate per kWh").color(muted()).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rate_draft)
+                        .desired_width(78.0)
+                        .hint_text("0.15"),
+                );
+                ui.label(RichText::new("Battery (Wh)").color(muted()).size(12.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.battery_draft)
+                        .desired_width(78.0)
+                        .hint_text("1024"),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if crate::look::outlined_button(ui, "Save").clicked() {
+                    let rate_s = self.rate_draft.trim();
+                    let batt_s = self.battery_draft.trim();
+                    let rate = if rate_s.is_empty() {
+                        Ok(None)
+                    } else {
+                        rate_s
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(Some)
+                            .ok_or("Enter a positive rate per kWh (or leave blank).")
+                    };
+                    let batt = if batt_s.is_empty() {
+                        Ok(None)
+                    } else {
+                        batt_s
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(Some)
+                            .ok_or("Enter a positive battery capacity in Wh (or leave blank).")
+                    };
+                    match (rate, batt) {
+                        (Ok(rate_per_kwh), Ok(battery_wh)) => {
+                            let currency = Some(self.currency_draft.trim().to_owned())
+                                .filter(|s| !s.is_empty());
+                            let prefs = uplook_recorder::energy_prefs::DishEnergyPrefs {
+                                rate_per_kwh,
+                                currency,
+                                battery_wh,
+                            };
+                            match uplook_recorder::energy_prefs::save_dish(
+                                folder,
+                                dish_id,
+                                prefs.clone(),
+                            ) {
+                                Ok(()) => {
+                                    self.saved = prefs;
+                                    self.status = Some((true, "Saved.".into()));
+                                }
+                                Err(err) => self.status = Some((false, err)),
+                            }
+                        }
+                        (Err(msg), _) | (_, Err(msg)) => {
+                            self.status = Some((false, msg.to_owned()));
+                        }
+                    }
+                }
+                if !self.saved.is_empty() && crate::look::text_button(ui, "Clear").clicked() {
+                    let empty = uplook_recorder::energy_prefs::DishEnergyPrefs::default();
+                    match uplook_recorder::energy_prefs::save_dish(folder, dish_id, empty.clone()) {
+                        Ok(()) => {
+                            self.saved = empty;
+                            self.rate_draft.clear();
+                            self.battery_draft.clear();
+                            self.status = Some((true, "Cleared.".into()));
+                        }
+                        Err(err) => self.status = Some((false, err)),
+                    }
+                }
+            });
+            if let Some((ok, msg)) = &self.status {
+                ui.add_space(4.0);
+                status_text(ui, if *ok { good() } else { critical() }, msg);
+            }
+        });
+    }
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     shown: &Shown,
     location: &mut crate::location::LocationPanel,
     loc_ctx: &DishLocationContext<'_>,
     moved: Option<&mut crate::insights::MoveCard>,
+    firmware: Option<&mut crate::insights::FirmwareCard>,
+    energy_panel: Option<(&mut EnergyBatteryPanel, &std::path::Path)>,
 ) -> DishAction {
     let mut action = DishAction::None;
     let status = &shown.status;
@@ -73,6 +241,20 @@ pub fn show(
         ui.add_space(12.0);
         if let (Some(moved), Some(dish)) = (moved, loc_ctx.dish_id) {
             moved.show(ui, dish);
+            ui.add_space(12.0);
+        }
+        if let (Some(firmware), Some(dish)) = (firmware, loc_ctx.dish_id) {
+            let folder_override = energy_panel.as_ref().map(|(_, f)| *f);
+            firmware.show(ui, dish, folder_override);
+            ui.add_space(12.0);
+        }
+        if let (Some((panel, folder)), Some(dish)) = (energy_panel, loc_ctx.dish_id) {
+            let live_watts = shown
+                .samples
+                .last()
+                .map(|s| s.power_w)
+                .filter(|w| w.is_finite());
+            panel.show(ui, dish, folder, live_watts);
             ui.add_space(12.0);
         }
         card_header(

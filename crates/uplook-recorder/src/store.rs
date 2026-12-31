@@ -45,6 +45,15 @@ pub struct SpeedTestResult {
     pub up_mbps: Option<f64>,
 }
 
+/// One recorded firmware version span for a dish or its main router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwareEntry {
+    pub kind: String,
+    pub at_ms: i64,
+    pub seen_ms: i64,
+    pub version: String,
+}
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -87,6 +96,10 @@ CREATE TABLE IF NOT EXISTS month (
 CREATE TABLE IF NOT EXISTS client_speed (
     dish TEXT, client_key TEXT, at_ms INTEGER, down_mbps REAL, up_mbps REAL,
     PRIMARY KEY (dish, client_key, at_ms)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS firmware (
+    dish TEXT, kind TEXT, at_ms INTEGER, seen_ms INTEGER, version TEXT,
+    PRIMARY KEY (dish, kind, at_ms)
 ) WITHOUT ROWID;
 ";
 
@@ -781,4 +794,67 @@ impl Store {
             })
             .collect())
     }
+
+    /// Record a dish or router firmware version seen in a status reply already fetched.
+    pub fn note_firmware(&self, dish: &str, kind: &str, version: &str, now_ms: f64) -> Result<()> {
+        let version = version.trim();
+        if version.is_empty() {
+            return Ok(());
+        }
+        let now_i64 = now_ms as i64;
+        let latest: Option<(i64, String)> = self
+            .0
+            .query_row(
+                "SELECT at_ms, version FROM firmware
+                 WHERE dish = ? AND kind = ? ORDER BY at_ms DESC LIMIT 1",
+                params![dish, kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match latest {
+            Some((at_ms, prev)) if prev == version => {
+                self.0.execute(
+                    "UPDATE firmware SET seen_ms = max(seen_ms, ?)
+                     WHERE dish = ? AND kind = ? AND at_ms = ?",
+                    params![now_i64, dish, kind, at_ms],
+                )?;
+            }
+            _ => {
+                self.0.execute(
+                    "INSERT OR REPLACE INTO firmware VALUES (?,?,?,?,?)",
+                    params![dish, kind, now_i64, now_i64, version],
+                )?;
+            }
+        }
+        self.0.execute(
+            "DELETE FROM firmware WHERE dish = ? AND seen_ms < ?",
+            params![dish, (now_ms - EVENTS_KEPT_MS) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Recorded firmware spans for a dish and its router, oldest first.
+    pub fn firmware_history(&self, dish: &str) -> Result<Vec<FirmwareEntry>> {
+        let mut find = match self.0.prepare_cached(
+            "SELECT kind, at_ms, seen_ms, version FROM firmware
+             WHERE dish = ? ORDER BY at_ms ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let rows = find.query_map([dish], |row| {
+            Ok(FirmwareEntry {
+                kind: row.get(0)?,
+                at_ms: row.get(1)?,
+                seen_ms: row.get(2)?,
+                version: row.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+}
+
+fn is_no_such_table(err: &rusqlite::Error) -> bool {
+    err.to_string().contains("no such table")
 }

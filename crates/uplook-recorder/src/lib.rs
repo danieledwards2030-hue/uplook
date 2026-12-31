@@ -4,6 +4,7 @@
 pub mod autostart;
 pub mod device_notify;
 pub mod dish_settings;
+pub mod energy_prefs;
 mod file_cache;
 mod former;
 pub mod host;
@@ -21,7 +22,7 @@ mod windows_registry;
 pub use file_cache::FileCache;
 pub use former::carry_over;
 pub use record::{Report, account, is_running, run};
-pub use store::{ClientSpeedPoint, SkySnapshot, SpeedTestResult, Store};
+pub use store::{ClientSpeedPoint, FirmwareEntry, SkySnapshot, SpeedTestResult, Store};
 pub use usage::{Usage, is_device};
 
 use std::path::PathBuf;

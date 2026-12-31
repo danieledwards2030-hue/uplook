@@ -282,6 +282,13 @@ pub struct BarSeries<'a> {
     pub values: &'a [Option<f64>],
 }
 
+/// Optional vertical dashed marker placed at a bar index (e.g. a firmware update).
+#[derive(Debug, Clone)]
+pub struct ChartMarker {
+    pub index: usize,
+    pub label: String,
+}
+
 /// Shared bar chart used by both Plan and History.
 ///
 /// Leaves clean vertical headroom above the tallest bar and displays hover tooltips in
@@ -296,6 +303,29 @@ pub fn bar_chart(
     x_label: impl Fn(usize) -> String,
     format_value: impl Fn(f64) -> String,
     series: &[BarSeries<'_>],
+) {
+    bar_chart_with_markers(
+        ui,
+        id,
+        height,
+        y_axis_label,
+        x_label,
+        format_value,
+        series,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bar_chart_with_markers(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    height: f32,
+    y_axis_label: Option<&str>,
+    x_label: impl Fn(usize) -> String,
+    format_value: impl Fn(f64) -> String,
+    series: &[BarSeries<'_>],
+    markers: &[ChartMarker],
 ) {
     let Some(first) = series.first() else {
         return;
@@ -390,6 +420,14 @@ pub fn bar_chart(
                 for chart in charts {
                     plot.bar_chart(chart);
                 }
+                for m in markers {
+                    plot.vline(
+                        egui_plot::VLine::new("", m.index as f64)
+                            .color(crate::look::primary().gamma_multiply(0.75))
+                            .width(1.4)
+                            .style(egui_plot::LineStyle::Dashed { length: 5.0 }),
+                    );
+                }
             })
         })
         .inner;
@@ -410,9 +448,11 @@ pub fn bar_chart(
 
     if let Some((idx, anchor)) = hovered_slot {
         let slot_label = &x_axis_labels[idx];
-        let has_any = series
-            .iter()
-            .any(|s| s.values.get(idx).and_then(|v| *v).is_some());
+        let has_marker = markers.iter().any(|m| m.index == idx);
+        let has_any = has_marker
+            || series
+                .iter()
+                .any(|s| s.values.get(idx).and_then(|v| *v).is_some());
         if has_any {
             egui::Tooltip::always_open(
                 ui.ctx().clone(),
@@ -437,6 +477,13 @@ pub fn bar_chart(
                             ui.label(RichText::new(line).color(text()).size(12.0));
                         });
                     }
+                }
+                for m in markers.iter().filter(|m| m.index == idx) {
+                    ui.label(
+                        RichText::new(&m.label)
+                            .color(crate::look::primary())
+                            .size(11.5),
+                    );
                 }
             });
         }
