@@ -63,10 +63,73 @@ pub struct Settings {
     quiet_start_draft: String,
     quiet_end_draft: String,
     quiet_status: Option<(bool, String)>,
+    backup_include_history: bool,
+    backup_busy: bool,
+    backup_rx: Option<Receiver<Result<(String, bool), String>>>,
+    backup_status: Option<(bool, String)>,
+    restore_preview: Option<uplook_recorder::backup::BackupPreview>,
+    restore_include_history: bool,
+    #[cfg(not(target_os = "macos"))]
+    restore_path_draft: String,
+    #[cfg(not(target_os = "macos"))]
+    restore_picker_open: bool,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_status: Option<(bool, String)>,
+}
+
+#[cfg(target_os = "macos")]
+fn pick_backup_folder(title: &str, prompt: &str) -> Option<PathBuf> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{MainThreadMarker, NSString};
+
+    let mtm = MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    panel.setPrompt(Some(&NSString::from_str(prompt)));
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    let url = panel.URL()?;
+    let path = url.path()?;
+    Some(PathBuf::from(path.to_string()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_downloads_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let downloads = home.join("Downloads");
+    Some(if downloads.is_dir() { downloads } else { home })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_downloads_backups() -> Vec<PathBuf> {
+    let Some(dir) = default_downloads_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with("uplook-backup-")
+                && p.is_dir()
+                && p.join(uplook_recorder::backup::MANIFEST_FILE).is_file())
+            .then_some(p)
+        })
+        .collect();
+    found.sort();
+    found.reverse();
+    found
 }
 
 fn format_minute_hhmm(min: u16) -> String {
@@ -90,6 +153,8 @@ impl Settings {
             quiet_hours: qh,
             quiet_start_draft,
             quiet_end_draft,
+            backup_include_history: true,
+            restore_include_history: true,
             ..Self::default()
         }
     }
@@ -763,6 +828,160 @@ impl Settings {
 
             ui.add_space(12.0);
 
+            // Backup & restore (local, never includes Starlink login)
+            if let Some(rx) = &self.backup_rx {
+                match rx.try_recv() {
+                    Ok(Ok((msg, did_restore))) => {
+                        self.backup_rx = None;
+                        self.backup_busy = false;
+                        self.backup_status = Some((true, msg));
+                        if did_restore {
+                            if let Some(folder) = &self.folder {
+                                let loaded = crate::look::load_theme_mode(folder);
+                                *theme_mode = loaded;
+                                crate::look::sync_theme(ui.ctx(), *theme_mode);
+                            }
+                            let qh = uplook_recorder::notify::load_quiet_hours();
+                            self.quiet_start_draft = format_minute_hhmm(qh.start_minute);
+                            self.quiet_end_draft = format_minute_hhmm(qh.end_minute);
+                            self.quiet_hours = qh;
+                            self.checked_ms = None;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        self.backup_rx = None;
+                        self.backup_busy = false;
+                        self.backup_status = Some((false, err));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ui.ctx().request_repaint();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.backup_rx = None;
+                        self.backup_busy = false;
+                    }
+                }
+            }
+            card(ui, "Backup & restore", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Save or restore your rules, device names, preferences, and optional \
+                         history database in a local folder. Your Starlink login and lock files \
+                         are never copied.",
+                    )
+                    .color(muted())
+                    .size(12.5),
+                );
+                ui.add_space(8.0);
+                let backup_enabled = !demo_mode && self.folder.is_some() && !self.backup_busy;
+                ui.add_enabled_ui(backup_enabled, |ui| {
+                    ui.checkbox(
+                        &mut self.backup_include_history,
+                        "Include recorded history database",
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if primary_button(ui, "Create backup…").clicked()
+                            && let Some(src_folder) = self.folder.clone()
+                        {
+                            #[cfg(target_os = "macos")]
+                            let dest_parent = pick_backup_folder(
+                                "Choose where to save your Uplook backup",
+                                "Back up here",
+                            );
+                            #[cfg(not(target_os = "macos"))]
+                            let dest_parent = default_downloads_dir();
+                            if let Some(dest) = dest_parent {
+                                let include_history = self.backup_include_history;
+                                let (tx, rx) = channel();
+                                self.backup_rx = Some(rx);
+                                self.backup_busy = true;
+                                self.backup_status = None;
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let res = uplook_recorder::backup::create_backup(
+                                        &src_folder,
+                                        &dest,
+                                        include_history,
+                                        env!("CARGO_PKG_VERSION"),
+                                    )
+                                    .map(|report| {
+                                        let extra = if report.included_history {
+                                            " and history database"
+                                        } else {
+                                            ""
+                                        };
+                                        (
+                                            format!(
+                                                "Backup saved ({} settings files{extra}): {}",
+                                                report.files.len(),
+                                                report.folder.display()
+                                            ),
+                                            false,
+                                        )
+                                    });
+                                    let _ = tx.send(res);
+                                    ctx.request_repaint();
+                                });
+                            }
+                        }
+                        if outlined_button(ui, "Restore backup…").clicked() {
+                            #[cfg(target_os = "macos")]
+                            {
+                                if let Some(chosen) = pick_backup_folder(
+                                    "Choose an Uplook backup folder",
+                                    "Inspect",
+                                ) {
+                                    match uplook_recorder::backup::inspect_backup(&chosen) {
+                                        Ok(preview) => {
+                                            self.restore_include_history = preview.has_history;
+                                            self.restore_preview = Some(preview);
+                                            self.backup_status = None;
+                                        }
+                                        Err(err) => self.backup_status = Some((false, err)),
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                self.restore_picker_open = true;
+                                self.backup_status = None;
+                            }
+                        }
+                        if self.backup_busy {
+                            ui.spinner();
+                            ui.label(RichText::new("Working…").color(muted()).size(12.0));
+                        }
+                    });
+                });
+                if demo_mode {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Backups are disabled in demo mode.")
+                            .color(muted())
+                            .size(12.0),
+                    );
+                } else if self.running {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Turn off background recording before restoring a backup.",
+                        )
+                        .color(muted())
+                        .size(12.0),
+                    );
+                }
+                if let Some((ok, msg)) = &self.backup_status
+                    && !msg.is_empty()
+                {
+                    ui.add_space(6.0);
+                    status_text(ui, if *ok { good() } else { critical() }, msg);
+                }
+            });
+
+            ui.add_space(12.0);
+
             // Appearance
             card(ui, "Appearance", |ui| {
                 const MODES: [(ThemeMode, &str); 3] = [
@@ -816,6 +1035,221 @@ impl Settings {
                 );
             });
         });
+
+        #[cfg(not(target_os = "macos"))]
+        if self.restore_picker_open {
+            let mut close = false;
+            let found = list_downloads_backups();
+            let modal = egui::Modal::new(egui::Id::unique("restore_picker_modal"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new("Choose a backup folder")
+                            .size(18.0)
+                            .strong()
+                            .color(text()),
+                    );
+                    ui.add_space(8.0);
+                    if !found.is_empty() {
+                        ui.label(
+                            RichText::new("Found in Downloads:")
+                                .color(muted())
+                                .size(12.0),
+                        );
+                        ui.add_space(4.0);
+                        for path in found.iter().take(6) {
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            if outlined_button(ui, &label).clicked() {
+                                match uplook_recorder::backup::inspect_backup(path) {
+                                    Ok(preview) => {
+                                        self.restore_include_history = preview.has_history;
+                                        self.restore_preview = Some(preview);
+                                        close = true;
+                                    }
+                                    Err(err) => {
+                                        self.backup_status = Some((false, err));
+                                        close = true;
+                                    }
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new("Or paste the full path to a backup folder:")
+                            .color(muted())
+                            .size(12.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.restore_path_draft)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("/path/to/uplook-backup-…"),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let trimmed = self.restore_path_draft.trim();
+                            if ui
+                                .add_enabled(!trimmed.is_empty(), egui::Button::new("Inspect"))
+                                .clicked()
+                            {
+                                match uplook_recorder::backup::inspect_backup(Path::new(trimmed)) {
+                                    Ok(preview) => {
+                                        self.restore_include_history = preview.has_history;
+                                        self.restore_preview = Some(preview);
+                                        close = true;
+                                    }
+                                    Err(err) => {
+                                        self.backup_status = Some((false, err));
+                                        close = true;
+                                    }
+                                }
+                            }
+                            if outlined_button(ui, "Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            if close || modal.should_close() {
+                self.restore_picker_open = false;
+            }
+        }
+
+        if let Some(preview) = self.restore_preview.clone() {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique("confirm_restore_backup"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, outline().gamma_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        RichText::new("Restore Uplook backup?")
+                            .size(18.0)
+                            .strong()
+                            .color(text()),
+                    );
+                    ui.add_space(8.0);
+                    fact(ui, "Created", &preview.created_at, text());
+                    fact(ui, "App version", &preview.app_version, text());
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Settings files to restore:")
+                            .color(muted())
+                            .size(12.0),
+                    );
+                    let list = if preview.files.is_empty() {
+                        "None".to_owned()
+                    } else {
+                        preview.files.join(", ")
+                    };
+                    ui.label(RichText::new(list).color(text()).size(12.0));
+                    if preview.has_history {
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.restore_include_history,
+                            "Also restore history database (replaces current history)",
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Your Starlink login is not in this backup and will not be changed.",
+                        )
+                        .color(muted())
+                        .size(12.0),
+                    );
+                    if self.running {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Background recording is running. Turn it off before restoring.",
+                            )
+                            .color(critical())
+                            .size(12.5),
+                        );
+                    }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let can_restore = !self.running && self.folder.is_some();
+                            if ui
+                                .add_enabled(
+                                    can_restore,
+                                    egui::Button::new(
+                                        RichText::new("Restore")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(crate::look::on_amber()),
+                                    )
+                                    .fill(amber())
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(99)),
+                                )
+                                .clicked()
+                                && let Some(dst) = self.folder.clone()
+                            {
+                                let include_history =
+                                    preview.has_history && self.restore_include_history;
+                                let src = preview.folder.clone();
+                                let (tx, rx) = channel();
+                                self.backup_rx = Some(rx);
+                                self.backup_busy = true;
+                                self.backup_status = None;
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let res = uplook_recorder::backup::restore_backup(
+                                        &src,
+                                        &dst,
+                                        include_history,
+                                    )
+                                    .map(|report| {
+                                        let extra = if report.included_history {
+                                            " and history database"
+                                        } else {
+                                            ""
+                                        };
+                                        (
+                                            format!(
+                                                "Restored {} settings files{extra}. Restart Uplook to reload rules and device names.",
+                                                report.files.len()
+                                            ),
+                                            true,
+                                        )
+                                    });
+                                    let _ = tx.send(res);
+                                    ctx.request_repaint();
+                                });
+                                close = true;
+                            }
+                            if outlined_button(ui, "Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            if close || modal.should_close() {
+                self.restore_preview = None;
+            }
+        }
 
         if self.release_step(ui, account) {
             action = SettingsAction::SignOutConfirmed;

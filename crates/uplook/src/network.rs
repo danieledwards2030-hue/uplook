@@ -105,6 +105,10 @@ pub struct Network {
     speed_history_cache: Option<SpeedHistoryCache>,
     speed_history_rx: Option<Receiver<SpeedHistoryCache>>,
     speed_history_loading: Option<(String, String, u64)>,
+    daily_usage_days: usize,
+    device_extra_cache: Option<DeviceExtraCache>,
+    device_extra_rx: Option<Receiver<DeviceExtraCache>>,
+    device_extra_loading: Option<(String, String, usize)>,
 }
 
 struct SpeedHistoryCache {
@@ -113,6 +117,15 @@ struct SpeedHistoryCache {
     hours: u64,
     loaded_ms: f64,
     points: Vec<uplook_recorder::ClientSpeedPoint>,
+}
+
+struct DeviceExtraCache {
+    dish: String,
+    client_key: String,
+    days: usize,
+    loaded_ms: f64,
+    daily: Vec<uplook_recorder::ClientDailyUsage>,
+    rule_log: Vec<uplook_recorder::RuleLogEntry>,
 }
 
 /// Say why device alerts would not arrive. True when the user wants to go to Settings.
@@ -166,6 +179,10 @@ impl Default for Network {
             speed_history_cache: None,
             speed_history_rx: None,
             speed_history_loading: None,
+            daily_usage_days: 7,
+            device_extra_cache: None,
+            device_extra_rx: None,
+            device_extra_loading: None,
         }
     }
 }
@@ -2302,6 +2319,9 @@ impl Network {
 
             ui.add_space(12.0);
             self.render_device_speed_history(ui, &ck, joined);
+
+            ui.add_space(14.0);
+            self.render_device_usage_and_rule_log(ui, &ck, joined);
         });
     }
 
@@ -2500,6 +2520,209 @@ impl Network {
                         .fill_alpha(0.06),
                 );
             });
+    }
+
+    fn render_device_usage_and_rule_log(
+        &mut self,
+        ui: &mut egui::Ui,
+        client_key: &str,
+        joined: &[(String, String)],
+    ) {
+        let Some(dish) = self.active_dish.clone() else {
+            return;
+        };
+        let Some(folder) = self
+            .prefs_folder
+            .clone()
+            .or_else(|| uplook_recorder::folder().ok())
+        else {
+            return;
+        };
+
+        let now = crate::feed::now_ms();
+        let days = self.daily_usage_days;
+        if let Some(rx) = &self.device_extra_rx {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    self.device_extra_cache = Some(loaded);
+                    self.device_extra_rx = None;
+                    self.device_extra_loading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.device_extra_rx = None;
+                    self.device_extra_loading = None;
+                }
+            }
+        }
+        let fresh = self.device_extra_cache.as_ref().is_some_and(|c| {
+            c.dish == dish
+                && c.client_key == client_key
+                && c.days == days
+                && now - c.loaded_ms < 60_000.0
+        });
+        let req_key = (dish.clone(), client_key.to_owned(), days);
+        let loading_this = self.device_extra_loading.as_ref() == Some(&req_key);
+        if !fresh && !loading_this {
+            let mut keys = vec![client_key.to_owned()];
+            for (from, _) in joined {
+                if resolve_joined_key(joined, from) == client_key && !keys.contains(from) {
+                    keys.push(from.clone());
+                }
+            }
+            let today = chrono::Local::now().date_naive();
+            let cutoff_day = (today - chrono::Days::new(days.saturating_sub(1) as u64))
+                .format("%Y-%m-%d")
+                .to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.device_extra_rx = Some(rx);
+            self.device_extra_loading = Some(req_key);
+            let ctx = ui.ctx().clone();
+            let dish_bg = dish.clone();
+            let key_bg = client_key.to_owned();
+            std::thread::spawn(move || {
+                let (daily, rule_log) = uplook_recorder::Store::open_readonly(&folder)
+                    .ok()
+                    .map(|store| {
+                        let daily = store
+                            .client_daily_usage(&dish_bg, &keys, &cutoff_day)
+                            .unwrap_or_default();
+                        let log = store
+                            .client_rule_log(&dish_bg, &keys, 12)
+                            .unwrap_or_default();
+                        (daily, log)
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(DeviceExtraCache {
+                    dish: dish_bg,
+                    client_key: key_bg,
+                    days,
+                    loaded_ms: now,
+                    daily,
+                    rule_log,
+                });
+                ctx.request_repaint();
+            });
+        }
+
+        // Daily usage, GB
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Daily usage, GB")
+                    .color(text())
+                    .strong()
+                    .size(13.5),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                const WINDOWS: [(usize, &str); 2] = [(7, "7 days"), (30, "30 days")];
+                crate::look::segmented_control(ui, &mut self.daily_usage_days, &WINDOWS);
+            });
+        });
+        ui.add_space(6.0);
+
+        let cache = self
+            .device_extra_cache
+            .as_ref()
+            .filter(|c| c.dish == dish && c.client_key == client_key && c.days == days);
+        let Some(cache) = cache else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading daily usage and rule log…")
+                        .color(muted())
+                        .size(12.0),
+                );
+            });
+            return;
+        };
+
+        if cache.daily.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No daily usage recorded for this device yet. The background recorder saves usage every five minutes.",
+                )
+                .color(muted())
+                .size(12.0),
+            );
+        } else {
+            let today = chrono::Local::now().date_naive();
+            let mut by_day: HashMap<&str, (f64, f64)> = HashMap::with_capacity(cache.daily.len());
+            for row in &cache.daily {
+                by_day.insert(row.day.as_str(), (row.down_gb, row.up_gb));
+            }
+            let mut labels: Vec<String> = Vec::with_capacity(days);
+            let mut down_vals: Vec<Option<f64>> = Vec::with_capacity(days);
+            let mut up_vals: Vec<Option<f64>> = Vec::with_capacity(days);
+            for back in (0..days).rev() {
+                let d = today - chrono::Days::new(back as u64);
+                let iso = d.format("%Y-%m-%d").to_string();
+                labels.push(d.format("%b %-d").to_string());
+                if let Some(&(dn, up)) = by_day.get(iso.as_str()) {
+                    down_vals.push(Some(dn));
+                    up_vals.push(Some(up));
+                } else {
+                    down_vals.push(None);
+                    up_vals.push(None);
+                }
+            }
+            let series = [
+                crate::charts::BarSeries {
+                    label: "Download",
+                    color: crate::look::down(),
+                    values: &down_vals,
+                },
+                crate::charts::BarSeries {
+                    label: "Upload",
+                    color: crate::look::up(),
+                    values: &up_vals,
+                },
+            ];
+            crate::charts::bar_chart(
+                ui,
+                ("device_daily_usage", client_key, days),
+                150.0,
+                Some("GB"),
+                |i| labels.get(i).cloned().unwrap_or_default(),
+                |v| format!("{v:.2} GB"),
+                &series,
+            );
+        }
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Rule log").color(text()).strong().size(13.5));
+        ui.add_space(6.0);
+        if cache.rule_log.is_empty() {
+            ui.label(
+                RichText::new("No rule actions recorded for this device in the last 30 days.")
+                    .color(muted())
+                    .size(12.0),
+            );
+        } else {
+            for entry in &cache.rule_log {
+                let when = local(entry.at_ms as f64)
+                    .format("%b %-d, %H:%M")
+                    .to_string();
+                let (dot_color, verb) = match entry.action.as_str() {
+                    "paused" => (amber(), "Paused"),
+                    "released" => (good(), "Unpaused"),
+                    "snoozed" => (crate::look::down(), "Snoozed"),
+                    "resumed" => (text(), "Resumed"),
+                    "pause_stopped" | "release_failed" => (critical(), "Attention"),
+                    "unpaused_by_hand" => (muted(), "Unpaused by you"),
+                    other => (muted(), other),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("●").color(dot_color).size(10.0));
+                    ui.label(RichText::new(when).color(muted()).size(11.5).monospace());
+                    ui.label(RichText::new(verb).color(text()).strong().size(12.0));
+                    if !entry.detail.is_empty() {
+                        ui.label(RichText::new(&entry.detail).color(muted()).size(12.0));
+                    }
+                });
+            }
+        }
     }
 }
 

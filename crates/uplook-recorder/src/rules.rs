@@ -1298,6 +1298,33 @@ pub fn next_morning_7am_ms(now_ms: f64) -> f64 {
     now_ms + 8.0 * 3_600_000.0
 }
 
+/// Best-effort append to the per-device `rule_log` table without failing rule actions.
+fn log_rule_event(
+    store: Option<&Store>,
+    folder: &Path,
+    dish_id: &str,
+    client_key: &str,
+    at_ms: f64,
+    action: &str,
+    detail: &str,
+) {
+    if let Some(s) = store {
+        let _ = s.add_rule_log(dish_id, client_key, at_ms, action, detail);
+    } else if let Ok(s) = Store::open(folder) {
+        let _ = s.add_rule_log(dish_id, client_key, at_ms, action, detail);
+    }
+}
+
+fn format_short_local_time(ms: f64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms as i64)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%a %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "later".into())
+}
+
 /// Temporarily snooze a rule until `until_ms`, returning any devices it exclusively owns that should be released.
 pub fn snooze_rule(
     folder: &Path,
@@ -1305,7 +1332,9 @@ pub fn snooze_rule(
     rule_key: &str,
     until_ms: f64,
 ) -> Result<Vec<RulePausedDevice>, String> {
-    update_rules(folder, |file| {
+    let now = crate::now_ms();
+    let mut logged_key: Option<String> = None;
+    let res = update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return Vec::new();
         };
@@ -1314,7 +1343,7 @@ pub fn snooze_rule(
         let mut to_release = Vec::new();
         if let Some(rule) = dish.rules.iter().find(|r| r.key() == rule_key) {
             let ck = rule.client_key.clone();
-            let now = crate::now_ms();
+            logged_key = Some(ck.clone());
             let still_held = !holding_rule_keys_at(&dish.rules, &dish.meta, &ck, now).is_empty();
             if let Some(own) = dish.ownership.get_mut(&ck) {
                 own.rule_keys.retain(|k| k != rule_key);
@@ -1332,12 +1361,18 @@ pub fn snooze_rule(
             }
         }
         to_release
-    })
+    })?;
+    if let Some(ck) = logged_key {
+        let detail = format!("Snoozed until {}", format_short_local_time(until_ms));
+        log_rule_event(None, folder, dish_id, &ck, now, "snoozed", &detail);
+    }
+    Ok(res)
 }
 
 /// End a rule's snooze immediately so it applies on the next tick.
 pub fn unsnooze_rule(folder: &Path, dish_id: &str, rule_key: &str) -> Result<(), String> {
     let now = crate::now_ms();
+    let mut logged_key: Option<String> = None;
     update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return;
@@ -1350,11 +1385,25 @@ pub fn unsnooze_rule(folder: &Path, dish_id: &str, rule_key: &str) -> Result<(),
             .iter()
             .find(|r| r.key() == rule_key)
             .map(|r| r.client_key.clone())
-            && let Some(own) = dish.ownership.get_mut(&ck)
         {
-            own.next_retry_ms = Some(now);
+            logged_key = Some(ck.clone());
+            if let Some(own) = dish.ownership.get_mut(&ck) {
+                own.next_retry_ms = Some(now);
+            }
         }
-    })
+    })?;
+    if let Some(ck) = logged_key {
+        log_rule_event(
+            None,
+            folder,
+            dish_id,
+            &ck,
+            now,
+            "resumed",
+            "Rule resumed by you",
+        );
+    }
+    Ok(())
 }
 
 /// Temporarily snooze every rule in a group until `until_ms`, returning any devices it exclusively owns to release.
@@ -1364,7 +1413,9 @@ pub fn snooze_group(
     group_id: &str,
     until_ms: f64,
 ) -> Result<Vec<RulePausedDevice>, String> {
-    update_rules(folder, |file| {
+    let now = crate::now_ms();
+    let mut logged_keys: Vec<String> = Vec::new();
+    let res = update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return Vec::new();
         };
@@ -1374,10 +1425,12 @@ pub fn snooze_group(
             .filter(|r| r.group_id.as_deref() == Some(group_id))
             .map(|r| (r.key(), r.client_key.clone()))
             .collect();
-        for (rk, _) in &pairs {
+        for (rk, ck) in &pairs {
             dish.meta.entry(rk.clone()).or_default().snoozed_until_ms = Some(until_ms);
+            if !logged_keys.contains(ck) {
+                logged_keys.push(ck.clone());
+            }
         }
-        let now = crate::now_ms();
         let mut to_release = Vec::new();
         let mut seen = HashSet::new();
         for (rk, ck) in pairs {
@@ -1399,12 +1452,18 @@ pub fn snooze_group(
             }
         }
         to_release
-    })
+    })?;
+    let detail = format!("Group snoozed until {}", format_short_local_time(until_ms));
+    for ck in logged_keys {
+        log_rule_event(None, folder, dish_id, &ck, now, "snoozed", &detail);
+    }
+    Ok(res)
 }
 
 /// End every rule's snooze in a group immediately.
 pub fn unsnooze_group(folder: &Path, dish_id: &str, group_id: &str) -> Result<(), String> {
     let now = crate::now_ms();
+    let mut logged_keys: Vec<String> = Vec::new();
     update_rules(folder, |file| {
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return;
@@ -1419,11 +1478,26 @@ pub fn unsnooze_group(folder: &Path, dish_id: &str, group_id: &str) -> Result<()
             if let Some(meta) = dish.meta.get_mut(&rk) {
                 meta.snoozed_until_ms = None;
             }
+            if !logged_keys.contains(&ck) {
+                logged_keys.push(ck.clone());
+            }
             if let Some(own) = dish.ownership.get_mut(&ck) {
                 own.next_retry_ms = Some(now);
             }
         }
-    })
+    })?;
+    for ck in logged_keys {
+        log_rule_event(
+            None,
+            folder,
+            dish_id,
+            &ck,
+            now,
+            "resumed",
+            "Group rule resumed by you",
+        );
+    }
+    Ok(())
 }
 
 /// Reset failed pause attempts so the user can retry pausing after "Stopped trying to pause after 3 attempts".
@@ -1747,8 +1821,10 @@ pub fn evaluate_and_apply_dish(
         live_clients_snapshot,
         reached_notices,
         unpaused_by_hand_cids,
+        unpaused_by_hand_keys,
     ) = update_rules(folder, |file| {
         let mut unpaused_by_hand_cids: Vec<u64> = Vec::new();
+        let mut unpaused_by_hand_keys: Vec<String> = Vec::new();
         let dish = file.dishes.entry(dish_id.to_owned()).or_default();
         dish.router_id = Some(router_id.to_owned());
         for r in &mut dish.rules {
@@ -1848,6 +1924,7 @@ pub fn evaluate_and_apply_dish(
                     if let Some(cid) = own.client_id {
                         unpaused_by_hand_cids.push(cid);
                     }
+                    unpaused_by_hand_keys.push(ck.clone());
                     own.by_hand = false;
                     own.rule_paused = false;
                     own.still_paused = false;
@@ -2067,6 +2144,7 @@ pub fn evaluate_and_apply_dish(
             live_snapshot,
             notices,
             unpaused_by_hand_cids,
+            unpaused_by_hand_keys,
         )
     })
     .unwrap_or_default();
@@ -2082,6 +2160,17 @@ pub fn evaluate_and_apply_dish(
 
     for cid in unpaused_by_hand_cids {
         saved_configs.remove_uplook_pause(router_id, cid);
+    }
+    for ck in unpaused_by_hand_keys {
+        log_rule_event(
+            store,
+            folder,
+            dish_id,
+            &ck,
+            now_ms,
+            "unpaused_by_hand",
+            "Unpaused in Starlink app while rule was active",
+        );
     }
 
     // 1. Crash recovery (`in_doubt` entries): read real router config first.
@@ -2460,6 +2549,15 @@ pub fn evaluate_and_apply_dish(
                     &format!("{label} paused"),
                     "A network rule paused this device.",
                 );
+                log_rule_event(
+                    store,
+                    folder,
+                    dish_id,
+                    &ck,
+                    now_ms,
+                    "paused",
+                    "Paused by network rule",
+                );
             }
             DeviceWriteOutcome::NeedsConfirmEmpty { .. } => {
                 // Ask the user once per router on the Rules page instead of burning attempts,
@@ -2565,6 +2663,15 @@ pub fn evaluate_and_apply_dish(
                 });
                 if should_notify {
                     notify::rule_notice(&format!("{label}: {PAUSE_STOPPED_MESSAGE}"), &err_msg);
+                    log_rule_event(
+                        store,
+                        folder,
+                        dish_id,
+                        &ck,
+                        now_ms,
+                        "pause_stopped",
+                        PAUSE_STOPPED_MESSAGE,
+                    );
                 }
             }
         }
@@ -2689,6 +2796,15 @@ pub fn evaluate_and_apply_dish(
                     &format!("{label} unpaused"),
                     "No rule holds this device anymore.",
                 );
+                log_rule_event(
+                    store,
+                    folder,
+                    dish_id,
+                    &ck,
+                    now_ms,
+                    "released",
+                    "Unpaused after rule ended",
+                );
             }
             DeviceWriteOutcome::AlreadySet => {
                 let _ = update_rules(folder, |f| {
@@ -2773,6 +2889,15 @@ pub fn evaluate_and_apply_dish(
                     notify::rule_notice(
                         &format!("{label} is still paused"),
                         "Couldn't release it automatically. Uplook will keep trying — or tap Unpause in Network.",
+                    );
+                    log_rule_event(
+                        store,
+                        folder,
+                        dish_id,
+                        &ck,
+                        now_ms,
+                        "release_failed",
+                        "Couldn't unpause automatically; will keep retrying",
                     );
                 }
             }

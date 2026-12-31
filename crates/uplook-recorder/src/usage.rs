@@ -94,8 +94,19 @@ pub(crate) fn count(
             )
         })
         .collect();
+    let mut prev_totals: std::collections::HashMap<String, (f64, f64)> = totals
+        .totals()
+        .into_iter()
+        .map(|d| {
+            (
+                uplook_core::client_rates::usage_key(d.client_id, Some(&d.mac_address)),
+                (d.rx_bytes, d.tx_bytes),
+            )
+        })
+        .collect();
     let live = totals.note_poll(devices.iter().map(|(_, id, mac)| (*id, *mac)));
     let mut speed_rows = Vec::with_capacity(devices.len());
+    let mut seen_keys = Vec::with_capacity(devices.len());
     for (client, client_id, mac_address) in devices {
         let client_key = uplook_core::client_rates::usage_key(client_id, Some(mac_address));
         // The router sometimes leaves the counters out. That is no reading, not zero.
@@ -117,7 +128,8 @@ pub(crate) fn count(
                 up_mbps = (tx_bytes - prev_tx) * 8.0 / dt_s / 1_000_000.0;
             }
         }
-        speed_rows.push((client_key, down_mbps, up_mbps));
+        speed_rows.push((client_key.clone(), down_mbps, up_mbps));
+        seen_keys.push(client_key);
         let seen = Observation {
             client_id,
             mac_address,
@@ -131,6 +143,32 @@ pub(crate) fn count(
         totals.observe(&seen, &live);
     }
     let _ = store.add_client_speeds(dish, now_ms, &speed_rows);
+    let mut daily_deltas = Vec::new();
+    for d in totals.totals() {
+        let key = uplook_core::client_rates::usage_key(d.client_id, Some(&d.mac_address));
+        if !seen_keys.contains(&key) {
+            continue;
+        }
+        if let Some((prev_rx, prev_tx)) = prev_totals.remove(&key) {
+            let drx = (d.rx_bytes - prev_rx).max(0.0);
+            let dtx = (d.tx_bytes - prev_tx).max(0.0);
+            if drx > 0.0 || dtx > 0.0 {
+                daily_deltas.push((key, drx, dtx));
+            }
+        }
+    }
+    if !daily_deltas.is_empty()
+        && let Some(utc) = chrono::DateTime::from_timestamp_millis(now_ms.round() as i64)
+    {
+        let today = utc.with_timezone(&chrono::Local).date_naive();
+        let cutoff = today - chrono::Days::new(35);
+        let _ = store.add_client_daily_deltas(
+            dish,
+            &today.format("%Y-%m-%d").to_string(),
+            &cutoff.format("%Y-%m-%d").to_string(),
+            &daily_deltas,
+        );
+    }
     totals.compact(now_ms);
     let kept = serde_json::to_string(&totals.snapshot()).map_err(|e| e.to_string())?;
     let save = |name: &str, value: &str| store.note(name, value).map_err(|e| e.to_string());

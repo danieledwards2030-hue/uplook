@@ -54,6 +54,22 @@ pub struct FirmwareEntry {
     pub version: String,
 }
 
+/// One calendar day of byte usage for a device on a dish's router.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientDailyUsage {
+    pub day: String,
+    pub down_gb: f64,
+    pub up_gb: f64,
+}
+
+/// One rule action logged for a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleLogEntry {
+    pub at_ms: i64,
+    pub action: String,
+    pub detail: String,
+}
+
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -100,6 +116,14 @@ CREATE TABLE IF NOT EXISTS client_speed (
 CREATE TABLE IF NOT EXISTS firmware (
     dish TEXT, kind TEXT, at_ms INTEGER, seen_ms INTEGER, version TEXT,
     PRIMARY KEY (dish, kind, at_ms)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS client_daily (
+    dish TEXT, client_key TEXT, day TEXT, rx_bytes REAL, tx_bytes REAL,
+    PRIMARY KEY (dish, client_key, day)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rule_log (
+    dish TEXT, client_key TEXT, at_ms INTEGER, action TEXT, detail TEXT,
+    PRIMARY KEY (dish, client_key, at_ms, action)
 ) WITHOUT ROWID;
 ";
 
@@ -852,6 +876,143 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    /// Accumulate positive per-device byte deltas for a local calendar day and prune rows older than `cutoff_day`.
+    pub fn add_client_daily_deltas(
+        &self,
+        dish: &str,
+        day: &str,
+        cutoff_day: &str,
+        deltas: &[(String, f64, f64)],
+    ) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO client_daily (dish, client_key, day, rx_bytes, tx_bytes)
+                 VALUES (?,?,?,?,?)
+                 ON CONFLICT(dish, client_key, day) DO UPDATE SET
+                     rx_bytes = rx_bytes + excluded.rx_bytes,
+                     tx_bytes = tx_bytes + excluded.tx_bytes",
+            )?;
+            for (ck, rx, tx_bytes) in deltas {
+                if !rx.is_finite() || !tx_bytes.is_finite() || (*rx <= 0.0 && *tx_bytes <= 0.0) {
+                    continue;
+                }
+                stmt.execute(params![dish, ck, day, rx.max(0.0), tx_bytes.max(0.0)])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM client_daily WHERE dish = ? AND day < ?",
+            params![dish, cutoff_day],
+        )?;
+        tx.commit()
+    }
+
+    /// Daily usage in GB summed across one or more joined device keys since `cutoff_day` (`YYYY-MM-DD`).
+    pub fn client_daily_usage(
+        &self,
+        dish: &str,
+        keys: &[String],
+        cutoff_day: &str,
+    ) -> Result<Vec<ClientDailyUsage>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut find = match self.0.prepare_cached(
+            "SELECT day, rx_bytes, tx_bytes FROM client_daily
+             WHERE dish = ? AND client_key = ? AND day >= ? ORDER BY day ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut by_day: std::collections::BTreeMap<String, (f64, f64)> =
+            std::collections::BTreeMap::new();
+        for key in keys {
+            let rows = find.query_map(params![dish, key, cutoff_day], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (day, rx, tx) = row?;
+                let e = by_day.entry(day).or_insert((0.0, 0.0));
+                e.0 += rx;
+                e.1 += tx;
+            }
+        }
+        Ok(by_day
+            .into_iter()
+            .map(|(day, (rx, tx))| ClientDailyUsage {
+                day,
+                down_gb: rx / 1e9,
+                up_gb: tx / 1e9,
+            })
+            .collect())
+    }
+
+    /// Append a rule action entry for a device and prune entries older than 30 days.
+    pub fn add_rule_log(
+        &self,
+        dish: &str,
+        client_key: &str,
+        at_ms: f64,
+        action: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let cutoff_ms = (at_ms - 30.0 * 86_400_000.0) as i64;
+        self.0.execute(
+            "INSERT OR REPLACE INTO rule_log (dish, client_key, at_ms, action, detail)
+             VALUES (?,?,?,?,?)",
+            params![dish, client_key, at_ms as i64, action, detail],
+        )?;
+        self.0.execute(
+            "DELETE FROM rule_log WHERE dish = ? AND at_ms < ?",
+            params![dish, cutoff_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Recent rule log entries across one or more joined device keys, newest first.
+    pub fn client_rule_log(
+        &self,
+        dish: &str,
+        keys: &[String],
+        limit: usize,
+    ) -> Result<Vec<RuleLogEntry>> {
+        if keys.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut find = match self.0.prepare_cached(
+            "SELECT at_ms, action, detail FROM rule_log
+             WHERE dish = ? AND client_key = ? ORDER BY at_ms DESC LIMIT ?",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut entries = Vec::new();
+        for key in keys {
+            let rows = find.query_map(params![dish, key, limit as i64], |row| {
+                Ok(RuleLogEntry {
+                    at_ms: row.get(0)?,
+                    action: row.get(1)?,
+                    detail: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                entries.push(row?);
+            }
+        }
+        entries.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
+        entries.truncate(limit);
+        Ok(entries)
     }
 }
 
