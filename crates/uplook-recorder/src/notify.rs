@@ -234,7 +234,7 @@ fn auth_status_label(status: isize) -> &'static str {
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 fn save_auth_status(folder: &std::path::Path, status: &str, error: Option<String>) {
-    let payload = json!({
+    let payload = serde_json::json!({
         "status": status,
         "error": error,
         "checkedMs": crate::now_ms(),
