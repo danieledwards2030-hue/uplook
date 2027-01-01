@@ -481,7 +481,6 @@ pub fn check_reboot_returned(
     let Some(entry) = load_pending_reboot(folder, dish_id) else {
         return false;
     };
-    let _ = now_ms;
     let uptime_dropped = match (entry.baseline_uptime_s, uptime_s) {
         (Some(before), Some(now)) => now + 5.0 < before,
         _ => false,
@@ -489,6 +488,9 @@ pub fn check_reboot_returned(
     if uptime_dropped || entry.saw_silence {
         clear_reboot(folder, dish_id);
         return true;
+    }
+    if now_ms - entry.started_ms >= REBOOT_GRACE_MS {
+        clear_reboot(folder, dish_id);
     }
     false
 }

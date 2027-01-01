@@ -199,6 +199,8 @@ pub struct RouterSettingsPage {
     read_rx: Option<Receiver<RouterConfigReadOutcome>>,
     write_rx: Option<Receiver<RouterConfigWriteOutcome>>,
     write_target: Option<WriteTarget>,
+    write_dish_id: Option<String>,
+    write_dish_name: Option<String>,
     write_banner_target: Option<WriteTarget>,
     write_banner_dish: Option<String>,
     write_banner_dish_id: Option<String>,
@@ -230,6 +232,8 @@ pub struct RouterSettingsPage {
     // Maintenance (Part 5B)
     confirm_reboot: Option<PendingReboot>,
     rx: Option<Receiver<MaintenanceOutcome>>,
+    reboot_dish_id: Option<String>,
+    reboot_dish_name: Option<String>,
     banner: Option<Banner>,
     banner_seen: bool,
     debug_preview: Option<String>,
@@ -372,6 +376,8 @@ impl RouterSettingsPage {
             && let Ok(outcome) = rx.try_recv()
         {
             let target = self.write_target.take();
+            self.write_dish_id = None;
+            self.write_dish_name = None;
             self.write_rx = None;
             self.write_banner_seen = false;
             self.write_banner_target = target;
@@ -503,6 +509,8 @@ impl RouterSettingsPage {
             && let Ok(outcome) = rx.try_recv()
         {
             self.rx = None;
+            self.reboot_dish_id = None;
+            self.reboot_dish_name = None;
             self.banner_seen = false;
             self.banner = Some(match outcome {
                 MaintenanceOutcome::Sent {
@@ -763,18 +771,27 @@ impl RouterSettingsPage {
                 // 3. Mesh nodes (read-only trust state + rename).
                 card(ui, "Mesh nodes", |ui| {
                     if self.write_target == Some(WriteTarget::Mesh) {
+                        let suffix = self
+                            .write_dish_name
+                            .as_deref()
+                            .filter(|_| self.write_dish_id.as_deref() != self.dish_id.as_deref())
+                            .map_or_else(String::new, |n| format!(" ({n})"));
                         if waiting_lock {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(amber()),
+                                    RichText::new(format!("Waiting for a rule to finish{suffix}…"))
+                                        .color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else if self.write_rx.is_some() {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Saving mesh node name…").color(muted()));
+                                ui.label(
+                                    RichText::new(format!("Saving mesh node name{suffix}…"))
+                                        .color(muted()),
+                                );
                             });
                             ui.add_space(6.0);
                         }
@@ -915,18 +932,27 @@ impl RouterSettingsPage {
                     ui.add_space(6.0);
 
                     if self.write_target == Some(WriteTarget::Dns) {
+                        let suffix = self
+                            .write_dish_name
+                            .as_deref()
+                            .filter(|_| self.write_dish_id.as_deref() != self.dish_id.as_deref())
+                            .map_or_else(String::new, |n| format!(" ({n})"));
                         if waiting_lock {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(amber()),
+                                    RichText::new(format!("Waiting for a rule to finish{suffix}…"))
+                                        .color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else if self.write_rx.is_some() {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Saving DNS setting…").color(muted()));
+                                ui.label(
+                                    RichText::new(format!("Saving DNS setting{suffix}…"))
+                                        .color(muted()),
+                                );
                             });
                             ui.add_space(6.0);
                         }
@@ -1045,18 +1071,27 @@ impl RouterSettingsPage {
                 // 5. Maintenance at the bottom, away from everyday settings.
                 card(ui, "Maintenance", |ui| {
                     if self.rx.is_some() {
+                        let suffix = self
+                            .reboot_dish_name
+                            .as_deref()
+                            .filter(|_| self.reboot_dish_id.as_deref() != self.dish_id.as_deref())
+                            .map_or_else(String::new, |n| format!(" ({n})"));
                         if waiting_lock {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Waiting for a rule to finish…").color(amber()),
+                                    RichText::new(format!("Waiting for a rule to finish{suffix}…"))
+                                        .color(amber()),
                                 );
                             });
                             ui.add_space(6.0);
                         } else {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Sending router command…").color(muted()));
+                                ui.label(
+                                    RichText::new(format!("Sending router command{suffix}…"))
+                                        .color(muted()),
+                                );
                             });
                             ui.add_space(6.0);
                         }
@@ -1173,6 +1208,8 @@ impl RouterSettingsPage {
                                             self.write_banner_dish_id = None;
                                             self.write_banner_seen = false;
                                             self.write_target = Some(WriteTarget::Mesh);
+                                            self.write_dish_id = Some(pending.dish_id.clone());
+                                            self.write_dish_name = Some(pending.dish_name.clone());
                                             let (tx, rx) = channel();
                                             self.write_rx = Some(rx);
                                             feed.rename_mesh_node(
@@ -1267,6 +1304,8 @@ impl RouterSettingsPage {
                                     self.write_banner_dish_id = None;
                                     self.write_banner_seen = false;
                                     self.write_target = Some(WriteTarget::Dns);
+                                    self.write_dish_id = Some(pending.dish_id.clone());
+                                    self.write_dish_name = Some(pending.dish_name.clone());
                                     let (tx, rx) = channel();
                                     self.write_rx = Some(rx);
                                     feed.set_custom_dns(
@@ -1330,6 +1369,8 @@ impl RouterSettingsPage {
                                 {
                                     self.banner = None;
                                     self.banner_seen = false;
+                                    self.reboot_dish_id = Some(pending.dish_id.clone());
+                                    self.reboot_dish_name = Some(pending.dish_name.clone());
                                     let (tx, rx) = channel();
                                     self.rx = Some(rx);
                                     feed.run_maintenance(
@@ -1374,19 +1415,27 @@ impl RouterSettingsPage {
 
         card(ui, "WiFi networks", |ui| {
             if self.write_target == Some(WriteTarget::Wifi) {
+                let suffix = self
+                    .write_dish_name
+                    .as_deref()
+                    .filter(|_| self.write_dish_id.as_deref() != self.dish_id.as_deref())
+                    .map_or_else(String::new, |n| format!(" ({n})"));
                 if waiting_lock {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Waiting for a rule to finish…").color(amber()));
+                        ui.label(
+                            RichText::new(format!("Waiting for a rule to finish{suffix}…"))
+                                .color(amber()),
+                        );
                     });
                     ui.add_space(6.0);
                 } else if self.write_rx.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new(
-                                "Waiting about 45 seconds for WiFi to restart before checking…",
-                            )
+                            RichText::new(format!(
+                                "Waiting about 45 seconds for WiFi to restart before checking{suffix}…"
+                            ))
                             .color(muted()),
                         );
                     });
@@ -1839,6 +1888,8 @@ impl RouterSettingsPage {
                 self.write_banner_dish_id = None;
                 self.write_banner_seen = false;
                 self.write_target = Some(WriteTarget::Wifi);
+                self.write_dish_id = Some(pending.dish_id.clone());
+                self.write_dish_name = Some(pending.dish_name.clone());
                 let (tx, rx) = channel();
                 self.write_rx = Some(rx);
                 let update = std::mem::take(&mut pending.update);
@@ -1897,16 +1948,26 @@ impl RouterSettingsPage {
 
         card(ui, "Bypass mode", |ui| {
             if self.write_target == Some(WriteTarget::Bypass) {
+                let suffix = self
+                    .write_dish_name
+                    .as_deref()
+                    .filter(|_| self.write_dish_id.as_deref() != self.dish_id.as_deref())
+                    .map_or_else(String::new, |n| format!(" ({n})"));
                 if waiting_lock {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Waiting for a rule to finish…").color(amber()));
+                        ui.label(
+                            RichText::new(format!("Waiting for a rule to finish{suffix}…"))
+                                .color(amber()),
+                        );
                     });
                     ui.add_space(6.0);
                 } else if self.write_rx.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Updating bypass mode…").color(muted()));
+                        ui.label(
+                            RichText::new(format!("Updating bypass mode{suffix}…")).color(muted()),
+                        );
                     });
                     ui.add_space(6.0);
                 }
@@ -2127,6 +2188,8 @@ impl RouterSettingsPage {
                 self.write_banner_dish_id = None;
                 self.write_banner_seen = false;
                 self.write_target = Some(WriteTarget::Bypass);
+                self.write_dish_id = Some(pending.dish_id.clone());
+                self.write_dish_name = Some(pending.dish_name.clone());
                 let (tx, rx) = channel();
                 self.write_rx = Some(rx);
                 feed.set_bypass_mode(

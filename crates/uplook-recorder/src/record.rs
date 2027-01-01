@@ -468,6 +468,7 @@ fn read_dish(
                 for transition in &tracker.update(&obs) {
                     notify::alert(store, dish, transition, true, rec_now);
                 }
+                dish_settings::clear_reboot(folder, dish);
             }
         }
     }
@@ -541,6 +542,9 @@ fn count_devices(account: &mut Account, store: &Store, folder: &Path, kit: &mut 
             Some((id?, now))
         });
     if let Some(status) = fetched_status {
+        if let Some(uptime_s) = uplook_cloud::number(&status["deviceState"]["uptimeS"]) {
+            dish_settings::check_reboot_returned(folder, dish, Some(uptime_s), now);
+        }
         notify_dish_status(store, dish, kit, &status, now);
         let _ = store.note_aim(dish, &status, now);
         if let Some(version) = status["deviceInfo"]["softwareVersion"].as_str() {

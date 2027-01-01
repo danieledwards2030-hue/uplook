@@ -3260,6 +3260,9 @@ impl Worker {
             overview.dish_unreachable = false;
             overview.dish_quiet = dish_is_quiet(dish.reported_ms, now_ms());
             overview.internet_unreachable = false;
+            overview.error = None;
+            overview.error_detail = None;
+            overview.failures = 0;
         }
         {
             let of = |column: &str| dish.get(column).and_then(number);

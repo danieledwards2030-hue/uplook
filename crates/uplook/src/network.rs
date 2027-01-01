@@ -524,6 +524,24 @@ impl Network {
         );
     }
 
+    pub fn sync_active_dish(&mut self, dish_id: Option<&str>, dish_name: &str) {
+        if dish_id.is_some() && !dish_name.is_empty() {
+            self.active_dish_label = Some(dish_name.to_owned());
+        } else if dish_id.is_none() {
+            self.active_dish_label = None;
+        }
+        let new_dish = dish_id.map(str::to_owned);
+        if new_dish != self.active_dish {
+            let switched_dish = self.active_dish.is_some() && new_dish.is_some();
+            self.active_dish = new_dish;
+            if switched_dish {
+                self.opened = None;
+                self.rename_for = None;
+                self.join_pick = None;
+            }
+        }
+    }
+
     pub fn poll_write(&mut self) {
         self.rules_panel.poll_release(self.prefs_folder.as_ref());
         let Some(rx) = &self.in_flight else {

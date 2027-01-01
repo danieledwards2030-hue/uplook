@@ -1479,9 +1479,13 @@ impl Settings {
                         });
                     });
                 });
-            if close || modal.should_close() {
+            if close || (self.release_rx.is_none() && modal.should_close()) {
                 self.confirm_signout = false;
                 self.release_error = None;
+                if self.release_rx.is_none() {
+                    self.release_intent = None;
+                    self.paused_devices.clear();
+                }
             }
         }
 

@@ -1848,9 +1848,11 @@ pub fn evaluate_and_apply_dish(
         reached_notices,
         unpaused_by_hand_cids,
         unpaused_by_hand_keys,
+        confirmed_uplook_cids,
     ) = update_rules(folder, |file| {
         let mut unpaused_by_hand_cids: Vec<u64> = Vec::new();
         let mut unpaused_by_hand_keys: Vec<String> = Vec::new();
+        let mut confirmed_uplook_cids: Vec<u64> = Vec::new();
         let dish = file.dishes.entry(dish_id.to_owned()).or_default();
         dish.router_id = Some(router_id.to_owned());
         for r in &mut dish.rules {
@@ -2111,6 +2113,9 @@ pub fn evaluate_and_apply_dish(
             if own.in_doubt && seen_blocked {
                 own.pause_took_effect();
                 own.list_confirmed = true;
+                if let Some(cid) = own.client_id {
+                    confirmed_uplook_cids.push(cid);
+                }
                 note_pause(&mut dish.pauses, applied(&ck, now_ms, Some(now_ms)));
             }
             if own.in_doubt {
@@ -2135,6 +2140,10 @@ pub fn evaluate_and_apply_dish(
                 if own.rule_paused {
                     own.rule_keys = holding;
                     own.waiting_reconnect = false;
+                    own.still_paused = false;
+                    own.release_attempts = 0;
+                    own.notified_release_stuck = false;
+                    own.last_error = None;
                     own.next_retry_ms = None;
                     continue;
                 }
@@ -2171,6 +2180,7 @@ pub fn evaluate_and_apply_dish(
             notices,
             unpaused_by_hand_cids,
             unpaused_by_hand_keys,
+            confirmed_uplook_cids,
         )
     })
     .unwrap_or_default();
@@ -2184,6 +2194,9 @@ pub fn evaluate_and_apply_dish(
         }
     }
 
+    for cid in confirmed_uplook_cids {
+        saved_configs.record_uplook_pause(router_id, cid);
+    }
     for cid in unpaused_by_hand_cids {
         saved_configs.remove_uplook_pause(router_id, cid);
     }
@@ -2213,13 +2226,8 @@ pub fn evaluate_and_apply_dish(
                     &saved_configs,
                     router_id,
                 );
-                let empty_uplook_only = saved_configs.empty_means_only_uplook_unpaused(
-                    router_id,
-                    &cfg,
-                    &entries,
-                    &live_clients_snapshot,
-                );
                 let mut cleared_uplook_cids: Vec<u64> = Vec::new();
+                let mut recorded_uplook_cids: Vec<u64> = Vec::new();
                 let mut notify_stuck: Vec<String> = Vec::new();
                 let _ = update_rules(folder, |f| {
                     let Some(d) = f.dishes.get_mut(dish_id) else {
@@ -2228,6 +2236,13 @@ pub fn evaluate_and_apply_dish(
                     for ck in &to_reconcile {
                         if let Some(own) = d.ownership.get_mut(ck) {
                             let cid = own.client_id;
+                            let empty_uplook_only = saved_configs.empty_means_only_uplook_unpaused(
+                                router_id,
+                                cid,
+                                &cfg,
+                                &entries,
+                                &live_clients_snapshot,
+                            );
                             let entry = entries.iter().find(|e| {
                                 cid.is_some() && e["clientId"].as_u64() == cid
                                     || own.mac_address.as_deref().is_some_and(|m| {
@@ -2241,6 +2256,9 @@ pub fn evaluate_and_apply_dish(
                                     own.pause_took_effect();
                                     // The rule may have ended meanwhile.
                                     own.next_retry_ms = Some(now_ms);
+                                    if let Some(cid) = cid {
+                                        recorded_uplook_cids.push(cid);
+                                    }
                                     note_pause(&mut d.pauses, applied(ck, now_ms, None));
                                 }
                                 Some(_) => {
@@ -2319,6 +2337,9 @@ pub fn evaluate_and_apply_dish(
                         }
                     }
                 });
+                for cid in recorded_uplook_cids {
+                    saved_configs.record_uplook_pause(router_id, cid);
+                }
                 for cid in cleared_uplook_cids {
                     saved_configs.remove_uplook_pause(router_id, cid);
                 }
@@ -2807,7 +2828,13 @@ pub fn evaluate_and_apply_dish(
                     };
                 }
                 let (router, live) = (self.router_id, self.live_clients);
-                if saved.empty_means_only_uplook_unpaused(router, before, entries, live) {
+                if saved.empty_means_only_uplook_unpaused(
+                    router,
+                    Some(self.client_id),
+                    before,
+                    entries,
+                    live,
+                ) {
                     saved.remove_uplook_pause(router, self.client_id);
                     self.by_user = true;
                     return Settled::Yes;
@@ -3061,7 +3088,13 @@ pub fn release_devices_now(
                     };
                 }
                 let (router, live) = (self.router_id, self.live_clients);
-                if saved.empty_means_only_uplook_unpaused(router, before, entries, live) {
+                if saved.empty_means_only_uplook_unpaused(
+                    router,
+                    Some(self.client_id),
+                    before,
+                    entries,
+                    live,
+                ) {
                     saved.remove_uplook_pause(router, self.client_id);
                     return Settled::Yes;
                 }

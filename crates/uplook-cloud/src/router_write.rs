@@ -388,6 +388,7 @@ impl SavedRouterConfigs {
     pub fn empty_means_only_uplook_unpaused(
         &self,
         router_id: &str,
+        client_id: Option<u64>,
         config: &Value,
         entries: &[Value],
         live_clients: &[Value],
@@ -401,7 +402,7 @@ impl SavedRouterConfigs {
         let Some(uplook_cids) = self.empty_ok.only_uplook_pauses.get(router_id) else {
             return false;
         };
-        if uplook_cids.is_empty() {
+        if !client_id.is_some_and(|id| uplook_cids.contains(&id)) {
             return false;
         }
         let previous = self.get(router_id);
@@ -1077,6 +1078,7 @@ pub fn execute_device_write(
                     && find_missing_configs(&after_entries, &other_live, &other_prev).is_empty())
                 || saved_configs.empty_means_only_uplook_unpaused(
                     req.router_id,
+                    Some(req.client_id),
                     &after,
                     &after_entries,
                     &other_live,

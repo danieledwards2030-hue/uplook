@@ -81,6 +81,8 @@ pub struct DishSettingsPage {
 
     // Part 5B maintenance & debug data preview
     maint_rx: Option<Receiver<MaintenanceOutcome>>,
+    maint_dish_id: Option<String>,
+    maint_dish_name: Option<String>,
     maint_confirm: Option<PendingMaintenance>,
     maint_banner: Option<Banner>,
     maint_banner_seen: bool,
@@ -260,6 +262,8 @@ impl DishSettingsPage {
             && let Ok(outcome) = rx.try_recv()
         {
             self.maint_rx = None;
+            self.maint_dish_id = None;
+            self.maint_dish_name = None;
             self.maint_banner_seen = false;
             self.maint_banner = Some(match outcome {
                 MaintenanceOutcome::Sent {
@@ -859,9 +863,15 @@ impl DishSettingsPage {
                     ui.add_space(6.0);
                 }
                 if self.maint_rx.is_some() {
+                    let msg = match (self.maint_dish_id.as_deref(), self.maint_dish_name.as_deref()) {
+                        (Some(id), Some(name)) if Some(id) != self.dish_id.as_deref() => {
+                            format!("Sending maintenance command for {name}…")
+                        }
+                        _ => "Sending maintenance command…".to_owned(),
+                    };
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Sending maintenance command…").color(muted()));
+                        ui.label(RichText::new(msg).color(muted()));
                     });
                     ui.add_space(6.0);
                 }
@@ -1065,6 +1075,8 @@ impl DishSettingsPage {
                                     self.maint_banner = None;
                                     self.maint_banner_seen = false;
                                     let (tx, rx) = channel();
+                                    self.maint_dish_id = Some(pending.dish_id.clone());
+                                    self.maint_dish_name = Some(pending.dish_name.clone());
                                     self.maint_rx = Some(rx);
                                     feed.run_maintenance(
                                         pending.dish_id.clone(),

@@ -1715,6 +1715,11 @@ impl eframe::App for App {
             test.advance(self, ctx);
             self.test = Some(test);
         }
+        if let Some(account) = &self.account {
+            let d_id = account.dish();
+            let d_name = Self::current_dish_name(account);
+            self.network.sync_active_dish(d_id.as_deref(), &d_name);
+        }
         self.network.poll_write();
     }
 

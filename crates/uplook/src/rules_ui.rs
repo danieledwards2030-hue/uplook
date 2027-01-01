@@ -584,6 +584,7 @@ impl RulesPanel {
         if switching_dish || dish_id != self.active_dish.as_deref() {
             if dish_id != self.active_dish.as_deref() {
                 self.active_dish = dish_id.map(str::to_owned);
+                self.banner = None;
             }
             self.form = None;
             self.form_error = None;
@@ -1951,6 +1952,12 @@ impl RulesPanel {
 
         // Item 3 & 7: Delete rule/group modal. "Keep paused" hands devices over as by_hand = true!
         if let Some(pending) = self.pending_delete.take() {
+            if self.active_dish.as_deref() != Some(pending.dish_id.as_str()) {
+                if self.release_rx.is_some() {
+                    self.pending_delete = Some(pending);
+                }
+                return action;
+            }
             let mut keep = true;
             let mut close = false;
             egui::Modal::new(egui::Id::unique("confirm_delete_rule"))
