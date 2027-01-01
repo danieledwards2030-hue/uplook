@@ -39,14 +39,15 @@ This information stays on your computer and is never sent anywhere other than ba
 
 - On macOS App Store builds, Uplook opens a non-persistent `WKWebView` pointing directly to `https://www.starlink.com/account`; on desktop Linux/Windows/non-store macOS builds, the separate `uplook-signin` helper opens a temporary sign-in window so you sign in directly with Starlink.
 - Uplook never sees or stores your Starlink password.
-- Once signed in, the resulting session cookies are stored **only** in Apple's Data Protection Keychain (Mac App Store builds, shared exclusively with `Uplook Recorder`) or encrypted locally using a key stored in your OS keychain/credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
+- Once signed in, the resulting session cookies are stored **only** in Apple's Data Protection Keychain (Mac App Store builds, shared exclusively with `Uplook Recorder`) or encrypted locally on disk with XChaCha20-Poly1305 using a key stored in your OS keychain/credential store (direct macOS Keychain, Windows Credential Manager, or Linux Secret Service).
 - Signing out immediately removes the saved session and stops background recording.
 
 ## 4. Background Recorder & Notifications
 
 - The optional background helper (`Uplook Recorder`) is **off by default** and runs only after you turn it on.
 - When enabled, it reads your dish and router through your Starlink account every 5 minutes (and checks local rules), recording dish telemetry, firmware versions, per-device byte counters, per-device daily usage totals, per-device speed samples, and rule action logs locally in `history.db`.
-- System notifications are sent locally (`UNUserNotificationCenter` on Mac App Store builds, `osascript` on non-store macOS, desktop notifications on Linux) only after you enable them (and grant permission on macOS). You can configure local quiet hours in `alerts-prefs.json` to silence non-critical (or all) OS notifications while still logging alerts in the bell and Activity page. No remote push servers are used.
+- Any saved dish location (`dish-locations.json`) stays strictly on your device and is never sent to CelesTrak or any third party.
+- System notifications are sent locally (`UNUserNotificationCenter` on Mac App Store builds, `osascript` on direct macOS, desktop notifications on Linux, and toast notifications on Windows) only after you enable them (and grant permission on macOS). You can configure local quiet hours in `alerts-prefs.json` to silence non-critical (or all) OS notifications while still logging alerts in the bell and Activity page. No remote push servers are used.
 
 ## 5. Importing Existing Data & Local Backup/Restore
 

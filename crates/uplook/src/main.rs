@@ -50,6 +50,9 @@ const USAGE: &str = "uplook [--dish] [--record] [--self-test <folder>] [--fake-s
   --self-test <folder>     check the riskiest parts, save a screenshot, exit
   --fake-starlink <port>   connect only to a local fake Starlink on 127.0.0.1:<port>";
 
+#[cfg(all(feature = "app-store", not(target_os = "macos")))]
+compile_error!("The `app-store` feature is supported on macOS only.");
+
 #[cfg(feature = "app-store")]
 const USAGE: &str = "uplook (no command-line options are accepted in the App Store build)";
 

@@ -8,15 +8,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(all(target_os = "macos", feature = "app-store", feature = "file-vault"))]
-compile_error!("features `app-store` and `file-vault` cannot be enabled together on macOS");
+#[cfg(all(feature = "app-store", feature = "file-vault"))]
+compile_error!("features `app-store` and `file-vault` cannot be enabled together");
 
-#[cfg(all(
-    not(target_os = "macos"),
-    feature = "app-store",
-    not(feature = "file-vault")
-))]
+#[cfg(all(feature = "app-store", not(target_os = "macos")))]
 compile_error!("The `app-store` feature is supported on macOS only.");
+
+#[cfg(not(any(feature = "app-store", feature = "file-vault")))]
+compile_error!("enable either `file-vault` or `app-store`");
 
 const UNREADABLE: &str = "the saved login could not be read";
 

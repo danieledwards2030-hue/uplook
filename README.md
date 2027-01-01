@@ -67,7 +67,7 @@ sudo apt install ./uplook_0.2.0_amd64.deb
 **Run anyway**. To update, unzip the new version into a new folder and open it there:
 Windows cannot replace a program that is running, and the recorder moves over by itself.
 
-**macOS 13 or newer, Apple silicon:** through TestFlight.
+**macOS 15 or newer, Apple silicon:** through TestFlight.
 
 Record in the background on only one computer. Two would each try to run your rules.
 

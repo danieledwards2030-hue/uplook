@@ -511,7 +511,7 @@ impl SetupHelper {
                         }
                         if dish_reachable && status.is_object() {
                             status_text(ui, good(), "Online and answering");
-                            if let Some(up) = status["deviceState"]["uptimeS"].as_f64() {
+                            if let Some(up) = uplook_cloud::number(&status["deviceState"]["uptimeS"]) {
                                 ui.label(
                                     RichText::new(format!("Powered on for {}", duration(up)))
                                         .color(crate::look::text())

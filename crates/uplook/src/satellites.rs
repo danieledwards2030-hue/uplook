@@ -950,7 +950,7 @@ impl SatellitesView {
         let cache_folder = cache_folder.clone();
         let mut out_action = SatellitesAction::None;
         let minimized = ui.ctx().input(|i| i.viewport().minimized == Some(true));
-        let just_opened = !self.was_open;
+        let just_opened = !minimized && !self.was_open;
         self.was_open = !minimized;
         self.ensure_worker(ui.ctx());
         self.set_active(!minimized);
@@ -983,7 +983,7 @@ impl SatellitesView {
         let hourly_due = self
             .last_catalog_check
             .is_some_and(|t| t.elapsed() >= CACHE_RECHECK_EVERY);
-        if source_changed || just_opened || hourly_due {
+        if !minimized && (source_changed || just_opened || hourly_due) {
             self.loaded_source = Some(source_key.clone());
             self.last_catalog_check = Some(Instant::now());
             if self.snapshot.is_none() && self.worker_error.is_none() {
@@ -1393,10 +1393,14 @@ impl SatellitesView {
         if let Some(map) = obstruction_map
             && let Some(cells) = map["snr"].as_array()
         {
-            let size = map["numRows"].as_u64().unwrap_or(0) as usize;
-            if size > 1 && cells.len() == size * size {
+            let size = usize::try_from(map["numRows"].as_u64().unwrap_or(0)).unwrap_or(0);
+            if size > 1 && size.checked_mul(size) == Some(cells.len()) {
                 let max_theta = (map["maxThetaDeg"].as_f64().unwrap_or(80.0) as f32).to_radians();
-                let dish_framed = map["mapReferenceFrame"] == "FRAME_UT";
+                let dish_framed = match map["mapReferenceFrame"].as_str() {
+                    Some("FRAME_UT") => true,
+                    Some("FRAME_EARTH") => false,
+                    _ => uplook_core::alignment::is_mini(dish_status),
+                };
                 let az_deg = dish_status["boresightAzimuthDeg"].as_f64().unwrap_or(0.0) as f32;
                 let (sin, cos) = az_deg.to_radians().sin_cos();
                 let centre_idx = (size - 1) as f32 / 2.0;

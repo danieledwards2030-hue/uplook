@@ -1720,6 +1720,12 @@ impl eframe::App for App {
             let d_name = Self::current_dish_name(account);
             self.network.sync_active_dish(d_id.as_deref(), &d_name);
         }
+        self.shared.set_demo_active(
+            !minimized
+                && self.source == Source::Demo
+                && self.account.is_none()
+                && self.demo.is_none(),
+        );
         self.network.poll_write();
     }
 

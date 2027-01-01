@@ -46,6 +46,12 @@ enum ReleaseIntent {
     TurnOffRecording,
 }
 
+type RecorderCheck = (
+    Option<Report>,
+    bool,
+    Option<uplook_recorder::notify::NotifyAuthStatus>,
+);
+
 #[derive(Default)]
 pub struct Settings {
     confirm_signout: bool,
@@ -58,7 +64,9 @@ pub struct Settings {
     report: Report,
     running: bool,
     checked_ms: Option<f64>,
-    checking: Option<Receiver<(Option<Report>, bool)>>,
+    checking: Option<Receiver<RecorderCheck>>,
+    #[cfg(all(target_os = "macos", feature = "app-store"))]
+    auth_status: Option<uplook_recorder::notify::NotifyAuthStatus>,
     export_dataset: ExportDataset,
     export_format: ExportFormat,
     export_status: Option<(bool, String)>,
@@ -171,10 +179,16 @@ impl Settings {
     }
 
     fn refresh_recorder(&mut self, ctx: &egui::Context) {
-        if let Some((report, running)) = self.checking.as_ref().and_then(|c| c.try_recv().ok()) {
+        if let Some((report, running, _auth_status)) =
+            self.checking.as_ref().and_then(|c| c.try_recv().ok())
+        {
             self.checking = None;
             self.report = report.unwrap_or_else(|| self.report.clone());
             self.running = running;
+            #[cfg(all(target_os = "macos", feature = "app-store"))]
+            {
+                self.auth_status = _auth_status;
+            }
         }
         let now = crate::feed::now_ms();
         if self.checked_ms.is_some_and(|at| now - at < 10_000.0) {
@@ -192,7 +206,12 @@ impl Settings {
             let report = Store::open_readonly(&folder)
                 .ok()
                 .map(|store| Report::read(&store));
-            let _ = send.send((report, uplook_recorder::is_running(&folder)));
+            let auth_status = if cfg!(all(target_os = "macos", feature = "app-store")) {
+                uplook_recorder::notify::load_auth_status(&folder)
+            } else {
+                None
+            };
+            let _ = send.send((report, uplook_recorder::is_running(&folder), auth_status));
             ctx.request_repaint();
         });
     }
@@ -391,14 +410,14 @@ impl Settings {
                             amber(),
                             "Notifications need background recording to be turned on.",
                         );
-                    } else if let Some(st) = uplook_recorder::notify::load_auth_status(folder) {
+                    } else if let Some(st) = &self.auth_status {
                         ui.add_space(4.0);
                         let color = match st.status.as_str() {
                             "Authorized" | "Provisional" => good(),
                             "Denied" => critical(),
                             _ => amber(),
                         };
-                        let text = match st.error {
+                        let text = match &st.error {
                             Some(err) => format!("Uplook Recorder: {} ({err})", st.status),
                             None => format!("Uplook Recorder: {}", st.status),
                         };
@@ -415,6 +434,7 @@ impl Settings {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if show_allow && primary_button(ui, "Allow notifications").clicked() {
                             uplook_recorder::notify::request_auth_via_recorder(folder);
+                            self.checked_ms = None;
                         }
                         if outlined_button(ui, "Open System Settings").clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(

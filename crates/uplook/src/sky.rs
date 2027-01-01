@@ -43,16 +43,22 @@ void main() {
 
 /// Cells become points on the dome, `w` holding 0 unmapped, 1 clear, 2 partial,
 /// 3 obstructed.
-fn dome_points(map: &Value, boresight_azimuth_deg: f32) -> Vec<f32> {
-    let size = map["numRows"].as_u64().unwrap_or(0) as usize;
+fn dome_points(map: &Value, boresight_azimuth_deg: f32, is_mini: bool) -> Vec<f32> {
+    let Ok(size) = usize::try_from(map["numRows"].as_u64().unwrap_or(0)) else {
+        return Vec::new();
+    };
     let Some(cells) = map["snr"]
         .as_array()
-        .filter(|c| size > 1 && c.len() == size * size)
+        .filter(|c| size > 1 && size.checked_mul(size) == Some(c.len()))
     else {
         return Vec::new();
     };
     let max_theta = (map["maxThetaDeg"].as_f64().unwrap_or(80.0) as f32).to_radians();
-    let dish_framed = map["mapReferenceFrame"] == "FRAME_UT";
+    let dish_framed = match map["mapReferenceFrame"].as_str() {
+        Some("FRAME_UT") => true,
+        Some("FRAME_EARTH") => false,
+        _ => is_mini,
+    };
     let (sin, cos) = boresight_azimuth_deg.to_radians().sin_cos();
     let centre = (size - 1) as f32 / 2.0;
     let mut points = Vec::with_capacity(cells.len() * 4);
@@ -266,7 +272,8 @@ impl Sky {
         let upload = changed.then(|| {
             self.drawn = map.cloned();
             self.last_boresight_az = Some(azimuth);
-            map.map_or_else(Vec::new, |map| dome_points(map, azimuth))
+            let is_mini = uplook_core::alignment::is_mini(status);
+            map.map_or_else(Vec::new, |map| dome_points(map, azimuth, is_mini))
         });
 
         let target = [0.0, 0.48, 0.0];
@@ -279,7 +286,7 @@ impl Sky {
             target[1] + height,
             flat * self.yaw.cos(),
         ];
-        let aspect = rect.width() / rect.height().max(1.0);
+        let aspect = rect.width().max(1.0) / rect.height().max(1.0);
         let mvp = multiply(&perspective(0.9, aspect, 0.12, 90.0), &look_at(eye, target));
 
         // Recessed Material dark surface (no harsh border)

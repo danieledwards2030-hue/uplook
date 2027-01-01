@@ -2,7 +2,7 @@
 //! window is showing; the interface only reads what it leaves in `Shared`.
 
 use serde_json::Value;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use uplook_core::telemetry::{
     OutageEvent, RouterReadings, TelemetryAccumulator, TelemetrySample, decode_history_window,
@@ -38,14 +38,60 @@ pub struct Live {
     pub recorded: usize,
 }
 
+struct DemoGate {
+    active: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Default for DemoGate {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(true),
+            changed: Condvar::new(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct Shared(Arc<Mutex<Live>>);
+pub struct Shared {
+    live: Arc<Mutex<Live>>,
+    demo_gate: Arc<DemoGate>,
+}
 
 impl Shared {
     pub fn read(&self) -> MutexGuard<'_, Live> {
-        self.0
+        self.live
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_demo_active(&self, active: bool) {
+        let mut cur = self
+            .demo_gate
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *cur != active {
+            *cur = active;
+            if active {
+                self.demo_gate.changed.notify_all();
+            }
+        }
+    }
+
+    fn wait_until_demo_active(&self) {
+        let mut cur = self
+            .demo_gate
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while !*cur {
+            cur = self
+                .demo_gate
+                .changed
+                .wait(cur)
+                .unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// Reads are failing and the last good one is too old to go on showing as current.
@@ -137,6 +183,7 @@ fn demo(shared: &Shared, wake: &dyn Fn()) {
         .and_then(|text| text.parse().ok())
         .unwrap_or(900);
     loop {
+        shared.wait_until_demo_active();
         // Advancing the counter alone walks the ring, as the dish does.
         counter += 1;
         history["current"] = counter.to_string().into();

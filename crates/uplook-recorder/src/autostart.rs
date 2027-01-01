@@ -4,6 +4,9 @@
 //! - Standard builds: uses a LaunchAgent plist on macOS, a desktop entry on Linux, or the
 //!   user's `Run` registry key on Windows.
 
+#[cfg(all(feature = "app-store", not(target_os = "macos")))]
+compile_error!("The `app-store` feature is supported on macOS only.");
+
 #[cfg(all(not(target_os = "macos"), not(feature = "app-store")))]
 use crate::record::is_running;
 use std::fs;
