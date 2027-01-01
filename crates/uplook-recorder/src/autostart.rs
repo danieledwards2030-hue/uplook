@@ -514,10 +514,11 @@ fn start_with_registry(app: &Path, folder: &Path) -> Result<(), String> {
         return start(app);
     }
     if moved {
-        fs::write(stop_flag_path(folder), "").map_err(|error| error.to_string())?;
+        let target = app.to_string_lossy();
+        fs::write(stop_flag_path(folder), target.as_bytes()).map_err(|error| error.to_string())?;
         // Spawn the replacement immediately; it waits up to 60s for the old recorder
         // to honor stop-flag and release recorder.lock, even if the GUI exits first.
-        let _ = start(app);
+        start(app)?;
     }
     Ok(())
 }

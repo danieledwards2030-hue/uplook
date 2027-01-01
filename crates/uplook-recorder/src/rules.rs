@@ -1036,6 +1036,7 @@ pub fn upsert_group_rule(
             })
             .collect();
         dish.rules = project_group_rules(&dish.groups, &dish.rules, &counters, now_ms);
+        let new_shared = uplook_core::data_meter::shared_usage_by_group(&dish.rules);
         for r in &mut dish.rules {
             if r.group_id.as_deref() != Some(&group_id) {
                 continue;
@@ -1055,6 +1056,8 @@ pub fn upsert_group_rule(
                 r.observed_rx = rx;
                 r.observed_tx = tx;
                 r.acted_this_cycle = false;
+            } else {
+                r.acted_this_cycle &= r.charged_bytes(&new_shared) >= r.allocation_bytes;
             }
         }
         let new_group_rule_keys: HashSet<String> = member_keys

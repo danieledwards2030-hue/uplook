@@ -40,11 +40,19 @@ pub fn resume(wake: impl Fn() + Send + 'static) -> Option<Receiver<Outcome>> {
     if !vault::holds_login(&folder) {
         return None;
     }
+    let generation = AUTH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let work = move || {
+        let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if AUTH_GEN.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
         let vault = Vault::open(&folder)?;
         let Some(session) = vault.load()? else {
             return Ok(None);
         };
+        if AUTH_GEN.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
         Ok(Some(Login {
             session,
             vault: Some(vault),
@@ -57,9 +65,12 @@ pub fn resume(wake: impl Fn() + Send + 'static) -> Option<Receiver<Outcome>> {
 /// Save a session returned by the sign-in window and start recording if enabled.
 #[cfg(target_os = "macos")]
 pub fn finish_sign_in(session: Session, wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
+    let generation = AUTH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let work = move || {
-        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
         let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if AUTH_GEN.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
             vault.keep(&session)?;
@@ -85,12 +96,17 @@ pub fn finish_sign_in(session: Session, wake: impl Fn() + Send + 'static) -> Rec
 
 #[cfg(not(target_os = "macos"))]
 pub fn sign_in(wake: impl Fn() + Send + 'static) -> Receiver<Outcome> {
-    let work = || {
-        let Some(session) = signin::run()? else {
+    let generation = AUTH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let work = move || {
+        let Some(session) =
+            signin::run_cancellable(|| AUTH_GEN.load(Ordering::SeqCst) != generation)?
+        else {
             return Ok(None);
         };
-        AUTH_GEN.fetch_add(1, Ordering::SeqCst);
         let _guard = AUTH_OP.lock().unwrap_or_else(|e| e.into_inner());
+        if AUTH_GEN.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
         let kept = uplook_recorder::folder().and_then(|folder| {
             let vault = Vault::open(&folder)?;
             vault.keep(&session)?;

@@ -277,7 +277,7 @@ fn read_adapters(macs: &mut Vec<String>, ips: &mut Vec<String>) {
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+        ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
     };
 
     const TOO_SMALL: u32 = 111;
@@ -319,10 +319,14 @@ fn read_adapters(macs: &mut Vec<String>, ips: &mut Vec<String>) {
         while let Some(address) = unsafe { unicast.as_ref() } {
             unicast = address.Next;
             let socket = address.Address.lpSockaddr;
-            let sock_len = address.Address.iSockaddrLength as usize;
-            let Some(family) = (unsafe { socket.as_ref() }).map(|a| a.sa_family) else {
+            let Ok(sock_len) = usize::try_from(address.Address.iSockaddrLength) else {
                 continue;
             };
+            if socket.is_null() || sock_len < std::mem::size_of::<ADDRESS_FAMILY>() {
+                continue;
+            }
+            let family =
+                unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*socket).sa_family)) };
             let ip = if family == AF_INET && sock_len >= std::mem::size_of::<SOCKADDR_IN>() {
                 let sin = unsafe { std::ptr::read_unaligned(socket.cast::<SOCKADDR_IN>()) };
                 let raw = unsafe { sin.sin_addr.S_un.S_addr };
@@ -379,6 +383,10 @@ fn read_getifaddrs(macs: &mut Vec<String>, ips: &mut Vec<String>) {
                     // BSD sockaddr_dl header: len(0), family(1), index(2..4), type(4), nlen(5), alen(6), slen(7), data(8..)
                     let ptr = ifa.ifa_addr.cast::<u8>();
                     let sdl_len = std::ptr::read_unaligned(ptr) as usize;
+                    if sdl_len < 7 {
+                        cur = ifa.ifa_next;
+                        continue;
+                    }
                     let nlen = std::ptr::read_unaligned(ptr.add(5)) as usize;
                     let alen = std::ptr::read_unaligned(ptr.add(6)) as usize;
                     if alen == 6 && 8 + nlen + alen <= sdl_len {

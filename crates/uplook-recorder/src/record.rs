@@ -157,6 +157,25 @@ fn built_at(app: &Path) -> Option<SystemTime> {
     fs::metadata(app).ok()?.modified().ok()
 }
 
+fn stop_flag_targets_other(folder: &Path, app: &Path) -> bool {
+    let flag = autostart::stop_flag_path(folder);
+    #[cfg(windows)]
+    {
+        match fs::read_to_string(&flag) {
+            Ok(target) => {
+                let target = target.trim();
+                target.is_empty() || !target.eq_ignore_ascii_case(&app.to_string_lossy())
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        flag.exists()
+    }
+}
+
 /// Records until told to stop. Returns the exit code.
 pub fn run() -> Result<u8, String> {
     let folder = crate::folder()?;
@@ -171,15 +190,22 @@ pub fn run() -> Result<u8, String> {
             let flag = autostart::stop_flag_path(&folder);
             let mut got = claim_patiently(&folder);
             if got.is_none() && flag.exists() {
+                let current = std::env::current_exe().unwrap_or_default();
+                let mut post_flag_retries: u8 = 0;
                 for _ in 0..60 {
                     std::thread::sleep(Duration::from_secs(1));
                     if let Some(lock) = claim(&folder) {
-                        let _ = fs::remove_file(&flag);
+                        if !stop_flag_targets_other(&folder, &current) {
+                            let _ = fs::remove_file(&flag);
+                        }
                         got = Some(lock);
                         break;
                     }
                     if !flag.exists() {
-                        break;
+                        post_flag_retries = post_flag_retries.saturating_add(1);
+                        if post_flag_retries >= 5 {
+                            break;
+                        }
                     }
                 }
             }
@@ -210,9 +236,8 @@ pub fn run() -> Result<u8, String> {
     let mut last_tick_ms = now_ms();
     let mut missing_exe_checks: u8 = 0;
     loop {
-        if autostart::stop_flag_path(&folder).exists() {
-            let _ = fs::remove_file(autostart::stop_flag_path(&folder));
-            return Ok(0);
+        if stop_flag_targets_other(&folder, &app) {
+            break;
         }
         if !crate::migrate::is_setup_complete(&folder) || autostart::is_off_by_files(&folder) {
             return Ok(0);
@@ -323,6 +348,12 @@ pub fn run() -> Result<u8, String> {
         }
         std::thread::sleep(LOOK_EVERY);
     }
+    drop(store);
+    drop(_claim);
+    if stop_flag_targets_other(&folder, &app) {
+        let _ = fs::remove_file(autostart::stop_flag_path(&folder));
+    }
+    Ok(0)
 }
 
 fn saved_login(folder: &Path) -> Option<Session> {
@@ -452,22 +483,24 @@ fn read_dish(
         held.insert(dish.to_owned(), kit);
     }
     let kit = held.get_mut(dish).expect("it was just put there");
-    let fresh = kit.samples.ingest(
+    let mut next_samples = kit.samples.clone();
+    let fresh = next_samples.ingest(
         decode_history_window(&history, now),
         RouterReadings::default(),
     );
     let events = decode_outage_events(&history).unwrap_or_default();
-    notify_answered(store, folder, dish, kit, true);
-    notify_outages(store, dish, kit, &events, now);
     // Every minute that gained a sample, counted whole.
     let from = fresh.first().map_or(f64::MAX, |first| {
         (first.timestamp_ms / 60_000.0).floor() * 60_000.0
     });
-    let all = kit.samples.samples();
+    let all = next_samples.samples();
     let touched = &all[all.partition_point(|sample| sample.timestamp_ms < from)..];
     let energy = energy_buckets::fold_samples_to_minutes(touched);
     let latency = latency_buckets::fold_samples_to_minutes(touched);
     store.record(dish, &fresh, &energy, &latency, &events)?;
+    kit.samples = next_samples;
+    notify_answered(store, folder, dish, kit, true);
+    notify_outages(store, dish, kit, &events, now);
 
     if let Err(error) = store.summarize_old_minutes(dish, now) {
         let _ = store.note("history upkeep problem", &error.to_string());
