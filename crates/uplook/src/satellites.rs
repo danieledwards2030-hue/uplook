@@ -368,20 +368,30 @@ fn read_cache(folder: &Path) -> Option<(String, CacheMeta)> {
 fn save_cache(folder: &Path, csv: &str, fetched_ms: f64) {
     use std::io::Write;
 
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let _ = fs::create_dir_all(folder);
     let target = folder.join(CACHE_CSV_FILE);
-    let partial = folder.join(format!("{CACHE_CSV_FILE}.new"));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = folder.join(format!("{CACHE_CSV_FILE}.{}.{seq}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut options = fs::File::options();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&partial)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(csv.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&partial, &target)
     };
-    let _ = write();
+    if write().is_err() {
+        let _ = fs::remove_file(&partial);
+    }
     save_meta(
         folder,
         &CacheMeta {

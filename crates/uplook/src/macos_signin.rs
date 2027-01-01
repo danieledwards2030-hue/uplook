@@ -32,6 +32,30 @@ mod imp {
     #[link(name = "WebKit", kind = "framework")]
     unsafe extern "C" {}
 
+    fn raw_host_of(url: &str) -> String {
+        let rest = url.split("://").nth(1).unwrap_or(url);
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(after_open) = host_port.strip_prefix('[') {
+            let Some((inside, tail)) = after_open.split_once(']') else {
+                return String::new();
+            };
+            if !tail.is_empty() && !tail.starts_with(':') {
+                return String::new();
+            }
+            inside
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        let lower = host.trim().to_ascii_lowercase();
+        let valid = !lower.is_empty()
+            && (lower == "::1"
+                || lower
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
+        if valid { lower } else { String::new() }
+    }
+
     fn normalize_host(host: &str) -> String {
         let lower = host
             .trim()
@@ -42,18 +66,11 @@ mod imp {
     }
 
     fn site_of(url: &str) -> String {
-        let rest = url.split("://").nth(1).unwrap_or(url);
-        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if let Some(after_open) = host_port.strip_prefix('[') {
-            after_open.split(']').next().unwrap_or("")
-        } else {
-            host_port.split(':').next().unwrap_or(host_port)
-        };
-        if host.is_empty() {
+        let raw = raw_host_of(url);
+        if raw.is_empty() {
             return String::new();
         }
-        normalize_host(host)
+        raw.strip_prefix("www.").unwrap_or(&raw).to_owned()
     }
 
     fn url_host(url: Option<&NSURL>) -> Option<String> {
@@ -295,8 +312,9 @@ mod imp {
                     let lower = override_url.to_ascii_lowercase();
                     let valid_scheme =
                         lower.starts_with("http://") || lower.starts_with("https://");
-                    let host = site_of(&override_url);
-                    if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&host)) {
+                    let raw_host = raw_host_of(&override_url);
+                    if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&raw_host))
+                    {
                         return Err(
                             "UPLOOK_SIGNIN_URL must be a loopback address in release builds."
                                 .into(),
@@ -310,7 +328,7 @@ mod imp {
             let url_str = LOGIN_URL.to_owned();
             let site = site_of(&url_str);
             #[cfg(not(feature = "app-store"))]
-            let allow_local_http = url_str != LOGIN_URL && is_loopback_host(&site);
+            let allow_local_http = url_str != LOGIN_URL && is_loopback_host(&raw_host_of(&url_str));
             #[cfg(feature = "app-store")]
             let allow_local_http = false;
 

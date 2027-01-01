@@ -94,19 +94,20 @@ struct PendingWifi {
 }
 
 fn zeroize_string(s: &mut String) {
-    let cap = s.capacity();
-    if cap > 0 {
-        // SAFETY: `s.as_mut_ptr()` owns `cap` valid bytes; wiping with 0 and immediately
-        // setting length to 0 leaves an empty valid UTF-8 String.
-        unsafe {
-            let ptr = s.as_mut_ptr();
+    // SAFETY: `Vec::as_mut_ptr` has provenance for `0..cap`; wiping with 0 and clearing
+    // leaves an empty valid UTF-8 `String`.
+    unsafe {
+        let vec = s.as_mut_vec();
+        let cap = vec.capacity();
+        if cap > 0 {
+            let ptr = vec.as_mut_ptr();
             for i in 0..cap {
                 std::ptr::write_volatile(ptr.add(i), 0);
             }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        vec.clear();
     }
-    s.clear();
     s.shrink_to_fit();
 }
 

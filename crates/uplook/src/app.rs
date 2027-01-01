@@ -2025,6 +2025,7 @@ impl eframe::App for App {
                                     self.account.is_some(),
                                     self.login_expired,
                                     self.demo.is_some(),
+                                    self.persist_prefs,
                                     dish_id.as_deref(),
                                     dish_name.as_deref(),
                                     history_folder.as_deref(),

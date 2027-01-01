@@ -194,6 +194,7 @@ impl Settings {
         signed_in: bool,
         login_expired: bool,
         demo_mode: bool,
+        persist_prefs: bool,
         dish_id: Option<&str>,
         dish_name: Option<&str>,
         history_folder: Option<&Path>,
@@ -203,6 +204,7 @@ impl Settings {
         account: Option<&AccountFeed>,
     ) -> SettingsAction {
         self.refresh_recorder(ui.ctx());
+        let can_save_prefs = !demo_mode && persist_prefs;
         if let Some(rx) = &self.export_rx {
             match rx.try_recv() {
                 Ok(ExportMsg::Copied { content, count }) => {
@@ -420,9 +422,13 @@ impl Settings {
                     .changed()
                 {
                     self.quiet_hours.enabled = qh_enabled;
-                    self.quiet_status = match uplook_recorder::notify::save_quiet_hours(&self.quiet_hours) {
-                        Ok(()) => Some((true, "Quiet hours updated.".into())),
-                        Err(e) => Some((false, e)),
+                    self.quiet_status = if can_save_prefs {
+                        match uplook_recorder::notify::save_quiet_hours(&self.quiet_hours) {
+                            Ok(()) => Some((true, "Quiet hours updated.".into())),
+                            Err(e) => Some((false, e)),
+                        }
+                    } else {
+                        Some((true, "Quiet hours updated for this session only.".into()))
                     };
                 }
                 if self.quiet_hours.enabled {
@@ -458,11 +464,18 @@ impl Settings {
                                     self.quiet_hours.end_minute = end;
                                     self.quiet_start_draft = format_minute_hhmm(start);
                                     self.quiet_end_draft = format_minute_hhmm(end);
-                                    self.quiet_status = match uplook_recorder::notify::save_quiet_hours(
-                                        &self.quiet_hours,
-                                    ) {
-                                        Ok(()) => Some((true, "Quiet hours saved.".into())),
-                                        Err(e) => Some((false, e)),
+                                    self.quiet_status = if can_save_prefs {
+                                        match uplook_recorder::notify::save_quiet_hours(
+                                            &self.quiet_hours,
+                                        ) {
+                                            Ok(()) => Some((true, "Quiet hours saved.".into())),
+                                            Err(e) => Some((false, e)),
+                                        }
+                                    } else {
+                                        Some((
+                                            true,
+                                            "Quiet hours applied for this session only.".into(),
+                                        ))
                                     };
                                 }
                                 (Some(_), Some(_)) => {
@@ -490,11 +503,14 @@ impl Settings {
                         .changed()
                     {
                         self.quiet_hours.allow_critical = allow_crit;
-                        self.quiet_status =
+                        self.quiet_status = if can_save_prefs {
                             match uplook_recorder::notify::save_quiet_hours(&self.quiet_hours) {
                                 Ok(()) => Some((true, "Quiet hours updated.".into())),
                                 Err(e) => Some((false, e)),
-                            };
+                            }
+                        } else {
+                            Some((true, "Quiet hours updated for this session only.".into()))
+                        };
                     }
                     ui.label(
                         RichText::new("Alerts are still logged in the bell and Activity.")
@@ -1003,7 +1019,9 @@ impl Settings {
                 segmented_control(ui, theme_mode, &MODES);
                 if *theme_mode != before {
                     crate::look::sync_theme(ui.ctx(), *theme_mode);
-                    if let Some(folder) = &self.folder {
+                    if can_save_prefs
+                        && let Some(folder) = &self.folder
+                    {
                         let _ = save_theme_mode(folder, *theme_mode);
                     }
                 }

@@ -22,28 +22,38 @@ const SETTLED: usize = 3;
 const GIVE_UP_SETTLING: usize = 12;
 const CHECK_EVERY: Duration = Duration::from_millis(700);
 
-/// `https://www.starlink.com/account` → `starlink.com`.
-fn site_of(url: &str) -> String {
+/// `https://www.starlink.com/account` → `www.starlink.com`.
+fn raw_host_of(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(after_open) = host_port.strip_prefix('[') {
-        after_open.split(']').next().unwrap_or("")
+        let Some((inside, tail)) = after_open.split_once(']') else {
+            return String::new();
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return String::new();
+        }
+        inside
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
     let lower = host.to_ascii_lowercase();
-    let trimmed = lower.strip_prefix("www.").unwrap_or(&lower);
-    let valid = !trimmed.is_empty()
-        && (trimmed == "::1"
-            || trimmed
+    let valid = !lower.is_empty()
+        && (lower == "::1"
+            || lower
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
-    if valid {
-        trimmed.to_owned()
-    } else {
-        String::new()
+    if valid { lower } else { String::new() }
+}
+
+/// `https://www.starlink.com/account` → `starlink.com`.
+fn site_of(url: &str) -> String {
+    let raw = raw_host_of(url);
+    if raw.is_empty() {
+        return String::new();
     }
+    raw.strip_prefix("www.").unwrap_or(&raw).to_owned()
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -83,9 +93,10 @@ fn navigation_allowed(target: &str, nav_site: &str, allow_local_http: bool) -> b
     if lower == "about:blank" || lower == "about:srcdoc" || lower.starts_with("blob:") {
         return true;
     }
+    let raw_host = raw_host_of(target);
     let host = site_of(target);
     if lower.starts_with("http://") {
-        return allow_local_http && is_loopback_host(&host) && within(&host, nav_site);
+        return allow_local_http && is_loopback_host(&raw_host) && within(&raw_host, nav_site);
     }
     if lower.starts_with("https://") {
         if host.is_empty() {
@@ -115,8 +126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(override_url) => {
             let lower = override_url.to_ascii_lowercase();
             let valid_scheme = lower.starts_with("http://") || lower.starts_with("https://");
-            let host = site_of(&override_url);
-            if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&host)) {
+            let raw_host = raw_host_of(&override_url);
+            if cfg!(not(debug_assertions)) && !(valid_scheme && is_loopback_host(&raw_host)) {
                 return Err(
                     "UPLOOK_SIGNIN_URL must be a loopback address in release builds".into(),
                 );
@@ -126,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => LOGIN_URL.into(),
     };
     let site = site_of(&url);
-    let allow_local_http = url != LOGIN_URL && is_loopback_host(&site);
+    let allow_local_http = url != LOGIN_URL && is_loopback_host(&raw_host_of(&url));
     let nav_site = site.clone();
 
     let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();

@@ -314,7 +314,7 @@ pub fn build_export(
                         daily_summary: Vec<DailyRow>,
                     }
                     serde_json::to_string_pretty(&Payload {
-                        dish: dish_name.to_owned(),
+                        dish: "Starlink Dish".to_owned(),
                         archived_months: archived,
                         daily_summary: daily,
                     })
@@ -410,7 +410,7 @@ pub fn build_export(
             let count =
                 daily_summary.len() + archived_months.len() + outages.len() + speed_tests.len();
             let content = serde_json::to_string_pretty(&FullHistoryExport {
-                dish: dish_name.to_owned(),
+                dish: "Starlink Dish".to_owned(),
                 exported_at: Local::now().to_rfc3339(),
                 daily_summary,
                 archived_months,
@@ -536,21 +536,6 @@ fn month_name(month: u32) -> &'static str {
         11 => "November",
         12 => "December",
         _ => "Month",
-    }
-}
-
-fn sanitize_report_label(label: &str) -> String {
-    let trimmed = label.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("ut")
-            && trimmed.len() >= 12
-            && trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        "Starlink Dish".to_owned()
-    } else {
-        trimmed.to_owned()
     }
 }
 
@@ -714,7 +699,8 @@ pub fn build_health_report(
         .remove(dish_id)
         .unwrap_or_default();
 
-    let label = sanitize_report_label(dish_label);
+    let _ = dish_label;
+    let label = "Starlink Dish";
     let generated = Local::now().format("%Y-%m-%d %H:%M").to_string();
     let kwh = watt_seconds / 3_600_000.0;
     let down_gb = down_bits / 8.0 / 1_000_000_000.0;

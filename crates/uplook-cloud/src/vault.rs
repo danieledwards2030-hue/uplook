@@ -334,6 +334,9 @@ mod mac_dp_vault {
             if status != ERR_SEC_SUCCESS {
                 return Err(status_err(status));
             }
+            if out.is_null() {
+                return Err("the saved login is empty".into());
+            }
             let owned = CfOwned(out);
             let bytes = unsafe {
                 let len = CFDataGetLength(owned.0);
@@ -418,7 +421,7 @@ mod mac_dp_vault {
 
         pub(crate) fn age(&self) -> Option<Duration> {
             let stored = self.load_raw().ok()??;
-            let elapsed_ms = now_ms().saturating_sub(stored.saved_at_ms);
+            let elapsed_ms = now_ms().checked_sub(stored.saved_at_ms)?;
             Some(Duration::from_millis(elapsed_ms))
         }
 
@@ -478,56 +481,13 @@ mod file_vault {
                     wipe_bytes(&mut raw);
                     k
                 }
-                // Only a missing key is replaced. A refusal is not.
+                // Only a missing or wrong-length key is replaced, under login.lock so two
+                // processes starting together never overwrite each other's newly generated key.
                 Ok(mut raw) => {
                     wipe_bytes(&mut raw);
-                    let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
-                    let k = match former.get_secret() {
-                        Ok(mut fraw) if fraw.len() == 32 => {
-                            let fk = *Key::from_slice(&fraw);
-                            wipe_bytes(&mut fraw);
-                            fk
-                        }
-                        Ok(mut fraw) => {
-                            wipe_bytes(&mut fraw);
-                            XChaCha20Poly1305::generate_key(&mut OsRng)
-                        }
-                        Err(keyring::Error::NoEntry) => XChaCha20Poly1305::generate_key(&mut OsRng),
-                        Err(error) => return Err(why(error)),
-                    };
-                    let set_res = entry.set_secret(&k);
-                    if let Err(error) = set_res {
-                        let mut k = k;
-                        wipe_bytes(k.as_mut_slice());
-                        return Err(why(error));
-                    }
-                    let _ = former.delete_credential();
-                    k
+                    Self::init_or_migrate_key(folder, &entry, why)?
                 }
-                Err(keyring::Error::NoEntry) => {
-                    let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(why)?;
-                    let k = match former.get_secret() {
-                        Ok(mut fraw) if fraw.len() == 32 => {
-                            let fk = *Key::from_slice(&fraw);
-                            wipe_bytes(&mut fraw);
-                            fk
-                        }
-                        Ok(mut fraw) => {
-                            wipe_bytes(&mut fraw);
-                            XChaCha20Poly1305::generate_key(&mut OsRng)
-                        }
-                        Err(keyring::Error::NoEntry) => XChaCha20Poly1305::generate_key(&mut OsRng),
-                        Err(error) => return Err(why(error)),
-                    };
-                    let set_res = entry.set_secret(&k);
-                    if let Err(error) = set_res {
-                        let mut k = k;
-                        wipe_bytes(k.as_mut_slice());
-                        return Err(why(error));
-                    }
-                    let _ = former.delete_credential();
-                    k
-                }
+                Err(keyring::Error::NoEntry) => Self::init_or_migrate_key(folder, &entry, why)?,
                 Err(error) => return Err(why(error)),
             };
             let cipher = XChaCha20Poly1305::new(&key);
@@ -536,6 +496,47 @@ mod file_vault {
                 file: file_in(folder),
                 cipher,
             })
+        }
+
+        fn init_or_migrate_key(
+            folder: &Path,
+            entry: &keyring::Entry,
+            why: impl Fn(keyring::Error) -> String,
+        ) -> Result<Key, String> {
+            let _turn = turn(folder)
+                .map_err(|error| format!("the saved login is not available: {error}"))?;
+            // Re-check under the lock in case another process just created or migrated the key.
+            match entry.get_secret() {
+                Ok(mut raw) if raw.len() == 32 => {
+                    let k = *Key::from_slice(&raw);
+                    wipe_bytes(&mut raw);
+                    return Ok(k);
+                }
+                Ok(mut raw) => wipe_bytes(&mut raw),
+                Err(keyring::Error::NoEntry) => {}
+                Err(error) => return Err(why(error)),
+            }
+            let former = keyring::Entry::new(FORMER_SERVICE, ENTRY).map_err(&why)?;
+            let k = match former.get_secret() {
+                Ok(mut fraw) if fraw.len() == 32 => {
+                    let fk = *Key::from_slice(&fraw);
+                    wipe_bytes(&mut fraw);
+                    fk
+                }
+                Ok(mut fraw) => {
+                    wipe_bytes(&mut fraw);
+                    XChaCha20Poly1305::generate_key(&mut OsRng)
+                }
+                Err(keyring::Error::NoEntry) => XChaCha20Poly1305::generate_key(&mut OsRng),
+                Err(error) => return Err(why(error)),
+            };
+            if let Err(error) = entry.set_secret(&k) {
+                let mut k = k;
+                wipe_bytes(k.as_mut_slice());
+                return Err(why(error));
+            }
+            let _ = former.delete_credential();
+            Ok(k)
         }
 
         /// None when no login is kept. An error says nothing about whether one is.
@@ -557,25 +558,39 @@ mod file_vault {
         }
 
         pub fn save(&self, session: &Session) -> Result<(), String> {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let mut plain =
                 serde_json::to_vec(session.pairs()).map_err(|error| error.to_string())?;
             let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
             let sealed = self.cipher.encrypt(&nonce, &plain[..]);
             wipe_bytes(&mut plain);
             let sealed = sealed.map_err(|_| "the login could not be encrypted")?;
-            let partial = self.file.with_extension("new");
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let partial = self
+                .file
+                .with_file_name(format!("login.{}.{seq}.tmp", std::process::id()));
             let write = || {
                 let mut options = File::options();
-                options.write(true).create(true).truncate(true);
+                options.write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 let mut file = options.open(&partial)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                }
                 file.write_all(&nonce)?;
                 file.write_all(&sealed)?;
                 file.sync_all()?;
+                drop(file);
                 fs::rename(&partial, &self.file)
             };
-            write().map_err(|error: std::io::Error| error.to_string())
+            let res = write();
+            if res.is_err() {
+                let _ = fs::remove_file(&partial);
+            }
+            res.map_err(|error: std::io::Error| error.to_string())
         }
 
         /// Since the login was last refreshed.

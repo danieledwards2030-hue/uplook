@@ -2,7 +2,7 @@
 //! `history.db` holds what was told. Also the preference, the wording and the delivery.
 
 use crate::store::Store;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::PathBuf;
 #[cfg(all(unix, not(all(target_os = "macos", feature = "app-store"))))]
 use std::process::Command;
@@ -141,44 +141,61 @@ impl Default for QuietHours {
     }
 }
 
-fn load_prefs_value() -> Value {
-    let Some(path) = prefs_path() else {
-        return json!({});
+const PREFS_LOCK: &str = "alerts-prefs.lock";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlertsPrefsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_notifications: Option<bool>,
+    #[serde(default)]
+    quiet_hours: QuietHours,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+fn load_prefs_file() -> AlertsPrefsFile {
+    let Ok(folder) = crate::folder() else {
+        return AlertsPrefsFile::default();
     };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+    crate::shared_json::load(&folder, PREFS_FILE)
 }
 
 pub fn load_pref() -> Option<bool> {
-    let v = load_prefs_value();
-    v["systemNotifications"].as_bool()
+    load_prefs_file().system_notifications
 }
 
 pub fn save_pref(enabled: bool) {
     let Ok(folder) = crate::folder() else {
         return;
     };
-    let mut payload = load_prefs_value();
-    payload["systemNotifications"] = json!(enabled);
-    let _ = uplook_cloud::write_private_json(&folder, PREFS_FILE, &payload);
+    let _ = crate::shared_json::update(
+        &folder,
+        PREFS_FILE,
+        PREFS_LOCK,
+        |file: &mut AlertsPrefsFile| {
+            file.system_notifications = Some(enabled);
+        },
+    );
     if enabled {
         request_auth_via_recorder(&folder);
     }
 }
 
 pub fn load_quiet_hours() -> QuietHours {
-    let v = load_prefs_value();
-    serde_json::from_value(v["quietHours"].clone()).unwrap_or_default()
+    load_prefs_file().quiet_hours
 }
 
 pub fn save_quiet_hours(qh: &QuietHours) -> Result<(), String> {
     let folder = crate::folder()?;
-    let mut payload = load_prefs_value();
-    payload["quietHours"] = serde_json::to_value(qh).map_err(|e| e.to_string())?;
-    uplook_cloud::write_private_json(&folder, PREFS_FILE, &payload).map_err(|e| e.to_string())
+    crate::shared_json::update(
+        &folder,
+        PREFS_FILE,
+        PREFS_LOCK,
+        |file: &mut AlertsPrefsFile| {
+            file.quiet_hours = qh.clone();
+        },
+    )
 }
 
 /// True when `now_ms` (in local time) falls inside `qh`. Overnight windows (`start > end`) are supported.
