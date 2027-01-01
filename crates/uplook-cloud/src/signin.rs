@@ -12,9 +12,11 @@ pub fn run() -> Outcome {
     let helper = std::env::current_exe()
         .map_err(|error| error.to_string())?
         .with_file_name(format!("uplook-signin{}", std::env::consts::EXE_SUFFIX));
-    let mut child = Command::new(helper)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+    let mut cmd = Command::new(helper);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let mut child = cmd
         .spawn()
         .map_err(|error| format!("could not open the sign-in window: {error}"))?;
     let mut line = String::new();

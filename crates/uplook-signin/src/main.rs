@@ -5,6 +5,8 @@
 //! go to the parent as one JSON line on stdout. That line is a live credential: it
 //! belongs on a pipe, so a terminal is refused. Exit code 1 means cancelled.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 use tao::event::{ElementState, Event, WindowEvent};
@@ -154,7 +156,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size(tao::dpi::LogicalSize::new(1124.0, 800.0))
         .build(&event_loop)?;
     // Nothing is left on disk: the session's only home is the app's encrypted store.
-    let builder = WebViewBuilder::new()
+    #[cfg(target_os = "windows")]
+    let mut temp_web_dir: Option<std::path::PathBuf> = {
+        let dir = std::env::temp_dir().join(format!(
+            "uplook-signin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Some(dir)
+    };
+    #[cfg(target_os = "windows")]
+    let mut web_context = wry::WebContext::new(temp_web_dir.clone());
+    #[cfg(target_os = "windows")]
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context);
+    #[cfg(not(target_os = "windows"))]
+    let builder = WebViewBuilder::new();
+    let builder = builder
         .with_url(&url)
         .with_incognito(true)
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -170,46 +191,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.build_gtk(window.default_vbox().ok_or("window has no container")?)?
     };
 
+    #[cfg(target_os = "windows")]
+    let cleanup_dir = temp_web_dir.take();
+    #[cfg(target_os = "windows")]
+    let mut webview_opt = Some(webview);
     let (mut seen, mut unchanged, mut checks) = (Vec::new(), 0, 0);
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let finish = |code: i32, control_flow: &mut ControlFlow| {
+            #[cfg(target_os = "windows")]
+            if let Some(dir) = &cleanup_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            *control_flow = ControlFlow::ExitWithCode(code);
+        };
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *control_flow = ControlFlow::ExitWithCode(1);
+                #[cfg(target_os = "windows")]
+                let _ = webview_opt.take();
+                finish(1, control_flow);
                 return;
             }
             Event::WindowEvent {
                 event: WindowEvent::KeyboardInput { event, .. },
                 ..
             } if event.logical_key == Key::Escape && event.state == ElementState::Pressed => {
-                *control_flow = ControlFlow::ExitWithCode(1);
+                #[cfg(target_os = "windows")]
+                let _ = webview_opt.take();
+                finish(1, control_flow);
                 return;
             }
             Event::UserEvent(Tick) => {}
             _ => return,
         }
+        #[cfg(target_os = "windows")]
+        let Some(webview_ref) = webview_opt.as_ref() else {
+            return;
+        };
+        #[cfg(not(target_os = "windows"))]
+        let webview_ref = &webview;
         // Includes HttpOnly cookies, which page script could not read.
-        let mut cookies = webview.cookies().unwrap_or_default();
+        let mut cookies = webview_ref.cookies().unwrap_or_default();
         cookies.retain(|cookie| cookie.domain().is_some_and(|domain| within(domain, &site)));
         if !cookies.iter().any(|cookie| cookie.name() == SESSION_COOKIE) {
             return;
         }
         // Only the login's own cookies: the page's others may never stop changing.
-        let login: Vec<_> = cookies
+        let mut login: Vec<_> = cookies
             .iter()
             .filter(|cookie| cookie.name().starts_with("Starlink.Com."))
             .map(|cookie| (cookie.name().to_owned(), cookie.value().to_owned()))
             .collect();
+        login.sort();
         checks += 1;
         unchanged = if login == seen { unchanged + 1 } else { 0 };
         seen = login;
         if unchanged >= SETTLED || checks >= GIVE_UP_SETTLING {
             let pairs: Vec<_> = cookies.iter().map(|c| [c.name(), c.value()]).collect();
             let sent = writeln!(std::io::stdout(), "{}", serde_json::json!(pairs));
-            *control_flow = ControlFlow::ExitWithCode(if sent.is_ok() { 0 } else { 2 });
+            #[cfg(target_os = "windows")]
+            let _ = webview_opt.take();
+            finish(if sent.is_ok() { 0 } else { 2 }, control_flow);
         }
     });
 }

@@ -21,7 +21,6 @@ ureq = { version = "3", default-features = false, features = ["json", "native-tl
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"], optional = true }
-objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSBundle", "NSDictionary", "NSObject", "NSString"] }
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"], optional = true }

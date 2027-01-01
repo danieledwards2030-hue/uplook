@@ -163,9 +163,38 @@ pub fn run() -> Result<u8, String> {
     if !crate::migrate::is_setup_complete(&folder) {
         return Ok(0);
     }
-    // Two would only ask twice.
-    let Some(_claim) = claim_patiently(&folder) else {
-        return Ok(0);
+    // Two would only ask twice. On Windows, a replacement spawned during a folder upgrade
+    // waits up to 60s while stop-flag tells the previous recorder to exit.
+    let _claim = {
+        #[cfg(windows)]
+        {
+            let flag = autostart::stop_flag_path(&folder);
+            let mut got = claim_patiently(&folder);
+            if got.is_none() && flag.exists() {
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Some(lock) = claim(&folder) {
+                        let _ = fs::remove_file(&flag);
+                        got = Some(lock);
+                        break;
+                    }
+                    if !flag.exists() {
+                        break;
+                    }
+                }
+            }
+            let Some(lock) = got else {
+                return Ok(0);
+            };
+            lock
+        }
+        #[cfg(not(windows))]
+        {
+            let Some(lock) = claim_patiently(&folder) else {
+                return Ok(0);
+            };
+            lock
+        }
     };
     notify::set_is_recorder_process(true);
     let mut store = Store::open(&folder).map_err(|error| error.to_string())?;
@@ -202,6 +231,14 @@ pub fn run() -> Result<u8, String> {
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age > LOOK_EVERY);
         if built != started_as && settled {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                drop(store);
+                drop(_claim);
+                let args: Vec<_> = std::env::args_os().skip(1).collect();
+                let _ = std::process::Command::new(&app).args(args).exec();
+            }
             return Ok(RESTART);
         }
         if !vault::holds_login(&folder) {

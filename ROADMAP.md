@@ -10,7 +10,7 @@ rules exist in `uplook-core` and pass the validator, but no screen uses them yet
 | Live readings through the account, every five seconds while the window shows | Done |
 | Tiles for speed, latency, power, ping success and obstruction, with sparklines and detail panels | Done |
 | Throughput, latency and power over 15 minutes, 1 hour and 6 hours; latency by its worst; outages as red bands | Done |
-| Background recorder, on macOS, Linux, and Windows | Done (LaunchAgent on macOS, systemd user unit on Linux, `Run` registry entry on Windows) |
+| Background recorder, on macOS, Linux, and Windows | Done (LaunchAgent on macOS, XDG autostart entry on Linux, `Run` registry entry on Windows) |
 | Data and latency by day, week and month, from recorded history | Done |
 | Energy in kWh by day, week and month, with honest gaps | Done |
 | Folding minutes older than a year into months, to save space | Done (`month` table compacted during recording; shown under Activity → Monthly, this year) |

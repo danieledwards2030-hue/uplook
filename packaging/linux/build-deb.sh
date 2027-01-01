@@ -33,7 +33,6 @@ for size in 48 128 256 512; do
   mkdir -p "$folder"
   rsvg-convert -w "$size" -h "$size" assets/icon.svg -o "$folder/uplook.png"
 done
-chmod -R u=rwX,go=rX "$root"
 
 # The libraries the programs link to, then those the window loads while running.
 mkdir "$work/debian"
@@ -58,5 +57,6 @@ Description: Unofficial monitor for your Starlink dish
  equipment. Not affiliated with SpaceX or Starlink.
 END
 
+chmod -R u=rwX,go=rX "$root"
 mkdir -p "$out"
 dpkg-deb --root-owner-group --build "$root" "$out/uplook_${version}_$arch.deb"

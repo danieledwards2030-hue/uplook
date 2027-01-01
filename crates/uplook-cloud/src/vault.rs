@@ -8,6 +8,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(all(target_os = "macos", feature = "app-store", feature = "file-vault"))]
+compile_error!("features `app-store` and `file-vault` cannot be enabled together on macOS");
+
 #[cfg(all(
     not(target_os = "macos"),
     feature = "app-store",

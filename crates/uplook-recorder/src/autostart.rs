@@ -457,18 +457,26 @@ fn start_with_launchd(app: &Path) -> Result<(), String> {
 #[cfg(all(target_os = "linux", not(feature = "app-store")))]
 fn start_with_desktop(app: &Path, folder: &Path) -> Result<(), String> {
     let raw = app.display().to_string();
-    if raw.contains(['\n', '\r', '\0']) {
+    if raw.chars().any(char::is_control) {
         return Err("App path contains unsupported control characters.".into());
     }
-    let mut quoted = String::with_capacity(raw.len());
+    let mut arg_escaped = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            '$' => quoted.push_str("\\$"),
-            '`' => quoted.push_str("\\`"),
-            '%' => quoted.push_str("%%"),
-            _ => quoted.push(ch),
+            '\\' | '"' | '$' | '`' => {
+                arg_escaped.push('\\');
+                arg_escaped.push(ch);
+            }
+            '%' => arg_escaped.push_str("%%"),
+            _ => arg_escaped.push(ch),
+        }
+    }
+    let mut quoted = String::with_capacity(arg_escaped.len());
+    for ch in arg_escaped.chars() {
+        if ch == '\\' {
+            quoted.push_str("\\\\");
+        } else {
+            quoted.push(ch);
         }
     }
     write_entry(&format!(
@@ -502,23 +510,14 @@ fn start_with_registry(app: &Path, folder: &Path) -> Result<(), String> {
     let moved = get(RUN_KEY, LABEL).is_some_and(|known| known != wanted);
     set(RUN_KEY, LABEL, &wanted)?;
     if !is_running(folder) {
+        let _ = fs::remove_file(stop_flag_path(folder));
         return start(app);
     }
     if moved {
         fs::write(stop_flag_path(folder), "").map_err(|error| error.to_string())?;
-        let (app, folder) = (app.to_owned(), folder.to_owned());
-        std::thread::spawn(move || {
-            // It looks for the flag every few seconds, but can be in the middle of a read.
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_secs(1));
-                if !is_running(&folder) {
-                    if !is_off_by_files(&folder) {
-                        let _ = start(&app);
-                    }
-                    return;
-                }
-            }
-        });
+        // Spawn the replacement immediately; it waits up to 60s for the old recorder
+        // to honor stop-flag and release recorder.lock, even if the GUI exits first.
+        let _ = start(app);
     }
     Ok(())
 }
