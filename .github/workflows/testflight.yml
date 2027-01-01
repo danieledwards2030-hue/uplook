@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       short_version:
-        description: "CFBundleShortVersionString (e.g. 0.2.0)"
+        description: "CFBundleShortVersionString (e.g. 0.2.1)"
         required: true
-        default: "0.2.0"
+        default: "0.2.1"
         type: string
       build_offset:
         description: "Added to (run_number * 100 + run_attempt) so CFBundleVersion always increases"

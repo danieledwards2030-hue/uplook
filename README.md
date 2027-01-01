@@ -59,7 +59,7 @@ neither your location nor your account details.
 **Ubuntu 24.04 or newer, Intel or AMD:** download the `.deb` from the Releases page, then:
 
 ```bash
-sudo apt install ./uplook_0.2.0_amd64.deb
+sudo apt install ./uplook_0.2.1_amd64.deb
 ```
 
 **Windows:** download the `.zip` from the Releases page, unzip the whole folder and open
