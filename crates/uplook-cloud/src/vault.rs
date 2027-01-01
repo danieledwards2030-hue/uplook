@@ -33,12 +33,9 @@ fn turn(folder: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn wipe_bytes(bytes: &mut [u8]) {
-    for b in bytes {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
+use crate::session::wipe_bytes;
+#[cfg(all(target_os = "macos", feature = "app-store"))]
+use crate::session::wipe_string;
 
 #[cfg(all(target_os = "macos", feature = "app-store"))]
 mod mac_dp_vault {
@@ -99,6 +96,9 @@ mod mac_dp_vault {
         fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
         fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
         fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
         fn CFDictionaryCreate(
             allocator: CFAllocatorRef,
             keys: *const CFTypeRef,
@@ -115,6 +115,7 @@ mod mac_dp_vault {
         static kSecClassGenericPassword: CFStringRef;
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
+        static kSecAttrComment: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
         static kSecAttrAccessible: CFStringRef;
         static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
@@ -241,6 +242,15 @@ mod mac_dp_vault {
         pairs: Vec<(String, String)>,
     }
 
+    impl Drop for StoredLogin {
+        fn drop(&mut self) {
+            for (name, value) in &mut self.pairs {
+                super::wipe_string(name);
+                super::wipe_string(value);
+            }
+        }
+    }
+
     fn now_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -356,12 +366,16 @@ mod mac_dp_vault {
 
         /// None when no login is kept. An error says nothing about whether one is.
         pub fn load(&self) -> Result<Option<Session>, String> {
-            Ok(self.load_raw()?.map(|s| Session::new(s.pairs)))
+            Ok(self
+                .load_raw()?
+                .map(|mut s| Session::new(std::mem::take(&mut s.pairs))))
         }
 
         pub fn save(&self, session: &Session) -> Result<(), String> {
+            let saved_at_ms = now_ms();
+            let comment = cf_str(&saved_at_ms.to_string())?;
             let payload = StoredLogin {
-                saved_at_ms: now_ms(),
+                saved_at_ms,
                 pairs: session.pairs().to_vec(),
             };
             let mut plain = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
@@ -392,6 +406,7 @@ mod mac_dp_vault {
                     ),
                     (kSecAttrService, service.0),
                     (kSecAttrAccount, account.0),
+                    (kSecAttrComment, comment.0),
                     (kSecValueData, data.0),
                 ])?
             };
@@ -406,6 +421,7 @@ mod mac_dp_vault {
                             kSecAttrAccessible,
                             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                         ),
+                        (kSecAttrComment, comment.0),
                         (kSecValueData, data.0),
                     ])?
                 };
@@ -422,9 +438,55 @@ mod mac_dp_vault {
             Err(status_err(status))
         }
 
+        fn age_from_comment(&self) -> Option<u64> {
+            let group = cf_str(&self.access_group).ok()?;
+            let service = cf_str(SERVICE).ok()?;
+            let account = cf_str(ACCOUNT).ok()?;
+            let query = unsafe {
+                cf_dict(&[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (kSecAttrAccessGroup, group.0),
+                    (kSecAttrService, service.0),
+                    (kSecAttrAccount, account.0),
+                    (kSecReturnAttributes, kCFBooleanTrue),
+                    (kSecMatchLimit, kSecMatchLimitOne),
+                ])
+                .ok()?
+            };
+            let mut out: CFTypeRef = ptr::null();
+            let status = unsafe { SecItemCopyMatching(query.0, &raw mut out) };
+            if status != ERR_SEC_SUCCESS || out.is_null() {
+                if !out.is_null() {
+                    let _ = CfOwned(out);
+                }
+                return None;
+            }
+            let owned = CfOwned(out);
+            unsafe {
+                let raw = CFDictionaryGetValue(owned.0, kSecAttrComment);
+                if raw.is_null() || CFGetTypeID(raw) != CFStringGetTypeID() {
+                    return None;
+                }
+                let len = CFStringGetLength(raw);
+                let max = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+                if max <= 0 {
+                    return None;
+                }
+                let mut buf = vec![0u8; max as usize];
+                if CFStringGetCString(raw, buf.as_mut_ptr(), max, K_CF_STRING_ENCODING_UTF8) == 0 {
+                    return None;
+                }
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                std::str::from_utf8(&buf[..end]).ok()?.parse::<u64>().ok()
+            }
+        }
+
         pub(crate) fn age(&self) -> Option<Duration> {
-            let stored = self.load_raw().ok()??;
-            let elapsed_ms = now_ms().checked_sub(stored.saved_at_ms)?;
+            let saved_at_ms = self
+                .age_from_comment()
+                .or_else(|| self.load_raw().ok().flatten().map(|s| s.saved_at_ms))?;
+            let elapsed_ms = now_ms().checked_sub(saved_at_ms)?;
             Some(Duration::from_millis(elapsed_ms))
         }
 

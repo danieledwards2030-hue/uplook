@@ -291,9 +291,10 @@ impl Account {
             }
         };
         let request = || {
-            self.http
-                .get(&self.auth_url)
-                .header("cookie", self.session.header())
+            let mut cookie = self.session.header();
+            let req = self.http.get(&self.auth_url).header("cookie", &cookie);
+            crate::session::wipe_string(&mut cookie);
+            req
         };
         let reply = retrying(|| request().call())?;
         // This is where Starlink says so with a 403.
@@ -356,7 +357,9 @@ impl Account {
     fn get(&self, step: &'static str, path: &str) -> Result<Value, CloudError> {
         let call = || {
             let request = self.http.get(format!("{}{path}", self.api_url));
-            let request = request.header("cookie", self.session.header());
+            let mut cookie = self.session.header();
+            let request = request.header("cookie", &cookie);
+            crate::session::wipe_string(&mut cookie);
             request.header("accept", "application/json").call()
         };
         self.json(step, retrying(call))
@@ -391,10 +394,9 @@ impl Account {
             let number = &account.lines()?[0].0;
             let post = || {
                 let url = format!("{}/device-data/cache/v1/telemetry", account.api_url);
-                let request = account
-                    .http
-                    .post(url)
-                    .header("cookie", account.session.header());
+                let mut cookie = account.session.header();
+                let request = account.http.post(url).header("cookie", &cookie);
+                crate::session::wipe_string(&mut cookie);
                 request
                     .header("accept", "application/json")
                     .send_json(json!({ "accountNumber": number }))
@@ -767,19 +769,24 @@ impl Account {
     }
 
     fn relay_json(&self, body: &Value) -> Result<Value, CloudError> {
-        let message = self
+        let mut message = self
             .schema
             .encode_request(body)
             .map_err(|_| CloudError::Rejected("the request could not be encoded"))?;
+        let mut frame = grpc_web::encode_frame(&message);
+        crate::session::wipe_bytes(&mut message);
         let url = format!("{}/SpaceX.API.Device.Device/Handle", self.api_url);
-        let mut reply = self
+        let mut cookie = self.session.header();
+        let send_res = self
             .http
             .post(url)
-            .header("cookie", self.session.header())
+            .header("cookie", &cookie)
             .header("Content-Type", "application/grpc-web+proto")
             .header("X-Grpc-Web", "1")
-            .send(&grpc_web::encode_frame(&message)[..])
-            .map_err(unreachable)?;
+            .send(&frame[..]);
+        crate::session::wipe_string(&mut cookie);
+        crate::session::wipe_bytes(&mut frame);
+        let mut reply = send_res.map_err(unreachable)?;
         let bytes = reply.body_mut().read_to_vec().map_err(unreachable)?;
         let header = |name: &str| {
             reply

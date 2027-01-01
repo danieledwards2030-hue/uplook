@@ -157,17 +157,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build(&event_loop)?;
     // Nothing is left on disk: the session's only home is the app's encrypted store.
     #[cfg(target_os = "windows")]
-    let mut temp_web_dir: Option<std::path::PathBuf> = {
-        let dir = std::env::temp_dir().join(format!(
-            "uplook-signin-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir)?;
-        Some(dir)
+    let (mut temp_web_dir, owns_temp_dir): (Option<std::path::PathBuf>, bool) = {
+        if let Some(provided) = std::env::var_os("UPLOOK_SIGNIN_DATA_DIR") {
+            (Some(std::path::PathBuf::from(provided)), false)
+        } else {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let base = std::env::temp_dir();
+            let mut h = RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            );
+            let dir = base.join(format!(
+                "uplook-signin-{}-{:016x}",
+                std::process::id(),
+                h.finish()
+            ));
+            std::fs::create_dir(&dir)?;
+            (Some(dir), true)
+        }
     };
     #[cfg(target_os = "windows")]
     let mut web_context = wry::WebContext::new(temp_web_dir.clone());
@@ -200,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         *control_flow = ControlFlow::Wait;
         let finish = |code: i32, control_flow: &mut ControlFlow| {
             #[cfg(target_os = "windows")]
-            if let Some(dir) = &cleanup_dir {
+            if owns_temp_dir && let Some(dir) = &cleanup_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
             *control_flow = ControlFlow::ExitWithCode(code);
@@ -251,7 +263,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seen = login;
         if unchanged >= SETTLED || checks >= GIVE_UP_SETTLING {
             let pairs: Vec<_> = cookies.iter().map(|c| [c.name(), c.value()]).collect();
-            let sent = writeln!(std::io::stdout(), "{}", serde_json::json!(pairs));
+            let mut payload = serde_json::json!(pairs).to_string();
+            let sent = writeln!(std::io::stdout(), "{payload}");
+            // SAFETY: Writing zero bytes preserves valid UTF-8.
+            for b in unsafe { payload.as_bytes_mut() } {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            payload.clear();
             #[cfg(target_os = "windows")]
             let _ = webview_opt.take();
             finish(if sent.is_ok() { 0 } else { 2 }, control_flow);

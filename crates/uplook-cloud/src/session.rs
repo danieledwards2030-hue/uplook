@@ -1,9 +1,31 @@
 use chrono::{DateTime, Utc};
 
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn wipe_string(s: &mut String) {
+    // SAFETY: Writing zero bytes preserves valid UTF-8.
+    unsafe { wipe_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
+
 /// The session's cookies. Deliberately not `Debug` or `Display`: the values are a
 /// live login.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Session(Vec<(String, String)>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for (name, value) in &mut self.0 {
+            wipe_string(name);
+            wipe_string(value);
+        }
+    }
+}
 
 /// The durable half of a login. Without it no fresh token can be had.
 const SSO: &str = "Starlink.Com.Sso";
@@ -40,7 +62,10 @@ impl Session {
 
     fn set(&mut self, name: String, value: String) {
         match self.0.iter_mut().find(|(held, _)| *held == name) {
-            Some((_, held)) => *held = value,
+            Some((_, held)) => {
+                wipe_string(held);
+                *held = value;
+            }
             None => self.0.push((name, value)),
         }
     }
@@ -59,6 +84,11 @@ impl Session {
                 continue;
             }
             if expired(parts, now) {
+                for (held_name, held_value) in &mut self.0 {
+                    if held_name == name {
+                        wipe_string(held_value);
+                    }
+                }
                 self.0.retain(|(held, _)| held != name);
             } else {
                 self.set(name.to_owned(), value.to_owned());
