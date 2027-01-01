@@ -149,6 +149,26 @@ fn device_alert_warning(ui: &mut egui::Ui, recording_off: bool, notifications_of
     .inner
 }
 
+impl Network {
+    /// Reload device preferences and notification settings and drop cached SQLite reads after a restore.
+    pub fn reload_after_restore(&mut self) {
+        self.prefs = DevicePrefs::load(self.prefs_folder.as_ref());
+        self.device_notify = self
+            .prefs_folder
+            .as_deref()
+            .map(uplook_recorder::device_notify::load)
+            .unwrap_or_default();
+        self.device_notify_loaded_ms = None;
+        self.speed_history_cache = None;
+        self.speed_history_rx = None;
+        self.speed_history_loading = None;
+        self.device_extra_cache = None;
+        self.device_extra_rx = None;
+        self.device_extra_loading = None;
+        self.rules_panel = crate::rules_ui::RulesPanel::default();
+    }
+}
+
 impl Default for Network {
     fn default() -> Self {
         let prefs_folder = uplook_recorder::folder().ok();
@@ -2517,9 +2537,7 @@ impl Network {
                     self.speed_history_rx = None;
                     self.speed_history_loading = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint();
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.speed_history_rx = None;
                     self.speed_history_loading = None;
@@ -2690,9 +2708,7 @@ impl Network {
                     self.device_extra_rx = None;
                     self.device_extra_loading = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint();
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.device_extra_rx = None;
                     self.device_extra_loading = None;

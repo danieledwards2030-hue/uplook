@@ -139,6 +139,20 @@ pub fn is_running(folder: &Path) -> bool {
     claim(folder).is_none()
 }
 
+/// Acquires `recorder.lock` exclusively without blocking, keeping the file open until dropped.
+pub fn try_lock_recorder(folder: &Path) -> Result<File, String> {
+    fs::create_dir_all(folder).map_err(|e| format!("Could not open Uplook folder: {e}"))?;
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    let lock = options
+        .open(folder.join("recorder.lock"))
+        .map_err(|e| format!("Could not check whether background recording is running: {e}"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(_) => Err("Turn off background recording before restoring a backup.".into()),
+    }
+}
+
 fn built_at(app: &Path) -> Option<SystemTime> {
     fs::metadata(app).ok()?.modified().ok()
 }

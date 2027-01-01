@@ -171,9 +171,9 @@ fn copy_bounded(
     Ok(())
 }
 
-/// Check non-destructively whether `src`'s recorder is stopped.
+/// Check non-destructively whether `src`'s recorder is stopped and keep its lock held.
 /// Never creates, modifies, or deletes any file in `src`.
-fn verify_source_stopped(src: &Path) -> Result<(), String> {
+fn verify_source_stopped(src: &Path) -> Result<Option<File>, String> {
     let ready = open_nofollow(&src.join(READY_TO_MOVE_FILE)).map_err(|_| {
         "Run \"Prepare to move\" in the old Uplook app first so Uplook can confirm its recorder is stopped."
             .to_owned()
@@ -200,16 +200,13 @@ fn verify_source_stopped(src: &Path) -> Result<(), String> {
                         .into(),
                 );
             }
-            let _ = file.unlock();
+            Ok(Some(file))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "Could not check whether the old recorder is stopped: {e}"
-            ));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "Could not check whether the old recorder is stopped: {e}"
+        )),
     }
-    Ok(())
 }
 
 /// Copy, verify, and atomically install the approved data files from `src` into `dst`.
@@ -226,7 +223,7 @@ pub fn import_from_folder(src: &Path, dst: &Path) -> Result<ImportReport, String
     if src == dst {
         return Err("Choose the old Uplook data folder, not the App Store folder.".into());
     }
-    verify_source_stopped(src)?;
+    let _src_lock = verify_source_stopped(src)?;
 
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let staging = dst.join(".import-staging");

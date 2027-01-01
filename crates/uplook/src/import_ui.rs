@@ -19,6 +19,7 @@ pub enum SetupAction {
 #[derive(Default)]
 pub struct ImportScreen {
     confirm_fresh: bool,
+    importing: Option<std::sync::mpsc::Receiver<Result<ImportReport, String>>>,
     status_ok: Option<String>,
     status_err: Option<String>,
     last_report: Option<ImportReport>,
@@ -107,6 +108,31 @@ impl ImportScreen {
         let mut action = SetupAction::None;
         let dst = uplook_recorder::folder().ok();
 
+        if let Some(rx) = &self.importing {
+            match rx.try_recv() {
+                Ok(Ok(report)) => {
+                    self.importing = None;
+                    self.status_err = None;
+                    self.status_ok = Some(format!(
+                        "Imported {} file(s). Your old folder was not changed. Sign in again to reconnect your Starlink account.",
+                        report.imported_files.len()
+                    ));
+                    self.last_report = Some(report);
+                }
+                Ok(Err(err)) => {
+                    self.importing = None;
+                    self.status_ok = None;
+                    self.status_err = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.importing = None;
+                    self.status_ok = None;
+                    self.status_err = Some("The import stopped unexpectedly.".into());
+                }
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(28.0);
@@ -156,23 +182,25 @@ impl ImportScreen {
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
-                            if primary_button(ui, "Choose folder & import…").clicked()
-                                && let (Some(src), Some(dst_dir)) = (pick_folder(), dst.as_deref())
+                            if self.importing.is_some() {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Importing and checking your files…")
+                                        .color(muted())
+                                        .size(12.5),
+                                );
+                            } else if primary_button(ui, "Choose folder & import…").clicked()
+                                && let (Some(src), Some(dst_dir)) = (pick_folder(), dst.clone())
                             {
-                                match migrate::import_from_folder(&src, dst_dir) {
-                                    Ok(report) => {
-                                        self.status_err = None;
-                                        self.status_ok = Some(format!(
-                                            "Imported {} file(s). Your old folder was not changed. Sign in again to reconnect your Starlink account.",
-                                            report.imported_files.len()
-                                        ));
-                                        self.last_report = Some(report);
-                                    }
-                                    Err(err) => {
-                                        self.status_ok = None;
-                                        self.status_err = Some(err);
-                                    }
-                                }
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let ctx = ui.ctx().clone();
+                                self.importing = Some(rx);
+                                self.status_ok = None;
+                                self.status_err = None;
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(migrate::import_from_folder(&src, &dst_dir));
+                                    ctx.request_repaint();
+                                });
                             }
                             if outlined_button(ui, "Copy folder path").clicked() {
                                 ui.ctx()

@@ -71,6 +71,15 @@ impl Default for Activity {
     }
 }
 
+impl Activity {
+    pub fn reset(&mut self) {
+        self.loading = None;
+        self.asked = None;
+        self.shown = None;
+        self.pattern.reset();
+    }
+}
+
 fn load(folder: &Path, dish: String, range: Range) -> Result<Loaded, String> {
     let why = |error| format!("Your history could not be read: {error}");
     let store = Store::open_readonly(folder).map_err(why)?;
@@ -230,7 +239,7 @@ impl Activity {
                     ui.label(RichText::new("Nothing was recorded in this time.").color(muted()));
                 });
             } else if let Some(dish_id) = dish {
-                self.pattern.show(ui, dish_id);
+                self.pattern.show(ui, dish_id, active_folder.as_deref());
                 ui.add_space(12.0);
                 match &self.shown {
                     None => {
@@ -356,10 +365,7 @@ fn firmware_markers(loaded: &Loaded) -> Vec<ChartMarker> {
                 continue;
             }
             let at_sec = entry.at_ms / 1000;
-            let idx = times
-                .iter()
-                .position(|&t| t >= at_sec)
-                .map_or(times.len() - 1, |pos| pos.saturating_sub(1));
+            let idx = times.partition_point(|&t| t <= at_sec).saturating_sub(1);
             markers.push(ChartMarker {
                 index: idx,
                 label: format!("{label_kind} firmware: {}", entry.version),

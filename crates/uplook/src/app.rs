@@ -124,6 +124,7 @@ pub struct App {
     energy_panel: dish::EnergyBatteryPanel,
     compare: crate::insights::Compare,
     theme_mode: ThemeMode,
+    restore_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl App {
@@ -200,6 +201,7 @@ impl App {
             energy_panel: dish::EnergyBatteryPanel::default(),
             compare: crate::insights::Compare::default(),
             theme_mode,
+            restore_rx: None,
         })
     }
 
@@ -1062,7 +1064,11 @@ impl App {
                         sample_data_note(ui);
                         ui.add_space(10.0);
                     }
-                    let active_folder = self.dish_configs_folder();
+                    let active_folder = self
+                        .demo
+                        .as_ref()
+                        .map(|d| d.folder.clone())
+                        .or_else(|| self.dish_configs_folder());
                     let moved =
                         (self.demo.is_none() && !self.fake_mode).then_some(&mut self.move_card);
                     let firmware = (!self.fake_mode).then_some(&mut self.firmware_card);
@@ -1639,6 +1645,31 @@ impl eframe::App for App {
         }
         // Keep any running speed test ticking even when on Home / Activity / Settings!
         self.speedtest.tick(ctx, self.account.as_ref());
+        if let Some(rx) = &self.restore_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.restore_rx = None;
+            if let Some(account) = &self.account {
+                account.resume_store();
+            }
+            if res.is_ok() {
+                let restored_folder = uplook_recorder::folder().ok();
+                if let Some(folder) = &restored_folder {
+                    self.theme_mode = load_theme_mode(folder);
+                    sync_theme(ctx, self.theme_mode);
+                }
+                self.alerts.reload_after_restore();
+                self.network.reload_after_restore();
+                self.dish_location.use_temp_folder(restored_folder);
+                self.energy_panel = dish::EnergyBatteryPanel::default();
+                self.activity.reset();
+                self.move_card.reset();
+                self.firmware_card.reset();
+            } else {
+                self.alerts.resume_store();
+            }
+            self.settings.finish_restore(res);
+        }
         // Keep any in-flight dish settings write/read finishing even if the user leaves the page (item 8).
         self.dish_settings.poll_background();
         self.router_settings.poll_background();
@@ -1664,7 +1695,10 @@ impl eframe::App for App {
         let account = self
             .account_shown()
             .or(self.account.as_ref().filter(|_| network));
-        if !minimized && let Some(account) = account {
+        if !minimized
+            && self.restore_rx.is_none()
+            && let Some(account) = account
+        {
             ctx.request_repaint_after(account.keep_live(network));
         }
         let sat_visible = !minimized && matches!(self.subview, Some((Subview::Satellites, _)));
@@ -1824,6 +1858,7 @@ impl eframe::App for App {
         }
 
         let mut pending_sign_out = false;
+        let mut pending_restore: Option<(PathBuf, PathBuf, bool)> = None;
         let mut pending_refresh = false;
         let mut pending_subview = None;
 
@@ -2085,6 +2120,14 @@ impl eframe::App for App {
                                             Some((Subview::RouterSettings, Page::Settings));
                                     }
                                     SettingsAction::SignOutConfirmed => pending_sign_out = true,
+                                    SettingsAction::BeginRestore {
+                                        backup_dir,
+                                        dst_folder,
+                                        include_history,
+                                    } => {
+                                        pending_restore =
+                                            Some((backup_dir, dst_folder, include_history));
+                                    }
                                     SettingsAction::EnterDemo => self.enter_demo(),
                                     SettingsAction::ExitDemo => self.exit_demo(),
                                 }
@@ -2095,6 +2138,35 @@ impl eframe::App for App {
 
         if pending_sign_out {
             self.sign_out();
+        }
+        if let Some((backup_dir, dst_folder, include_history)) = pending_restore {
+            if let Some(account) = &self.account {
+                account.suspend_store();
+            }
+            self.alerts.suspend_store();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            self.restore_rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = uplook_recorder::backup::restore_backup(
+                    &backup_dir,
+                    &dst_folder,
+                    include_history,
+                )
+                .map(|report| {
+                    let extra = if report.included_history {
+                        " and history database"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "Restored {} settings files{extra} and reloaded your settings.",
+                        report.files.len()
+                    )
+                });
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
         }
         if pending_refresh && let Some(account) = &self.account {
             account.load(account.dish());

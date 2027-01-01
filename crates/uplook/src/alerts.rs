@@ -48,6 +48,9 @@ enum NotifyJob {
         event: OutageEvent,
         now_ms: f64,
     },
+    Suspend {
+        ack: mpsc::Sender<()>,
+    },
 }
 
 fn spawn_notify_worker(folder: std::path::PathBuf) -> Sender<NotifyJob> {
@@ -83,6 +86,11 @@ fn spawn_notify_worker(folder: std::path::PathBuf) -> Sender<NotifyJob> {
                     now_ms,
                 } => {
                     notify::outage(&store, &dish, &event, true, now_ms);
+                }
+                NotifyJob::Suspend { ack } => {
+                    drop(store);
+                    let _ = ack.send(());
+                    break;
                 }
             }
         }
@@ -163,6 +171,31 @@ impl Alerts {
             internet_unreachable: false,
             persist_prefs,
         }
+    }
+
+    /// Close the worker's SQLite handle before restoring a backup.
+    pub fn suspend_store(&mut self) {
+        if let Some(tx) = self.notify_tx.take() {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(NotifyJob::Suspend { ack: ack_tx }).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(3));
+            }
+        }
+    }
+
+    /// Reopen the worker's SQLite handle after a backup restore completes.
+    pub fn resume_store(&mut self) {
+        if self.persist_prefs && self.notify_tx.is_none() {
+            self.notify_tx = uplook_recorder::folder().ok().map(spawn_notify_worker);
+        }
+    }
+
+    /// Reload notification preferences from disk after a backup restore.
+    pub fn reload_after_restore(&mut self) {
+        if self.persist_prefs {
+            self.notifications.wanted = notify::load_pref();
+        }
+        self.resume_store();
     }
 
     pub fn active_dish_alert_keys(&self) -> Vec<String> {

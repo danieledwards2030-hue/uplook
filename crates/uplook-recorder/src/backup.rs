@@ -178,7 +178,9 @@ pub fn create_backup(
 
         let mut included_history = false;
         let db_src = src_folder.join("history.db");
-        if include_history && db_src.is_file() {
+        let db_is_regular = fs::symlink_metadata(&db_src)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+        if include_history && db_is_regular {
             let db_dst = backup_dir.join("history.db");
             let dst_str = db_dst
                 .to_str()
@@ -250,7 +252,10 @@ pub fn inspect_backup(backup_dir: &Path) -> Result<BackupPreview, String> {
             return Err(format!("Backup lists an unexpected file: {name}"));
         }
     }
-    let has_history = manifest.has_history && backup_dir.join("history.db").is_file();
+    let db_path = backup_dir.join("history.db");
+    let has_history = manifest.has_history
+        && fs::symlink_metadata(&db_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
     Ok(BackupPreview {
         folder: backup_dir.to_path_buf(),
         created_at: manifest.created_at,
@@ -260,6 +265,16 @@ pub fn inspect_backup(backup_dir: &Path) -> Result<BackupPreview, String> {
     })
 }
 
+fn clear_dir(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(path);
+        } else {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Restore a validated backup into `dst_folder`. Refuses while the background recorder is running.
 /// Never modifies or replaces the saved Starlink `login`.
 pub fn restore_backup(
@@ -267,21 +282,19 @@ pub fn restore_backup(
     dst_folder: &Path,
     include_history: bool,
 ) -> Result<BackupReport, String> {
-    if crate::record::is_running(dst_folder) {
-        return Err("Turn off background recording before restoring a backup.".into());
-    }
+    let _recorder_lock = crate::record::try_lock_recorder(dst_folder)?;
     let preview = inspect_backup(backup_dir)?;
     fs::create_dir_all(dst_folder).map_err(|e| e.to_string())?;
 
     let staging = dst_folder.join(".restore-staging");
-    if let Ok(meta) = fs::symlink_metadata(&staging) {
-        if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(&staging);
-        } else {
-            let _ = fs::remove_dir_all(&staging);
-        }
-    }
+    let rollback = dst_folder.join(".restore-rollback");
+    clear_dir(&staging);
+    clear_dir(&rollback);
     create_private_dir(&staging)?;
+    if let Err(e) = create_private_dir(&rollback) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
 
     let res = (|| -> Result<BackupReport, String> {
         let mut staged_files = Vec::new();
@@ -305,16 +318,47 @@ pub fn restore_backup(
             restored_history = true;
         }
 
+        let mut to_install: Vec<String> = Vec::with_capacity(staged_files.len() + 1);
         if restored_history {
+            to_install.push("history.db".into());
+        }
+        to_install.extend(staged_files.iter().cloned());
+
+        let mut backed_up: Vec<String> = Vec::new();
+        let mut installed: Vec<String> = Vec::new();
+        let swap = (|| -> Result<(), String> {
+            for name in &to_install {
+                let target = dst_folder.join(name);
+                if fs::symlink_metadata(&target).is_ok() {
+                    fs::rename(&target, rollback.join(name))
+                        .map_err(|e| format!("Could not prepare {name} for restore: {e}"))?;
+                    backed_up.push(name.clone());
+                }
+                fs::rename(staging.join(name), &target)
+                    .map_err(|e| format!("Could not install {name}: {e}"))?;
+                installed.push(name.clone());
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = swap {
+            for name in installed.iter().rev() {
+                if !backed_up.contains(name) {
+                    let _ = fs::remove_file(dst_folder.join(name));
+                }
+            }
+            for name in backed_up.iter().rev() {
+                let _ = fs::rename(rollback.join(name), dst_folder.join(name));
+            }
+            return Err(err);
+        }
+
+        if restored_history {
+            // Remove stale WAL/SHM only after the new history.db is safely in place.
             let _ = fs::remove_file(dst_folder.join("history.db-wal"));
             let _ = fs::remove_file(dst_folder.join("history.db-shm"));
-            fs::rename(staging.join("history.db"), dst_folder.join("history.db"))
-                .map_err(|e| format!("Could not install history.db: {e}"))?;
         }
-        for name in &staged_files {
-            fs::rename(staging.join(name), dst_folder.join(name))
-                .map_err(|e| format!("Could not install {name}: {e}"))?;
-        }
+
         Ok(BackupReport {
             folder: backup_dir.to_path_buf(),
             files: staged_files,
@@ -323,5 +367,6 @@ pub fn restore_backup(
     })();
 
     let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&rollback);
     res
 }

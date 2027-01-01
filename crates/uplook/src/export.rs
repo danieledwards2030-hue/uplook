@@ -546,17 +546,9 @@ pub fn available_report_months(folder: &Path, dish_id: &str) -> Vec<(i32, u32)> 
         return Vec::new();
     };
     let mut set = std::collections::BTreeSet::new();
-    if let Ok((energy, _)) = store.minutes(dish_id, i64::MIN, i64::MAX) {
-        for m in energy {
-            if let Some(dt) = DateTime::from_timestamp(m.minute, 0) {
-                let loc = dt.with_timezone(&Local);
-                set.insert((loc.year(), loc.month()));
-            }
-        }
-    }
-    if let Ok((months, _)) = store.months(dish_id) {
-        for m in months {
-            if let Some(dt) = DateTime::from_timestamp(m.month, 0) {
+    if let Ok(timestamps) = store.recorded_month_keys(dish_id) {
+        for ts in timestamps {
+            if let Some(dt) = DateTime::from_timestamp(ts, 0) {
                 let loc = dt.with_timezone(&Local);
                 set.insert((loc.year(), loc.month()));
             }
@@ -567,6 +559,19 @@ pub fn available_report_months(folder: &Path, dish_id: &str) -> Vec<(i32, u32)> 
 
 fn period_bounds_sec(period: ReportPeriod) -> (i64, i64) {
     use chrono::{NaiveDate, TimeZone};
+    let local_midnight_sec = |date: NaiveDate| -> Option<i64> {
+        let midnight = date.and_hms_opt(0, 0, 0)?;
+        Local
+            .from_local_datetime(&midnight)
+            .earliest()
+            .or_else(|| {
+                Local
+                    .from_local_datetime(&(midnight + chrono::Duration::hours(1)))
+                    .earliest()
+            })
+            .or_else(|| Local.from_local_datetime(&midnight).latest())
+            .map(|dt| dt.timestamp())
+    };
     match period {
         ReportPeriod::Last30Days => {
             let end = Local::now().timestamp();
@@ -582,14 +587,8 @@ fn period_bounds_sec(period: ReportPeriod) -> (i64, i64) {
                 (year, month + 1)
             };
             let end_date = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap_or(start_date);
-            let start_sec = start_date
-                .and_hms_opt(0, 0, 0)
-                .and_then(|n| Local.from_local_datetime(&n).earliest())
-                .map_or(0, |dt| dt.timestamp());
-            let end_sec = end_date
-                .and_hms_opt(0, 0, 0)
-                .and_then(|n| Local.from_local_datetime(&n).earliest())
-                .map_or(i64::MAX / 2, |dt| dt.timestamp());
+            let start_sec = local_midnight_sec(start_date).unwrap_or(0);
+            let end_sec = local_midnight_sec(end_date).unwrap_or(i64::MAX / 2);
             (start_sec, end_sec)
         }
     }
@@ -638,9 +637,9 @@ pub fn build_health_report(
     for lm in &latency {
         lat_totals.add(&lm.totals);
     }
-    // Include archived month totals if a month report falls outside detailed minute retention.
-    if energy.is_empty()
-        && let ReportPeriod::Month { .. } = period
+    // Always merge matching archived month rows; compact_old_months deletes folded minutes
+    // in the same transaction, so minute and month rows are disjoint.
+    if let ReportPeriod::Month { .. } = period
         && let Ok((em_list, lm_list)) = store.months(dish_id)
     {
         for (em, lm) in em_list.into_iter().zip(lm_list) {
@@ -670,6 +669,11 @@ pub fn build_health_report(
         if cause == "SLEEPING" {
             sleep_count += 1;
             sleep_s += ev.duration_ms / 1000.0;
+            continue;
+        }
+        if uplook_core::telemetry::outage_event_kind(&ev.cause)
+            != uplook_core::telemetry::EventKind::Outage
+        {
             continue;
         }
         let dur_s = ev.duration_ms / 1000.0;
@@ -818,6 +822,8 @@ pub fn build_health_report(
     Ok(out)
 }
 
+type ReportBuildResult = (Option<Vec<(i32, u32)>>, Result<String, String>);
+
 /// Reusable modal for previewing, copying, and saving a redacted monthly health report.
 #[derive(Default)]
 pub struct HealthReportModal {
@@ -827,16 +833,18 @@ pub struct HealthReportModal {
     dish_label: String,
     period: Option<ReportPeriod>,
     months: Vec<(i32, u32)>,
+    months_loaded: bool,
     preview: String,
     error: Option<String>,
     status: Option<(bool, String)>,
-    rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    rx: Option<std::sync::mpsc::Receiver<ReportBuildResult>>,
     busy: bool,
 }
 
 impl HealthReportModal {
     pub fn open(&mut self, folder: PathBuf, dish_id: String, dish_label: String) {
-        self.months = available_report_months(&folder, &dish_id);
+        self.months.clear();
+        self.months_loaded = false;
         self.folder = Some(folder);
         self.dish_id = Some(dish_id);
         self.dish_label = dish_label;
@@ -860,20 +868,26 @@ impl HealthReportModal {
         }
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(Ok(report)) => {
+                Ok((months, Ok(report))) => {
+                    if let Some(months) = months {
+                        self.months = months;
+                        self.months_loaded = true;
+                    }
                     self.preview = report;
                     self.error = None;
                     self.rx = None;
                     self.busy = false;
                 }
-                Ok(Err(err)) => {
+                Ok((months, Err(err))) => {
+                    if let Some(months) = months {
+                        self.months = months;
+                        self.months_loaded = true;
+                    }
                     self.error = Some(err);
                     self.rx = None;
                     self.busy = false;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.rx = None;
                     self.busy = false;
@@ -1028,6 +1042,7 @@ impl HealthReportModal {
             return;
         };
         let label = self.dish_label.clone();
+        let need_months = !self.months_loaded;
         let (tx, rx) = std::sync::mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
@@ -1035,7 +1050,9 @@ impl HealthReportModal {
         self.error = None;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(build_health_report(&folder, &dish_id, &label, period));
+            let months = need_months.then(|| available_report_months(&folder, &dish_id));
+            let report = build_health_report(&folder, &dish_id, &label, period);
+            let _ = tx.send((months, report));
             ctx.request_repaint();
         });
     }

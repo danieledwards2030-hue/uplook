@@ -129,7 +129,6 @@ pub(crate) fn count(
             }
         }
         speed_rows.push((client_key.clone(), down_mbps, up_mbps));
-        seen_keys.push(client_key);
         let seen = Observation {
             client_id,
             mac_address,
@@ -141,11 +140,14 @@ pub(crate) fn count(
             ip_address: given(client, "ipAddress"),
         };
         totals.observe(&seen, &live);
+        seen_keys.push(totals.resolve_key(&client_key));
     }
-    let _ = store.add_client_speeds(dish, now_ms, &speed_rows);
     let mut daily_deltas = Vec::new();
     for d in totals.totals() {
-        let key = uplook_core::client_rates::usage_key(d.client_id, Some(&d.mac_address));
+        let key = totals.resolve_key(&uplook_core::client_rates::usage_key(
+            d.client_id,
+            Some(&d.mac_address),
+        ));
         if !seen_keys.contains(&key) {
             continue;
         }
@@ -157,23 +159,36 @@ pub(crate) fn count(
             }
         }
     }
-    if !daily_deltas.is_empty()
-        && let Some(utc) = chrono::DateTime::from_timestamp_millis(now_ms.round() as i64)
-    {
-        let today = utc.with_timezone(&chrono::Local).date_naive();
-        let cutoff = today - chrono::Days::new(35);
-        let _ = store.add_client_daily_deltas(
-            dish,
-            &today.format("%Y-%m-%d").to_string(),
-            &cutoff.format("%Y-%m-%d").to_string(),
-            &daily_deltas,
-        );
-    }
+    let daily_dates = if !daily_deltas.is_empty() {
+        chrono::DateTime::from_timestamp_millis(now_ms.round() as i64).map(|utc| {
+            let today = utc.with_timezone(&chrono::Local).date_naive();
+            let cutoff = today - chrono::Days::new(35);
+            (
+                today.format("%Y-%m-%d").to_string(),
+                cutoff.format("%Y-%m-%d").to_string(),
+            )
+        })
+    } else {
+        None
+    };
     totals.compact(now_ms);
     let kept = serde_json::to_string(&totals.snapshot()).map_err(|e| e.to_string())?;
-    let save = |name: &str, value: &str| store.note(name, value).map_err(|e| e.to_string());
-    if store.noted(&since_note(dish)).ok().flatten().is_none() {
-        save(&since_note(dish), &now_ms.to_string())?;
-    }
-    save(&totals_note(dish), &kept)
+    let daily_arg = daily_dates
+        .as_ref()
+        .map(|(day, cutoff)| crate::store::ClientDailyBatch {
+            day: day.as_str(),
+            cutoff_day: cutoff.as_str(),
+            deltas: daily_deltas.as_slice(),
+        });
+    store
+        .record_client_usage(
+            dish,
+            now_ms,
+            &speed_rows,
+            daily_arg,
+            &since_note(dish),
+            &totals_note(dish),
+            &kept,
+        )
+        .map_err(|e| e.to_string())
 }

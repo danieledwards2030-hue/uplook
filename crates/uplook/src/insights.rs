@@ -123,6 +123,7 @@ pub struct MoveCard {
     loader: Loader<String, Option<Moved>>,
     /// Days ago, while the user is telling of a move.
     telling: Option<u64>,
+    saving: Option<Receiver<Result<(), String>>>,
     problem: Option<String>,
 }
 
@@ -131,8 +132,16 @@ impl Default for MoveCard {
         Self {
             loader: Loader::new(Duration::from_secs(60)),
             telling: None,
+            saving: None,
             problem: None,
         }
+    }
+}
+
+impl MoveCard {
+    pub fn reset(&mut self) {
+        self.loader.forget();
+        self.loader.shown = None;
     }
 }
 
@@ -183,6 +192,16 @@ fn read_move(store: &Store, dish: &str) -> Result<Option<Moved>, String> {
 
 impl MoveCard {
     pub fn show(&mut self, ui: &mut egui::Ui, dish: &str) {
+        if let Some(rx) = &self.saving
+            && let Ok(res) = rx.try_recv()
+        {
+            self.saving = None;
+            self.problem = res.err();
+            if self.problem.is_none() {
+                self.telling = None;
+                self.loader.forget();
+            }
+        }
         let key = dish.to_owned();
         let id = key.clone();
         let moved = self
@@ -205,43 +224,50 @@ impl MoveCard {
                 Some(Ok(Some(moved))) => compared(ui, moved),
             }
             ui.add_space(8.0);
-            match &mut self.telling {
-                None => {
-                    let label = if matches!(moved, Some(Ok(Some(_)))) {
-                        "I moved it on another day"
-                    } else {
-                        "I moved it recently"
-                    };
-                    if outlined_button(ui, label).clicked() {
-                        self.telling = Some(0);
-                    }
-                }
-                Some(days) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Moved").color(text()).size(12.5));
-                        let label = |ago: u64| match ago {
-                            0 => "Today".to_owned(),
-                            1 => "Yesterday".to_owned(),
-                            _ => day_before(ago)
-                                .map_or(String::new(), |d| d.format("%A, %b %-d").to_string()),
+            if self.saving.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    note(ui, "Saving…");
+                });
+            } else {
+                match &mut self.telling {
+                    None => {
+                        let label = if matches!(moved, Some(Ok(Some(_)))) {
+                            "I moved it on another day"
+                        } else {
+                            "I moved it recently"
                         };
-                        egui::ComboBox::from_id_salt("told_move")
-                            .width(170.0)
-                            .selected_text(label(*days))
-                            .show_ui(ui, |ui| {
-                                for ago in 0..=TOLD_DAYS {
-                                    ui.selectable_value(days, ago, label(ago));
-                                }
-                            });
-                        if outlined_button(ui, "Compare").clicked() {
-                            tell = Some(*days);
+                        if outlined_button(ui, label).clicked() {
+                            self.telling = Some(0);
                         }
-                        if outlined_button(ui, "Cancel").clicked() {
-                            self.problem = None;
-                            tell = Some(u64::MAX);
-                        }
-                    });
-                    note(ui, "The day of the move itself is left out.");
+                    }
+                    Some(days) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Moved").color(text()).size(12.5));
+                            let label = |ago: u64| match ago {
+                                0 => "Today".to_owned(),
+                                1 => "Yesterday".to_owned(),
+                                _ => day_before(ago)
+                                    .map_or(String::new(), |d| d.format("%A, %b %-d").to_string()),
+                            };
+                            egui::ComboBox::from_id_salt("told_move")
+                                .width(170.0)
+                                .selected_text(label(*days))
+                                .show_ui(ui, |ui| {
+                                    for ago in 0..=TOLD_DAYS {
+                                        ui.selectable_value(days, ago, label(ago));
+                                    }
+                                });
+                            if outlined_button(ui, "Compare").clicked() {
+                                tell = Some(*days);
+                            }
+                            if outlined_button(ui, "Cancel").clicked() {
+                                self.problem = None;
+                                tell = Some(u64::MAX);
+                            }
+                        });
+                        note(ui, "The day of the move itself is left out.");
+                    }
                 }
             }
             if let Some(problem) = &self.problem {
@@ -251,11 +277,15 @@ impl MoveCard {
         match tell {
             Some(u64::MAX) => self.telling = None,
             Some(days) => {
-                self.problem = save_told(dish, days).err();
-                if self.problem.is_none() {
-                    self.telling = None;
-                    self.loader.forget();
-                }
+                let (tx, rx) = channel();
+                let dish = dish.to_owned();
+                let ctx = ui.ctx().clone();
+                self.saving = Some(rx);
+                self.problem = None;
+                std::thread::spawn(move || {
+                    let _ = tx.send(save_told(&dish, days));
+                    ctx.request_repaint();
+                });
             }
             None => {}
         }
@@ -283,7 +313,11 @@ fn save_told(dish: &str, days: u64) -> Result<(), String> {
         0 => now_ms(),
         _ => start(day_before(days - 1)).ok_or("That day could not be worked out.")?,
     };
-    open()?.set_told_move(dish, from, to).map_err(unread)
+    let folder = uplook_recorder::folder()?;
+    Store::open(&folder)
+        .map_err(unread)?
+        .set_told_move(dish, from, to)
+        .map_err(unread)
 }
 
 fn compared(ui: &mut egui::Ui, moved: &Moved) {
@@ -430,6 +464,13 @@ impl Default for FirmwareCard {
     }
 }
 
+impl FirmwareCard {
+    pub fn reset(&mut self) {
+        self.loader.forget();
+        self.loader.shown = None;
+    }
+}
+
 fn read_firmware(store: &Store, dish: &str) -> Result<FirmwareImpact, String> {
     let entries = store.firmware_history(dish).map_err(unread)?;
     let dish_entries: Vec<_> = entries.iter().filter(|e| e.kind == "dish").collect();
@@ -439,11 +480,7 @@ fn read_firmware(store: &Store, dish: &str) -> Result<FirmwareImpact, String> {
         let curr = dish_entries[idx];
         let at_ms = curr.at_ms as f64;
         let now = now_ms();
-        let prev_start = if idx >= 2 {
-            dish_entries[idx - 2].at_ms as f64
-        } else {
-            at_ms - COMPARED_MS
-        };
+        let prev_start = prev.at_ms as f64;
         let sides = [
             (prev_start.max(at_ms - COMPARED_MS), at_ms),
             (at_ms, now.min(at_ms + COMPARED_MS)),
@@ -710,7 +747,7 @@ impl FirmwareCard {
 
 // ---- When dropouts happen ----
 
-pub struct PatternCard(Loader<String, DropoutPattern>);
+pub struct PatternCard(Loader<(Option<PathBuf>, String), DropoutPattern>);
 
 impl Default for PatternCard {
     fn default() -> Self {
@@ -728,20 +765,57 @@ pub fn hour_label(hour: usize) -> String {
 }
 
 impl PatternCard {
-    pub fn show(&mut self, ui: &mut egui::Ui, dish: &str) {
-        let key = dish.to_owned();
-        let id = key.clone();
-        let pattern = self.0.get(ui.ctx(), &key, move |store| {
-            let now = now_ms();
-            let from = ((now - PATTERN_DAYS * DAY_MS) / 1000.0) as i64;
-            let (energy, _) = store
-                .minutes(&id, from, (now / 1000.0) as i64)
-                .map_err(unread)?;
-            Ok(dropout_pattern(
-                &energy,
-                &store.events(&id).map_err(unread)?,
-            ))
-        });
+    pub fn reset(&mut self) {
+        self.0.forget();
+        self.0.shown = None;
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, dish: &str, folder_override: Option<&Path>) {
+        let key = (folder_override.map(Path::to_path_buf), dish.to_owned());
+        let id = dish.to_owned();
+        let folder_bg = key.0.clone();
+        if let Some(done) = self.0.loading.as_ref().and_then(|l| l.try_recv().ok()) {
+            self.0.loading = None;
+            self.0.shown = Some(done);
+        }
+        let is_current = self
+            .0
+            .asked
+            .as_ref()
+            .is_some_and(|(at, asked)| at.elapsed() < self.0.every && asked == &key);
+        if self.0.loading.is_none() && !is_current {
+            let (send, loading) = channel();
+            let ctx = ui.ctx().clone();
+            let key_bg = key.clone();
+            self.0.asked = Some((Instant::now(), key.clone()));
+            std::thread::spawn(move || {
+                let opened = match folder_bg {
+                    Some(f) => open_in(&f),
+                    None => open(),
+                };
+                let result = opened.and_then(|store| {
+                    let now = now_ms();
+                    let from = ((now - PATTERN_DAYS * DAY_MS) / 1000.0) as i64;
+                    let (energy, _) = store
+                        .minutes(&id, from, (now / 1000.0) as i64)
+                        .map_err(unread)?;
+                    Ok(dropout_pattern(
+                        &energy,
+                        &store.events(&id).map_err(unread)?,
+                    ))
+                });
+                let _ = send.send((key_bg, result));
+                ctx.request_repaint();
+            });
+            self.0.loading = Some(loading);
+        }
+        ui.ctx().request_repaint_after(self.0.every);
+        let pattern = self
+            .0
+            .shown
+            .as_ref()
+            .filter(|(of, _)| of == &key)
+            .map(|(_, result)| result);
         card(ui, "When dropouts happen", |ui| match pattern {
             None => {
                 ui.spinner();

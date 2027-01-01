@@ -359,6 +359,12 @@ enum WorkerMsg {
         enabled: bool,
         reply: Sender<RouterConfigWriteOutcome>,
     },
+    SuspendStore {
+        ack: Sender<()>,
+    },
+    ResumeStore {
+        ack: Sender<()>,
+    },
 }
 
 struct WifiSecrets {
@@ -878,6 +884,22 @@ impl AccountFeed {
         }
     }
 
+    /// Close the worker's SQLite handle before restoring a backup.
+    pub fn suspend_store(&self) {
+        let (tx, rx) = channel();
+        if self.load.send(WorkerMsg::SuspendStore { ack: tx }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Reopen the worker's SQLite handle and reload saved router configs after a backup restore.
+    pub fn resume_store(&self) {
+        let (tx, rx) = channel();
+        if self.load.send(WorkerMsg::ResumeStore { ack: tx }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
     /// Call while the window can be seen. Loads when it is time, and returns how long
     /// to wait before calling again.
     pub fn keep_live(&self, network: bool) -> Duration {
@@ -1296,6 +1318,17 @@ impl Worker {
                     };
                     lock(&self.overview).map_read = map_read;
                     wake();
+                }
+                WorkerMsg::SuspendStore { ack } => {
+                    self.store = None;
+                    let _ = ack.send(());
+                }
+                WorkerMsg::ResumeStore { ack } => {
+                    self.saved_configs.reload();
+                    if let Some(dir) = self.saved_configs.folder() {
+                        self.store = Store::open(dir).ok();
+                    }
+                    let _ = ack.send(());
                 }
             }
         }

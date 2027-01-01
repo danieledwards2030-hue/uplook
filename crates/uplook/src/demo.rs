@@ -372,8 +372,8 @@ fn build_router(now_ms: f64) -> Router {
             continue;
         }
         let k = usage_key(c["clientId"].as_u64(), c["macAddress"].as_str());
-        let base_rx = c["rxStats"]["throughputMbps"].as_f64().unwrap_or(0.0);
-        let base_tx = c["txStats"]["throughputMbps"].as_f64().unwrap_or(0.0);
+        let base_rx = uplook_core::client_rates::throughput_mbps(&c["rxStats"]);
+        let base_tx = uplook_core::client_rates::throughput_mbps(&c["txStats"]);
         let series: Vec<TelemetrySample> = (0..18)
             .map(|step| {
                 let wave = (((step + idx * 3) as f64) * 0.7).sin() * 0.25 + 1.0;

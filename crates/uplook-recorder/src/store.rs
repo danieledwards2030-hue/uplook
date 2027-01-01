@@ -127,6 +127,12 @@ CREATE TABLE IF NOT EXISTS rule_log (
 ) WITHOUT ROWID;
 ";
 
+pub(crate) struct ClientDailyBatch<'a> {
+    pub day: &'a str,
+    pub cutoff_day: &'a str,
+    pub deltas: &'a [(String, f64, f64)],
+}
+
 pub struct Store(Connection);
 
 /// One hourly copy of the dish's obstruction map, a byte to a cell.
@@ -283,10 +289,14 @@ impl Store {
     }
 
     pub fn samples(&self, dish: &str, since_ms: f64) -> Result<Vec<TelemetrySample>> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT at_ms, latency_ms, drop_rate, down_bps, up_bps, power_w
              FROM sample WHERE dish = ? AND at_ms >= ? ORDER BY at_ms",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map(params![dish, since_ms as i64], |row| {
             Ok(TelemetrySample {
                 timestamp_ms: row.get::<_, i64>(0)? as f64,
@@ -308,10 +318,14 @@ impl Store {
         from_sec: i64,
         to_sec: i64,
     ) -> Result<(Vec<MinuteBucket>, Vec<LatencyMinuteBucket>)> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT minute, watt_seconds, samples, down_bits, up_bits, latency
              FROM minute WHERE dish = ? AND minute >= ? AND minute < ? ORDER BY minute",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok((Vec::new(), Vec::new())),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map(params![dish, from_sec, to_sec], |row| {
             let minute = row.get(0)?;
             let totals: LatencyTotals =
@@ -328,6 +342,26 @@ impl Store {
             ))
         })?;
         rows.collect()
+    }
+
+    /// Return integer Unix timestamps present in `minute` and `month` for `dish` without parsing JSON.
+    pub fn recorded_month_keys(&self, dish: &str) -> Result<Vec<i64>> {
+        let mut ts = Vec::new();
+        for sql in [
+            "SELECT minute FROM minute WHERE dish = ?",
+            "SELECT month FROM month WHERE dish = ?",
+        ] {
+            let mut stmt = match self.0.prepare_cached(sql) {
+                Ok(stmt) => stmt,
+                Err(err) if is_no_such_table(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let rows = stmt.query_map([dish], |row| row.get::<_, i64>(0))?;
+            for row in rows {
+                ts.push(row?);
+            }
+        }
+        Ok(ts)
     }
 
     /// Replace each old 15-minute span's minutes with one row so local time zones stay accurate.
@@ -508,10 +542,14 @@ impl Store {
 
     /// Archived monthly summaries older than the one-year minute window, oldest first.
     pub fn months(&self, dish: &str) -> Result<(Vec<MonthBucket>, Vec<LatencyMonthBucket>)> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT month, watt_seconds, samples, down_bits, up_bits, latency
              FROM month WHERE dish = ? ORDER BY month ASC",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok((Vec::new(), Vec::new())),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map([dish], |row| {
             let month = row.get(0)?;
             let totals: LatencyTotals =
@@ -532,9 +570,14 @@ impl Store {
 
     /// Oldest first.
     pub fn events(&self, dish: &str) -> Result<Vec<OutageEvent>> {
-        let mut find = self
+        let mut find = match self
             .0
-            .prepare_cached("SELECT detail FROM event WHERE dish = ? ORDER BY start_ms")?;
+            .prepare_cached("SELECT detail FROM event WHERE dish = ? ORDER BY start_ms")
+        {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map([dish], |row| {
             Ok(serde_json::from_str(row.get_ref(0)?.as_str()?).ok())
         })?;
@@ -572,10 +615,14 @@ impl Store {
 
     /// Oldest first.
     pub fn skies(&self, dish: &str) -> Result<Vec<SkySnapshot>> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT taken_ms, size, max_theta, frame, cells
              FROM sky WHERE dish = ? ORDER BY taken_ms",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map([dish], |row| {
             Ok(SkySnapshot {
                 taken_ms: row.get::<_, i64>(0)? as f64,
@@ -595,11 +642,17 @@ impl Store {
     }
 
     pub(crate) fn noted(&self, name: &str) -> Result<Option<String>> {
-        self.0
+        match self
+            .0
             .query_row("SELECT value FROM note WHERE name = ?", [name], |row| {
                 row.get(0)
             })
             .optional()
+        {
+            Ok(val) => Ok(val),
+            Err(err) if is_no_such_table(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Notes that the user was told `key`. False when either process already did.
@@ -677,9 +730,13 @@ impl Store {
 
     /// Oldest first.
     pub fn aims(&self, dish: &str) -> Result<Vec<Aim>> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT at_ms, seen_ms, azimuth, elevation FROM aim WHERE dish = ? ORDER BY at_ms",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map([dish], |row| {
             Ok(Aim {
                 at_ms: row.get::<_, i64>(0)? as f64,
@@ -733,9 +790,13 @@ impl Store {
 
     /// Oldest first.
     pub fn speed_tests(&self, dish: &str) -> Result<Vec<SpeedTestResult>> {
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT at_ms, down_mbps, up_mbps FROM speed_test WHERE dish = ? ORDER BY at_ms",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         let rows = find.query_map([dish], |row| {
             Ok(SpeedTestResult {
                 at_ms: row.get::<_, i64>(0)? as f64,
@@ -778,6 +839,81 @@ impl Store {
         tx.commit()
     }
 
+    /// Atomically commit per-device speed samples, daily deltas, and usage snapshot notes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_client_usage(
+        &self,
+        dish: &str,
+        at_ms: f64,
+        speed_rows: &[(String, f64, f64)],
+        daily: Option<ClientDailyBatch<'_>>,
+        since_note_key: &str,
+        totals_note_key: &str,
+        totals_json: &str,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.0,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if !speed_rows.is_empty() {
+            let mut stmt =
+                tx.prepare_cached("INSERT OR REPLACE INTO client_speed VALUES (?,?,?,?,?)")?;
+            for (client_key, down_mbps, up_mbps) in speed_rows {
+                if !down_mbps.is_finite()
+                    || !up_mbps.is_finite()
+                    || *down_mbps < 0.0
+                    || *up_mbps < 0.0
+                {
+                    continue;
+                }
+                stmt.execute(params![dish, client_key, at_ms as i64, down_mbps, up_mbps])?;
+            }
+            tx.execute(
+                "DELETE FROM client_speed WHERE dish = ? AND at_ms < ?",
+                params![dish, (at_ms - CLIENT_SPEED_KEPT_MS) as i64],
+            )?;
+        }
+        if let Some(batch) = daily
+            && !batch.deltas.is_empty()
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO client_daily (dish, client_key, day, rx_bytes, tx_bytes)
+                 VALUES (?,?,?,?,?)
+                 ON CONFLICT(dish, client_key, day) DO UPDATE SET
+                     rx_bytes = rx_bytes + excluded.rx_bytes,
+                     tx_bytes = tx_bytes + excluded.tx_bytes",
+            )?;
+            for (ck, rx, tx_bytes) in batch.deltas {
+                if !rx.is_finite() || !tx_bytes.is_finite() || (*rx <= 0.0 && *tx_bytes <= 0.0) {
+                    continue;
+                }
+                stmt.execute(params![dish, ck, batch.day, rx.max(0.0), tx_bytes.max(0.0)])?;
+            }
+            tx.execute(
+                "DELETE FROM client_daily WHERE dish = ? AND day < ?",
+                params![dish, batch.cutoff_day],
+            )?;
+        }
+        let has_since: Option<String> = tx
+            .query_row(
+                "SELECT value FROM note WHERE name = ?",
+                [since_note_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_since.is_none() {
+            tx.execute(
+                "INSERT OR REPLACE INTO note VALUES (?,?)",
+                params![since_note_key, at_ms.to_string()],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO note VALUES (?,?)",
+            params![totals_note_key, totals_json],
+        )?;
+        tx.commit()
+    }
+
     /// Five-minute speed history across one or more joined device keys, summing per timestamp.
     pub fn client_speeds(
         &self,
@@ -790,10 +926,14 @@ impl Store {
         }
         let mut by_ts: std::collections::BTreeMap<i64, (f64, f64)> =
             std::collections::BTreeMap::new();
-        let mut find = self.0.prepare_cached(
+        let mut find = match self.0.prepare_cached(
             "SELECT at_ms, down_mbps, up_mbps FROM client_speed
              WHERE dish = ? AND client_key = ? AND at_ms >= ? ORDER BY at_ms",
-        )?;
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_no_such_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
         for key in keys {
             let rows = find.query_map(params![dish, key, since_ms], |row| {
                 Ok((
@@ -826,8 +966,11 @@ impl Store {
             return Ok(());
         }
         let now_i64 = now_ms as i64;
-        let latest: Option<(i64, String)> = self
-            .0
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.0,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let latest: Option<(i64, String)> = tx
             .query_row(
                 "SELECT at_ms, version FROM firmware
                  WHERE dish = ? AND kind = ? ORDER BY at_ms DESC LIMIT 1",
@@ -837,24 +980,24 @@ impl Store {
             .optional()?;
         match latest {
             Some((at_ms, prev)) if prev == version => {
-                self.0.execute(
+                tx.execute(
                     "UPDATE firmware SET seen_ms = max(seen_ms, ?)
                      WHERE dish = ? AND kind = ? AND at_ms = ?",
                     params![now_i64, dish, kind, at_ms],
                 )?;
             }
             _ => {
-                self.0.execute(
+                tx.execute(
                     "INSERT OR REPLACE INTO firmware VALUES (?,?,?,?,?)",
                     params![dish, kind, now_i64, now_i64, version],
                 )?;
             }
         }
-        self.0.execute(
+        tx.execute(
             "DELETE FROM firmware WHERE dish = ? AND seen_ms < ?",
             params![dish, (now_ms - EVENTS_KEPT_MS) as i64],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     /// Insert a single aggregated minute bucket (used to populate demo history).
@@ -933,7 +1076,18 @@ impl Store {
                 version: row.get(3)?,
             })
         })?;
-        rows.collect()
+        let mut out: Vec<FirmwareEntry> = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if let Some(prev) = out.iter_mut().rev().find(|e| e.kind == entry.kind)
+                && prev.version == entry.version
+            {
+                prev.seen_ms = prev.seen_ms.max(entry.seen_ms);
+                continue;
+            }
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     /// Accumulate positive per-device byte deltas for a local calendar day and prune rows older than `cutoff_day`.

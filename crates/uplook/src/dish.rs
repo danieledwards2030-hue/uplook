@@ -80,8 +80,8 @@ impl EnergyBatteryPanel {
                 && let Some(hours) =
                     uplook_recorder::energy_prefs::estimate_battery_hours(watts, wh)
             {
-                let h = hours.floor() as u64;
-                let m = ((hours - hours.floor()) * 60.0).round() as u64;
+                let total_min = (hours * 60.0).round() as u64;
+                let (h, m) = (total_min / 60, total_min % 60);
                 let dur = if h > 0 {
                     format!("~{h}h {m:02}m")
                 } else {

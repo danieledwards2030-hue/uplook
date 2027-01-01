@@ -26,6 +26,11 @@ pub enum SettingsAction {
     OpenDishSettings,
     OpenRouterSettings,
     SignOutConfirmed,
+    BeginRestore {
+        backup_dir: PathBuf,
+        dst_folder: PathBuf,
+        include_history: bool,
+    },
     EnterDemo,
     ExitDemo,
 }
@@ -66,6 +71,7 @@ pub struct Settings {
     backup_include_history: bool,
     backup_busy: bool,
     backup_rx: Option<Receiver<Result<(String, bool), String>>>,
+    inspect_rx: Option<Receiver<Result<uplook_recorder::backup::BackupPreview, String>>>,
     backup_status: Option<(bool, String)>,
     restore_preview: Option<uplook_recorder::backup::BackupPreview>,
     restore_include_history: bool,
@@ -74,6 +80,10 @@ pub struct Settings {
     restore_path_draft: String,
     #[cfg(not(target_os = "macos"))]
     restore_picker_open: bool,
+    #[cfg(not(target_os = "macos"))]
+    restore_downloads: Vec<PathBuf>,
+    #[cfg(not(target_os = "macos"))]
+    restore_downloads_rx: Option<Receiver<Vec<PathBuf>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
     prepare_move_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(all(target_os = "macos", not(feature = "app-store")))]
@@ -219,9 +229,7 @@ impl Settings {
                     self.export_rx = None;
                     self.export_busy = false;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint();
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.export_status = Some((false, "Export failed unexpectedly.".into()));
                     self.export_rx = None;
@@ -879,12 +887,54 @@ impl Settings {
                         self.backup_busy = false;
                         self.backup_status = Some((false, err));
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        ui.ctx().request_repaint();
-                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.backup_rx = None;
                         self.backup_busy = false;
+                    }
+                }
+            }
+            if let Some(rx) = &self.inspect_rx {
+                match rx.try_recv() {
+                    Ok(Ok(preview)) => {
+                        self.inspect_rx = None;
+                        self.backup_busy = false;
+                        self.restore_include_history = preview.has_history;
+                        self.restore_preview = Some(preview);
+                        self.backup_status = None;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            self.restore_picker_open = false;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        self.inspect_rx = None;
+                        self.backup_busy = false;
+                        self.backup_status = Some((false, err));
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            self.restore_picker_open = false;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.inspect_rx = None;
+                        self.backup_busy = false;
+                        self.backup_status =
+                            Some((false, "Could not inspect backup folder.".into()));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            if let Some(rx) = &self.restore_downloads_rx {
+                match rx.try_recv() {
+                    Ok(found) => {
+                        self.restore_downloads = found;
+                        self.restore_downloads_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.restore_downloads_rx = None;
                     }
                 }
             }
@@ -959,20 +1009,14 @@ impl Settings {
                                     "Choose an Uplook backup folder",
                                     "Inspect",
                                 ) {
-                                    match uplook_recorder::backup::inspect_backup(&chosen) {
-                                        Ok(preview) => {
-                                            self.restore_include_history = preview.has_history;
-                                            self.restore_preview = Some(preview);
-                                            self.backup_status = None;
-                                        }
-                                        Err(err) => self.backup_status = Some((false, err)),
-                                    }
+                                    self.start_inspect_backup(ui.ctx(), chosen);
                                 }
                             }
                             #[cfg(not(target_os = "macos"))]
                             {
                                 self.restore_picker_open = true;
                                 self.backup_status = None;
+                                self.start_downloads_scan(ui.ctx());
                             }
                         }
                         if self.backup_busy {
@@ -1109,7 +1153,11 @@ impl Settings {
         #[cfg(not(target_os = "macos"))]
         if self.restore_picker_open {
             let mut close = false;
-            let found = list_downloads_backups();
+            let mut inspect_target: Option<PathBuf> = None;
+            let mut refresh_list = false;
+            let found = &self.restore_downloads;
+            let scanning = self.restore_downloads_rx.is_some();
+            let inspecting = self.inspect_rx.is_some();
             let modal = egui::Modal::new(egui::Id::unique("restore_picker_modal"))
                 .frame(
                     egui::Frame::new()
@@ -1120,14 +1168,31 @@ impl Settings {
                 )
                 .show(ui.ctx(), |ui| {
                     ui.set_width(440.0);
-                    ui.label(
-                        RichText::new("Choose a backup folder")
-                            .size(18.0)
-                            .strong()
-                            .color(text()),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Choose a backup folder")
+                                .size(18.0)
+                                .strong()
+                                .color(text()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !scanning && text_button(ui, "Refresh").clicked() {
+                                refresh_list = true;
+                            }
+                        });
+                    });
                     ui.add_space(8.0);
-                    if !found.is_empty() {
+                    if scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Looking in Downloads…")
+                                    .color(muted())
+                                    .size(12.0),
+                            );
+                        });
+                        ui.add_space(8.0);
+                    } else if !found.is_empty() {
                         ui.label(
                             RichText::new("Found in Downloads:")
                                 .color(muted())
@@ -1139,18 +1204,11 @@ impl Settings {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| path.display().to_string());
-                            if outlined_button(ui, &label).clicked() {
-                                match uplook_recorder::backup::inspect_backup(path) {
-                                    Ok(preview) => {
-                                        self.restore_include_history = preview.has_history;
-                                        self.restore_preview = Some(preview);
-                                        close = true;
-                                    }
-                                    Err(err) => {
-                                        self.backup_status = Some((false, err));
-                                        close = true;
-                                    }
-                                }
+                            if ui
+                                .add_enabled(!inspecting, egui::Button::new(&label))
+                                .clicked()
+                            {
+                                inspect_target = Some(path.clone());
                             }
                         }
                         ui.add_space(8.0);
@@ -1166,26 +1224,26 @@ impl Settings {
                             .desired_width(f32::INFINITY)
                             .hint_text("/path/to/uplook-backup-…"),
                     );
+                    if inspecting {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Checking backup…").color(muted()).size(12.0));
+                        });
+                    }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let trimmed = self.restore_path_draft.trim();
                             if ui
-                                .add_enabled(!trimmed.is_empty(), egui::Button::new("Inspect"))
+                                .add_enabled(
+                                    !trimmed.is_empty() && !inspecting,
+                                    egui::Button::new("Inspect"),
+                                )
                                 .clicked()
                             {
-                                match uplook_recorder::backup::inspect_backup(Path::new(trimmed)) {
-                                    Ok(preview) => {
-                                        self.restore_include_history = preview.has_history;
-                                        self.restore_preview = Some(preview);
-                                        close = true;
-                                    }
-                                    Err(err) => {
-                                        self.backup_status = Some((false, err));
-                                        close = true;
-                                    }
-                                }
+                                inspect_target = Some(PathBuf::from(trimmed));
                             }
                             if outlined_button(ui, "Cancel").clicked() {
                                 close = true;
@@ -1193,6 +1251,12 @@ impl Settings {
                         });
                     });
                 });
+            if refresh_list {
+                self.start_downloads_scan(ui.ctx());
+            }
+            if let Some(target) = inspect_target {
+                self.start_inspect_backup(ui.ctx(), target);
+            }
             if close || modal.should_close() {
                 self.restore_picker_open = false;
             }
@@ -1279,35 +1343,13 @@ impl Settings {
                             {
                                 let include_history =
                                     preview.has_history && self.restore_include_history;
-                                let src = preview.folder.clone();
-                                let (tx, rx) = channel();
-                                self.backup_rx = Some(rx);
                                 self.backup_busy = true;
                                 self.backup_status = None;
-                                let ctx = ui.ctx().clone();
-                                std::thread::spawn(move || {
-                                    let res = uplook_recorder::backup::restore_backup(
-                                        &src,
-                                        &dst,
-                                        include_history,
-                                    )
-                                    .map(|report| {
-                                        let extra = if report.included_history {
-                                            " and history database"
-                                        } else {
-                                            ""
-                                        };
-                                        (
-                                            format!(
-                                                "Restored {} settings files{extra}. Restart Uplook to reload rules and device names.",
-                                                report.files.len()
-                                            ),
-                                            true,
-                                        )
-                                    });
-                                    let _ = tx.send(res);
-                                    ctx.request_repaint();
-                                });
+                                action = SettingsAction::BeginRestore {
+                                    backup_dir: preview.folder.clone(),
+                                    dst_folder: dst,
+                                    include_history,
+                                };
                                 close = true;
                             }
                             if outlined_button(ui, "Cancel").clicked() {
@@ -1455,6 +1497,46 @@ impl Settings {
 
     pub fn recorder_problem(&self) -> Option<&str> {
         self.recorder_problem.as_deref()
+    }
+
+    fn start_inspect_backup(&mut self, ctx: &egui::Context, chosen: PathBuf) {
+        let (tx, rx) = channel();
+        self.inspect_rx = Some(rx);
+        self.backup_busy = true;
+        self.backup_status = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(uplook_recorder::backup::inspect_backup(&chosen));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn start_downloads_scan(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        self.restore_downloads_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(list_downloads_backups());
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn finish_restore(&mut self, result: Result<String, String>) {
+        self.backup_busy = false;
+        match result {
+            Ok(msg) => {
+                self.backup_status = Some((true, msg));
+                let qh = uplook_recorder::notify::load_quiet_hours();
+                self.quiet_start_draft = format_minute_hhmm(qh.start_minute);
+                self.quiet_end_draft = format_minute_hhmm(qh.end_minute);
+                self.quiet_hours = qh;
+                self.checked_ms = None;
+            }
+            Err(err) => {
+                self.backup_status = Some((false, err));
+            }
+        }
     }
 
     /// Polls any in-flight rule-device release started from Settings. Returns true to sign out.
