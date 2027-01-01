@@ -1645,30 +1645,38 @@ impl eframe::App for App {
         }
         // Keep any running speed test ticking even when on Home / Activity / Settings!
         self.speedtest.tick(ctx, self.account.as_ref());
-        if let Some(rx) = &self.restore_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.restore_rx = None;
-            if let Some(account) = &self.account {
-                account.resume_store();
-            }
-            if res.is_ok() {
-                let restored_folder = uplook_recorder::folder().ok();
-                if let Some(folder) = &restored_folder {
-                    self.theme_mode = load_theme_mode(folder);
-                    sync_theme(ctx, self.theme_mode);
+        if let Some(rx) = &self.restore_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.restore_rx = None;
+                    if res.is_ok() {
+                        let restored_folder = uplook_recorder::folder().ok();
+                        if let Some(folder) = &restored_folder {
+                            self.theme_mode = load_theme_mode(folder);
+                            sync_theme(ctx, self.theme_mode);
+                        }
+                        self.alerts.reload_after_restore();
+                        self.network.reload_after_restore();
+                        self.dish_location.use_temp_folder(restored_folder);
+                        self.energy_panel = dish::EnergyBatteryPanel::default();
+                        self.activity.reset();
+                        self.move_card.reset();
+                        self.firmware_card.reset();
+                        self.compare.reset();
+                        self.setup_helper.reload_after_restore();
+                    } else {
+                        self.alerts.resume_store();
+                    }
+                    self.settings.finish_restore(res);
                 }
-                self.alerts.reload_after_restore();
-                self.network.reload_after_restore();
-                self.dish_location.use_temp_folder(restored_folder);
-                self.energy_panel = dish::EnergyBatteryPanel::default();
-                self.activity.reset();
-                self.move_card.reset();
-                self.firmware_card.reset();
-            } else {
-                self.alerts.resume_store();
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.restore_rx = None;
+                    self.alerts.resume_store();
+                    self.settings
+                        .finish_restore(Err("Restore stopped unexpectedly.".into()));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            self.settings.finish_restore(res);
         }
         // Keep any in-flight dish settings write/read finishing even if the user leaves the page (item 8).
         self.dish_settings.poll_background();
@@ -1945,6 +1953,7 @@ impl eframe::App for App {
                                     };
                                 let ctx_info = HomeContext {
                                     signed_in: self.account.is_some(),
+                                    demo_mode: self.demo.is_some(),
                                     login_expired: self.login_expired,
                                     local_dish_mode: self.source == Source::Dish,
                                     local_dish_error: local_err.as_deref(),
@@ -2140,30 +2149,45 @@ impl eframe::App for App {
             self.sign_out();
         }
         if let Some((backup_dir, dst_folder, include_history)) = pending_restore {
-            if let Some(account) = &self.account {
-                account.suspend_store();
-            }
-            self.alerts.suspend_store();
+            let store_handle = self.account.as_ref().map(AccountFeed::store_handle);
+            let alerts_suspend = self.alerts.take_for_restore();
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ui.ctx().clone();
             self.restore_rx = Some(rx);
             std::thread::spawn(move || {
-                let res = uplook_recorder::backup::restore_backup(
-                    &backup_dir,
-                    &dst_folder,
-                    include_history,
-                )
-                .map(|report| {
-                    let extra = if report.included_history {
-                        " and history database"
+                struct ResumeAccount(Option<crate::account::StoreHandle>);
+                impl Drop for ResumeAccount {
+                    fn drop(&mut self) {
+                        if let Some(handle) = &self.0 {
+                            handle.resume();
+                        }
+                    }
+                }
+                let res = (|| -> Result<String, String> {
+                    let _resume_account = if let Some(handle) = store_handle {
+                        handle.suspend()?;
+                        ResumeAccount(Some(handle))
                     } else {
-                        ""
+                        ResumeAccount(None)
                     };
-                    format!(
-                        "Restored {} settings files{extra} and reloaded your settings.",
-                        report.files.len()
+                    alerts_suspend.suspend()?;
+                    uplook_recorder::backup::restore_backup(
+                        &backup_dir,
+                        &dst_folder,
+                        include_history,
                     )
-                });
+                    .map(|report| {
+                        let extra = if report.included_history {
+                            " and history database"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "Restored {} settings files{extra} and reloaded your settings.",
+                            report.files.len()
+                        )
+                    })
+                })();
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });

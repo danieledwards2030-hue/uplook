@@ -112,6 +112,17 @@ impl Default for SetupHelper {
     }
 }
 
+impl SetupHelper {
+    pub fn reload_after_restore(&mut self) {
+        self.state = self
+            .folder
+            .as_deref()
+            .map(setup_state::load)
+            .unwrap_or_default();
+        self.state_read = Instant::now();
+    }
+}
+
 /// The dish's alerts that are real problems, and those only worth knowing about.
 fn dish_alerts(status: &Value) -> (Vec<AlertState>, Vec<AlertState>) {
     events::firing(status, AlertSource::Dish)

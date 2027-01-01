@@ -1082,6 +1082,10 @@ fn read_day(store: &Store, dish: &str) -> Result<Day, String> {
 }
 
 impl Compare {
+    pub fn reset(&mut self) {
+        self.0.forget();
+    }
+
     /// `demo_days` stands in for the disk. Returns the dish the user asked to open.
     pub fn show(
         &mut self,

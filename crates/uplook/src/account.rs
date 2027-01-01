@@ -515,6 +515,33 @@ struct Load {
     network: bool,
 }
 
+/// Cloneable handle to close and reopen `AccountFeed`'s SQLite connection during restore.
+#[derive(Clone)]
+pub struct StoreHandle {
+    load: Sender<WorkerMsg>,
+}
+
+impl StoreHandle {
+    /// Close the worker's SQLite handle before restoring a backup. Returns an error on timeout.
+    pub fn suspend(&self) -> Result<(), String> {
+        let (tx, rx) = channel();
+        if self.load.send(WorkerMsg::SuspendStore { ack: tx }).is_err() {
+            return Ok(());
+        }
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+            "Uplook is busy talking to Starlink. Try restoring again in a moment.".into()
+        })
+    }
+
+    /// Reopen the worker's SQLite handle and reload saved configs and history views after restore.
+    pub fn resume(&self) {
+        let (tx, rx) = channel();
+        if self.load.send(WorkerMsg::ResumeStore { ack: tx }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
 pub struct AccountFeed {
     /// The chosen dish's readings, in the form the dashboard draws.
     pub live: Shared,
@@ -884,19 +911,10 @@ impl AccountFeed {
         }
     }
 
-    /// Close the worker's SQLite handle before restoring a backup.
-    pub fn suspend_store(&self) {
-        let (tx, rx) = channel();
-        if self.load.send(WorkerMsg::SuspendStore { ack: tx }).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
-        }
-    }
-
-    /// Reopen the worker's SQLite handle and reload saved router configs after a backup restore.
-    pub fn resume_store(&self) {
-        let (tx, rx) = channel();
-        if self.load.send(WorkerMsg::ResumeStore { ack: tx }).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(5));
+    /// Handle for suspending and resuming the worker's SQLite store from a background thread.
+    pub fn store_handle(&self) -> StoreHandle {
+        StoreHandle {
+            load: self.load.clone(),
         }
     }
 
@@ -1328,6 +1346,19 @@ impl Worker {
                     if let Some(dir) = self.saved_configs.folder() {
                         self.store = Store::open(dir).ok();
                     }
+                    if let (Some(store), Some(id)) = (&self.store, &self.showing) {
+                        let events = store.events(id).unwrap_or_default();
+                        let skies = store.skies(id).unwrap_or_default();
+                        let usage = Usage::read(store, id);
+                        self.router.usage = usage.clone();
+                        let mut overview = lock(&self.overview);
+                        overview.past_events = Arc::new(events);
+                        overview.skies = Arc::new(skies);
+                        let mut router = (*overview.router).clone();
+                        router.usage = usage;
+                        overview.router = Arc::new(router);
+                    }
+                    wake();
                     let _ = ack.send(());
                 }
             }

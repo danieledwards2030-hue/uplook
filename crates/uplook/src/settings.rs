@@ -213,7 +213,9 @@ impl Settings {
         theme_mode: &mut ThemeMode,
         account: Option<&AccountFeed>,
     ) -> SettingsAction {
-        self.refresh_recorder(ui.ctx());
+        if !demo_mode && !self.backup_busy {
+            self.refresh_recorder(ui.ctx());
+        }
         let can_save_prefs = !demo_mode && persist_prefs;
         if let Some(rx) = &self.export_rx {
             match rx.try_recv() {
@@ -379,7 +381,7 @@ impl Settings {
                 ui.add_space(4.0);
                 ui.label(RichText::new(note).color(muted()).size(12.0));
                 #[cfg(all(target_os = "macos", feature = "app-store"))]
-                if let Some(folder) = &self.folder {
+                if !demo_mode && let Some(folder) = &self.folder {
                     let rec_off = autostart::is_off(folder);
                     let mut show_allow = false;
                     if rec_off {
@@ -536,6 +538,13 @@ impl Settings {
 
             // Background recording
             card(ui, "Background recording", |ui| {
+                if demo_mode {
+                    ui.label(
+                        RichText::new("Background recording is not available in demo mode.")
+                            .color(muted()),
+                    );
+                    return;
+                }
                 let Some(folder) = self.folder.clone() else {
                     ui.label(
                         RichText::new("This system names no folder to keep history in.")
@@ -617,7 +626,7 @@ impl Settings {
             });
 
             #[cfg(all(target_os = "macos", not(feature = "app-store")))]
-            {
+            if !demo_mode {
                 if let Some(rx) = &self.prepare_move_rx
                     && let Ok(res) = rx.try_recv()
                 {

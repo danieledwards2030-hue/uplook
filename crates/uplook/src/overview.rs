@@ -78,6 +78,7 @@ pub enum HomeAction {
 
 pub struct HomeContext<'a> {
     pub signed_in: bool,
+    pub demo_mode: bool,
     pub login_expired: bool,
     pub local_dish_mode: bool,
     pub local_dish_error: Option<&'a str>,
@@ -913,7 +914,7 @@ fn dish_summary_card(ui: &mut egui::Ui, status: &Value, dimmed: bool) -> bool {
 
 fn data_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>, dimmed: bool) -> bool {
     summary_card(ui, "data", "Data this cycle", |ui| {
-        if !info.signed_in && !info.login_expired {
+        if !info.signed_in && !info.demo_mode && !info.login_expired {
             ui.label(RichText::new("Sample data").color(muted()).size(12.5));
             ui.label(
                 RichText::new("Sign in to view billing cycle usage")
@@ -1006,7 +1007,7 @@ fn speedtest_summary_card(ui: &mut egui::Ui, info: &HomeContext<'_>) -> bool {
             ui.label(RichText::new("Login expired").color(muted()).size(11.5));
             return;
         }
-        if !info.signed_in {
+        if !info.signed_in && !info.demo_mode {
             ui.label(RichText::new("Sign in to run").color(muted()).size(12.5));
             ui.label(
                 RichText::new("Tests your Starlink router on demand")

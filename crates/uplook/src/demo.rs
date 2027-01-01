@@ -886,18 +886,19 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             );
         }
 
-        // Seed sample outage and sleep events.
+        // Seed sample outage and sleep events (dropouts aligned to seeded hourly minute buckets).
+        let base_sec = (now_sec / 60) * 60;
         let sample_events = [
             OutageEvent {
                 cause: "OBSTRUCTED".into(),
-                start_ms: now_ms - 6.2 * day_ms,
+                start_ms: (base_sec - 149 * hour_sec) as f64 * 1000.0,
                 duration_ms: 42_000.0,
                 severity: Severity::Warning,
                 band_switch: None,
             },
             OutageEvent {
                 cause: "NO_SATS".into(),
-                start_ms: now_ms - 5.1 * day_ms,
+                start_ms: (base_sec - 122 * hour_sec) as f64 * 1000.0,
                 duration_ms: 19_000.0,
                 severity: Severity::Warning,
                 band_switch: None,
@@ -911,7 +912,7 @@ fn seed_demo_folder(folder: &Path, clients: &[Value], now_ms: f64) {
             },
             OutageEvent {
                 cause: "OBSTRUCTED".into(),
-                start_ms: now_ms - 1.4 * day_ms,
+                start_ms: (base_sec - 34 * hour_sec) as f64 * 1000.0,
                 duration_ms: 18_000.0,
                 severity: Severity::Advisory,
                 band_switch: None,

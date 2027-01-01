@@ -98,6 +98,26 @@ fn spawn_notify_worker(folder: std::path::PathBuf) -> Sender<NotifyJob> {
     tx
 }
 
+/// Handle to close `Alerts`' SQLite worker from a background restore thread.
+pub struct NotifySuspend(Option<Sender<NotifyJob>>);
+
+impl NotifySuspend {
+    pub fn suspend(self) -> Result<(), String> {
+        let Some(tx) = self.0 else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(NotifyJob::Suspend { ack: ack_tx }).is_err() {
+            return Ok(());
+        }
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| {
+                "Uplook is busy saving alert history. Try restoring again in a moment.".into()
+            })
+    }
+}
+
 #[derive(Clone)]
 struct TransitionEntry {
     at_ms: f64,
@@ -173,14 +193,9 @@ impl Alerts {
         }
     }
 
-    /// Close the worker's SQLite handle before restoring a backup.
-    pub fn suspend_store(&mut self) {
-        if let Some(tx) = self.notify_tx.take() {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            if tx.send(NotifyJob::Suspend { ack: ack_tx }).is_ok() {
-                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(3));
-            }
-        }
+    /// Take the worker channel so a background restore thread can close its SQLite handle.
+    pub fn take_for_restore(&mut self) -> NotifySuspend {
+        NotifySuspend(self.notify_tx.take())
     }
 
     /// Reopen the worker's SQLite handle after a backup restore completes.
