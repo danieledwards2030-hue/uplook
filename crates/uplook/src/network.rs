@@ -82,6 +82,7 @@ pub struct Network {
     /// Write request currently in flight, and the dish it was sent for.
     in_flight: Option<Receiver<DeviceWriteOutcome>>,
     in_flight_dish: Option<String>,
+    in_flight_dish_label: Option<String>,
     /// Status of the most recent write attempt.
     write_banner: Option<WriteBanner>,
     /// Inline rename buffer for the opened device.
@@ -91,6 +92,7 @@ pub struct Network {
     join_pick: Option<String>,
     /// Keep `in_flight` safe across dish switches.
     active_dish: Option<String>,
+    active_dish_label: Option<String>,
     /// Whether the Rules view is selected instead of Connected devices.
     show_rules: bool,
     /// Network rules panel (items 1, 3, 9–15).
@@ -165,11 +167,13 @@ impl Default for Network {
             confirm_missing: None,
             in_flight: None,
             in_flight_dish: None,
+            in_flight_dish_label: None,
             write_banner: None,
             rename_for: None,
             rename_draft: String::new(),
             join_pick: None,
             active_dish: None,
+            active_dish_label: None,
             show_rules: false,
             rules_panel: crate::rules_ui::RulesPanel::default(),
             device_notify,
@@ -194,8 +198,10 @@ impl Default for Network {
 pub struct NetworkContext<'a> {
     pub account: Option<&'a AccountFeed>,
     pub dish_id: Option<&'a str>,
+    pub dish_name: &'a str,
     pub router_id: Option<&'a str>,
     pub dish_reachable: bool,
+    pub switching_dish: bool,
     pub login_expired: bool,
     pub fake_mode: bool,
     pub demo_mode: bool,
@@ -416,6 +422,7 @@ impl Network {
         self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.in_flight_dish = Some(dish_id.to_owned());
+        self.in_flight_dish_label = self.active_dish_label.clone();
         self.write_banner = None;
         account.set_device_paused(
             dish_id.to_owned(),
@@ -484,6 +491,7 @@ impl Network {
         self.confirm_missing = None;
         self.in_flight = Some(rx);
         self.in_flight_dish = Some(dish_id.to_owned());
+        self.in_flight_dish_label = self.active_dish_label.clone();
         self.write_banner = None;
         account.rename_device(
             dish_id.to_owned(),
@@ -497,24 +505,35 @@ impl Network {
     }
 
     pub fn poll_write(&mut self) {
+        self.rules_panel.poll_release(self.prefs_folder.as_ref());
         let Some(rx) = &self.in_flight else {
             return;
         };
         if let Ok(outcome) = rx.try_recv() {
             let outcome_dish = self.in_flight_dish.take();
+            let outcome_label = self.in_flight_dish_label.take();
             self.in_flight = None;
+            let cross_dish = outcome_dish.is_some() && outcome_dish != self.active_dish;
+            let label_msg = |msg: String| {
+                if cross_dish {
+                    let dish = outcome_label.as_deref().unwrap_or("Previous dish");
+                    format!("{dish}: {msg}")
+                } else {
+                    msg
+                }
+            };
             match outcome {
                 DeviceWriteOutcome::Confirmed { message } => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: false,
-                        message,
+                        message: label_msg(message),
                         detail: None,
                     });
                 }
                 DeviceWriteOutcome::ConfirmedWithWarning { message } => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: true,
-                        message,
+                        message: label_msg(message),
                         detail: None,
                     });
                 }
@@ -525,7 +544,7 @@ impl Network {
                     new_name,
                     live,
                 } => {
-                    if outcome_dish.is_some() && outcome_dish == self.active_dish {
+                    if !cross_dish && outcome_dish.is_some() {
                         self.write_banner = None;
                         self.confirm_empty = Some(EmptyConfirm {
                             dish_id: outcome_dish,
@@ -537,7 +556,7 @@ impl Network {
                     } else {
                         self.write_banner = Some(WriteBanner {
                             is_warning: true,
-                            message,
+                            message: label_msg(message),
                             detail: None,
                         });
                     }
@@ -550,7 +569,7 @@ impl Network {
                     new_name,
                     live,
                 } => {
-                    if outcome_dish.is_some() && outcome_dish == self.active_dish {
+                    if !cross_dish && outcome_dish.is_some() {
                         // Show only the popup — never duplicate the same message in the banner.
                         self.write_banner = None;
                         self.confirm_missing = Some(MissingConfirm {
@@ -565,7 +584,7 @@ impl Network {
                     } else {
                         self.write_banner = Some(WriteBanner {
                             is_warning: true,
-                            message,
+                            message: label_msg(message),
                             detail: None,
                         });
                     }
@@ -573,7 +592,7 @@ impl Network {
                 DeviceWriteOutcome::NoEffect { message } => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: true,
-                        message,
+                        message: label_msg(message),
                         detail: None,
                     });
                 }
@@ -583,15 +602,16 @@ impl Network {
                 | DeviceWriteOutcome::Unconfirmed { message, detail } => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: true,
-                        message,
+                        message: label_msg(message),
                         detail,
                     });
                 }
                 DeviceWriteOutcome::SignedOut => {
                     self.write_banner = Some(WriteBanner {
                         is_warning: true,
-                        message: "Your Starlink login expired. Sign in again to make changes."
-                            .into(),
+                        message: label_msg(
+                            "Your Starlink login expired. Sign in again to make changes.".into(),
+                        ),
                         detail: None,
                     });
                 }
@@ -608,10 +628,19 @@ impl Network {
     ) -> bool {
         let mut open_router_settings = false;
         let new_dish = nctx.dish_id.map(str::to_owned);
-        if new_dish.is_none() || nctx.login_expired || new_dish != self.active_dish {
+        if new_dish.is_none()
+            || nctx.login_expired
+            || nctx.switching_dish
+            || new_dish != self.active_dish
+        {
             self.confirm_pause = None;
             self.confirm_empty = None;
             self.confirm_missing = None;
+        }
+        if nctx.dish_id.is_some() && !nctx.dish_name.is_empty() {
+            self.active_dish_label = Some(nctx.dish_name.to_owned());
+        } else if nctx.dish_id.is_none() {
+            self.active_dish_label = None;
         }
         if new_dish != self.active_dish {
             let switched_dish = self.active_dish.is_some() && new_dish.is_some();
@@ -736,6 +765,7 @@ impl Network {
             && nctx.dish_id.is_some()
             && nctx.router_id.is_some()
             && nctx.dish_reachable
+            && !nctx.switching_dish
             && !nctx.login_expired
             && self.in_flight.is_none();
 
@@ -852,6 +882,7 @@ impl Network {
                     &owned_clients,
                     &host_keys,
                     nctx.dish_reachable,
+                    nctx.switching_dish,
                     nctx.demo_mode,
                 ) {
                     crate::rules_ui::RulesAction::None => {}
@@ -1116,7 +1147,9 @@ impl Network {
             self.opened = Some(ck);
             self.focus_rename = true;
         }
-        if let Some(dish_id) = nctx.dish_id {
+        if !nctx.switching_dish
+            && let Some(dish_id) = nctx.dish_id
+        {
             if let Some(on) = pending_notify_new {
                 let d = self
                     .device_notify
@@ -1163,11 +1196,15 @@ impl Network {
                 }
             }
         }
-        if let Some(mut p) = pending_pause_modal {
+        if !nctx.switching_dish
+            && let Some(mut p) = pending_pause_modal
+        {
             p.dish_id = nctx.dish_id.map(str::to_owned);
             self.confirm_pause = Some(p);
         }
-        if let Some(dish_id) = nctx.dish_id {
+        if !nctx.switching_dish
+            && let Some(dish_id) = nctx.dish_id
+        {
             if let Some(host_choice) = pending_set_host {
                 let picked_host = host_choice.is_some();
                 self.prefs.set_host(dish_id, host_choice);
@@ -1229,8 +1266,9 @@ impl Network {
                 }
             }
         }
-        if let (Some(account), Some(dish_id), Some(router_id)) =
-            (nctx.account, nctx.dish_id, nctx.router_id)
+        if !nctx.switching_dish
+            && let (Some(account), Some(dish_id), Some(router_id)) =
+                (nctx.account, nctx.dish_id, nctx.router_id)
         {
             if let Some(client) = pending_unpause {
                 self.trigger_pause_write(account, dish_id, router_id, &client, false);

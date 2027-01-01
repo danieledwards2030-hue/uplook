@@ -248,13 +248,27 @@ pub fn run() -> Result<u8, String> {
                     Err(Problem::SignedOut) => SIGNED_OUT_RETRY_MS,
                     Err(Problem::Other(_)) => RETRY_AFTER_MS,
                 };
-        } else if refused.is_none()
-            && (sleep_jumped || rules::any_rule_due(&folder, now))
-            && let Some(account) = &mut recorder
-        {
-            // Items 7 & 8: start/end schedules and countdowns within ~1 minute (and
-            // immediately after sleep), using only the approved read/write/read-back.
-            rules::tick_all_dishes(account, &store, &folder, now, sleep_jumped);
+        } else if refused.is_none() && (sleep_jumped || rules::any_rule_due(&folder, now)) {
+            let account = match &mut recorder {
+                Some(account) => Some(account),
+                None => {
+                    let opened = Vault::open(&folder).and_then(|vault| {
+                        let session = vault.load()?.ok_or("Waiting for you to sign in")?;
+                        Ok((session, vault))
+                    });
+                    match opened {
+                        Ok((session, vault)) => {
+                            Some(recorder.insert(account(session, Some(vault))))
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
+            if let Some(account) = account {
+                // Items 7 & 8: start/end schedules and countdowns within ~1 minute (and
+                // immediately after sleep), using only the approved read/write/read-back.
+                rules::tick_all_dishes(account, &store, &folder, now, sleep_jumped);
+            }
         }
         std::thread::sleep(LOOK_EVERY);
     }

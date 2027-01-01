@@ -389,12 +389,12 @@ impl RouterSettingsPage {
                         }
                         self.loaded = Some(config);
                         self.read_error = None;
-                    }
-                    if target == Some(WriteTarget::Mesh) {
-                        self.editing_mesh_id = None;
-                        self.draft_mesh_name.clear();
-                    } else if target == Some(WriteTarget::Wifi) {
-                        self.clear_wifi_secrets();
+                        if target == Some(WriteTarget::Mesh) {
+                            self.editing_mesh_id = None;
+                            self.draft_mesh_name.clear();
+                        } else if target == Some(WriteTarget::Wifi) {
+                            self.clear_wifi_secrets();
+                        }
                     }
                     self.write_banner_dish = Some(dish_name.clone());
                     self.write_banner_dish_id = Some(dish_id);

@@ -59,6 +59,7 @@ pub const RELEASE_SLOW_RETRY_MS: f64 = 60.0 * 60_000.0;
 const EMPTY_RECHECK_MS: f64 = 24.0 * 3_600_000.0;
 /// Retry delay for failed pause attempts and in-doubt reconciles (5 minutes).
 pub const PAUSE_RETRY_MS: f64 = 5.0 * 60_000.0;
+const RULE_ABORTED: &str = "__rule_aborted__";
 
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const SHORT_MONTHS: [&str; 12] = [
@@ -806,7 +807,7 @@ pub fn paused_by_rules(
                     r.client_key == *client_key
                         && r.key() != deleting_rk
                         && r.auto_pause
-                        && dish.meta.get(&r.key()).is_none_or(|m| m.enabled)
+                        && rule_active_at(&dish.meta, &r.key(), crate::now_ms())
                         && r.holds_device()
                 });
                 let owned_here = own.rule_keys.iter().any(|k| k == deleting_rk)
@@ -1298,7 +1299,8 @@ pub fn next_morning_7am_ms(now_ms: f64) -> f64 {
     now_ms + 8.0 * 3_600_000.0
 }
 
-/// Best-effort append to the per-device `rule_log` table without failing rule actions.
+/// Best-effort append to the per-device `rule_log` table without failing rule actions
+/// or blocking the UI thread.
 fn log_rule_event(
     store: Option<&Store>,
     folder: &Path,
@@ -1310,8 +1312,17 @@ fn log_rule_event(
 ) {
     if let Some(s) = store {
         let _ = s.add_rule_log(dish_id, client_key, at_ms, action, detail);
-    } else if let Ok(s) = Store::open(folder) {
-        let _ = s.add_rule_log(dish_id, client_key, at_ms, action, detail);
+    } else {
+        let folder = folder.to_path_buf();
+        let dish_id = dish_id.to_owned();
+        let client_key = client_key.to_owned();
+        let action = action.to_owned();
+        let detail = detail.to_owned();
+        std::thread::spawn(move || {
+            if let Ok(s) = Store::open(&folder) {
+                let _ = s.add_rule_log(&dish_id, &client_key, at_ms, &action, &detail);
+            }
+        });
     }
 }
 
@@ -1338,7 +1349,13 @@ pub fn snooze_rule(
         let Some(dish) = file.dishes.get_mut(dish_id) else {
             return Vec::new();
         };
-        let meta = dish.meta.entry(rule_key.to_owned()).or_default();
+        let meta = dish
+            .meta
+            .entry(rule_key.to_owned())
+            .or_insert_with(|| RuleMeta {
+                enabled: true,
+                ..Default::default()
+            });
         meta.snoozed_until_ms = Some(until_ms);
         let mut to_release = Vec::new();
         if let Some(rule) = dish.rules.iter().find(|r| r.key() == rule_key) {
@@ -1426,7 +1443,13 @@ pub fn snooze_group(
             .map(|r| (r.key(), r.client_key.clone()))
             .collect();
         for (rk, ck) in &pairs {
-            dish.meta.entry(rk.clone()).or_default().snoozed_until_ms = Some(until_ms);
+            dish.meta
+                .entry(rk.clone())
+                .or_insert_with(|| RuleMeta {
+                    enabled: true,
+                    ..Default::default()
+                })
+                .snoozed_until_ms = Some(until_ms);
             if !logged_keys.contains(ck) {
                 logged_keys.push(ck.clone());
             }
@@ -2333,7 +2356,7 @@ pub fn evaluate_and_apply_dish(
     }
 
     // 2. Execute owed pauses (saves "about to pause" BEFORE sending — item 4!).
-    for (ck, holding) in to_pause {
+    for (ck, _holding) in to_pause {
         let client = live_clients_snapshot
             .iter()
             .find(|c| usage_key(c["clientId"].as_u64(), c["macAddress"].as_str()) == ck);
@@ -2392,7 +2415,6 @@ pub fn evaluate_and_apply_dish(
             client_id: u64,
             label: &'a str,
             mac: Option<&'a str>,
-            holding: &'a [String],
             live_clients: &'a [Value],
             fresh_clients: bool,
             target: &'a Value,
@@ -2401,6 +2423,19 @@ pub fn evaluate_and_apply_dish(
         }
 
         impl WriteHooks for RulePauseHooks<'_> {
+            fn settled(&mut self, before: &Value, _saved: &mut SavedRouterConfigs) -> Settled {
+                let none = Vec::new();
+                let entries = before["clientConfigs"].as_array().unwrap_or(&none);
+                if entries
+                    .iter()
+                    .find(|e| e["clientId"].as_u64() == Some(self.client_id))
+                    .is_some_and(is_permanently_blocked)
+                {
+                    return Settled::Yes;
+                }
+                Settled::No
+            }
+
             fn still_valid(&self) -> Result<(), String> {
                 Ok(())
             }
@@ -2448,8 +2483,18 @@ pub fn evaluate_and_apply_dish(
 
             fn before_send(&mut self) -> Result<(), String> {
                 // Item 4: persist "this rule is about to pause this device" BEFORE sending!
-                update_rules(self.folder, |f| {
+                let proceed = update_rules(self.folder, |f| {
                     let d = f.dishes.entry(self.dish_id.to_owned()).or_default();
+                    let fresh_holding =
+                        holding_rule_keys_at(&d.rules, &d.meta, self.client_key, self.now_ms);
+                    let overridden =
+                        d.pauses.get(self.client_key).and_then(|p| p.overridden) == Some(true);
+                    let existing = d.ownership.get(self.client_key);
+                    let by_hand = existing.is_some_and(|o| o.by_hand);
+                    let already_paused = existing.is_some_and(|o| o.rule_paused);
+                    if fresh_holding.is_empty() || overridden || by_hand || already_paused {
+                        return false;
+                    }
                     let own = d
                         .ownership
                         .entry(self.client_key.to_owned())
@@ -2460,7 +2505,7 @@ pub fn evaluate_and_apply_dish(
                     own.client_id = Some(self.client_id);
                     own.label = self.label.to_owned();
                     own.mac_address = self.mac.map(str::to_owned);
-                    own.rule_keys = self.holding.to_vec();
+                    own.rule_keys = fresh_holding;
                     own.by_hand = false;
                     own.in_doubt = true;
                     own.list_confirmed = false;
@@ -2478,7 +2523,12 @@ pub fn evaluate_and_apply_dish(
                             overridden: None,
                         },
                     );
-                })
+                    true
+                })?;
+                if !proceed {
+                    return Err(RULE_ABORTED.into());
+                }
+                Ok(())
             }
         }
 
@@ -2501,7 +2551,6 @@ pub fn evaluate_and_apply_dish(
             client_id,
             label: &label,
             mac: mac.as_deref(),
-            holding: &holding,
             live_clients: &live_clients_snapshot,
             fresh_clients: fresh_clients.is_some(),
             target: client,
@@ -2618,6 +2667,27 @@ pub fn evaluate_and_apply_dish(
                     }
                 });
             }
+            DeviceWriteOutcome::AlreadySet => {
+                let _ = update_rules(folder, |f| {
+                    if let Some(d) = f.dishes.get_mut(dish_id) {
+                        let own = d
+                            .ownership
+                            .entry(ck.clone())
+                            .or_insert_with(|| PauseOwnership {
+                                client_key: ck.clone(),
+                                client_id: Some(client_id),
+                                label: label.clone(),
+                                mac_address: mac.clone(),
+                                ..Default::default()
+                            });
+                        own.by_hand = true;
+                        own.waiting_reconnect = false;
+                        own.next_retry_ms = None;
+                        own.in_doubt = false;
+                    }
+                });
+            }
+            DeviceWriteOutcome::Failed { ref message, .. } if message == RULE_ABORTED => {}
             other => {
                 // The router can be slow to show a change it took, so a check that does not
                 // show it leaves the doubt standing until the next look.
@@ -2709,6 +2779,10 @@ pub fn evaluate_and_apply_dish(
             });
 
         struct ReleaseHooks<'a> {
+            folder: &'a Path,
+            dish_id: &'a str,
+            client_key: &'a str,
+            now_ms: f64,
             router_id: &'a str,
             client_id: u64,
             live_clients: &'a [Value],
@@ -2746,6 +2820,20 @@ pub fn evaluate_and_apply_dish(
                 }
             }
             fn still_valid(&self) -> Result<(), String> {
+                let rules_file = load_rules(self.folder);
+                let Some(d) = rules_file.dishes.get(self.dish_id) else {
+                    return Err(RULE_ABORTED.into());
+                };
+                let Some(own) = d.ownership.get(self.client_key) else {
+                    return Err(RULE_ABORTED.into());
+                };
+                if own.by_hand
+                    || !own.is_owned_by_rules()
+                    || !holding_rule_keys_at(&d.rules, &d.meta, self.client_key, self.now_ms)
+                        .is_empty()
+                {
+                    return Err(RULE_ABORTED.into());
+                }
                 Ok(())
             }
             fn check_host(&self, _: Option<&Value>) -> Result<(), String> {
@@ -2766,6 +2854,10 @@ pub fn evaluate_and_apply_dish(
             lock_timeout: LOCK_TIMEOUT,
         };
         let mut hooks = ReleaseHooks {
+            folder,
+            dish_id,
+            client_key: &ck,
+            now_ms,
             router_id,
             client_id,
             live_clients: &live_clients_snapshot,
@@ -2858,6 +2950,7 @@ pub fn evaluate_and_apply_dish(
                     }
                 });
             }
+            DeviceWriteOutcome::Failed { ref message, .. } if message == RULE_ABORTED => {}
             other => {
                 let err_msg = match other {
                     DeviceWriteOutcome::Failed { message, .. }

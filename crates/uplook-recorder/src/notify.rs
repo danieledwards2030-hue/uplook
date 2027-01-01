@@ -479,7 +479,10 @@ fn send_os_notification(title: String, body: String) {
                 let (): () = msg_send![&content, setBody: &*ns_body];
                 let sound: Retained<AnyObject> = msg_send![sound_cls, defaultSound];
                 let (): () = msg_send![&content, setSound: &*sound];
-                let id = NSString::from_str(&format!("uplook-{}", crate::now_ms() as u64));
+                static NOTIFY_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = NOTIFY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = NSString::from_str(&format!("uplook-{}-{seq}", crate::now_ms() as u64));
                 let nil_trigger: *const AnyObject = std::ptr::null();
                 let req: Retained<AnyObject> = msg_send![
                     req_cls,
@@ -649,9 +652,9 @@ pub fn sleep_wake_overdue(
     let wake_key = format!("sleep-wake-overdue-{dish}-{wake_ms}");
     let unreach_key = alert_prefix(dish, AlertSource::System) + "dishUnreachable";
     let pending_key = format!("sleep-wake-pending-{dish}");
-    let first_wake = store.claim_notice(&wake_key, now_ms).unwrap_or(false);
-    let first_unreach = store.claim_notice(&unreach_key, now_ms).unwrap_or(false);
-    if first_wake && first_unreach {
+    if store.claim_notice(&wake_key, now_ms).unwrap_or(false)
+        && store.claim_notice(&unreach_key, now_ms).unwrap_or(false)
+    {
         let _ = store.claim_notice(&pending_key, now_ms);
         if should_send_os(true, now_ms) {
             let stale_note = if is_stale {

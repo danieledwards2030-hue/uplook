@@ -433,8 +433,7 @@ pub struct RulesPanel {
     kept: FileCache<Result<Arc<RulesFile>, String>>,
     pending_delete: Option<PendingDelete>,
     release_rx: Option<Receiver<ReleaseBatchResult>>,
-    manual_unpause_rx: Option<Receiver<ReleaseBatchResult>>,
-    manual_unpause_label: Option<String>,
+    manual_unpause_pending: Vec<(String, Receiver<ReleaseBatchResult>)>,
 }
 
 impl RulesPanel {
@@ -500,23 +499,46 @@ impl RulesPanel {
             }
         }
         // Item 5: always show the result of Unpause from "Still paused" (works offline too!).
-        if let Some(rx) = &self.manual_unpause_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            self.manual_unpause_rx = None;
-            let lbl = self
-                .manual_unpause_label
-                .take()
-                .unwrap_or_else(|| "Device".into());
-            if result.still_paused.is_empty() {
-                self.banner = Some((false, format!("Unpaused {lbl} (confirmed by your router).")));
-            } else {
-                let details: Vec<String> = result
-                    .still_paused
-                    .iter()
-                    .map(|(n, why)| format!("{n}: {why}"))
-                    .collect();
-                self.banner = Some((true, format!("Still paused — {}", details.join(", "))));
+        let mut still_pending = Vec::new();
+        let mut done = Vec::new();
+        for (lbl, rx) in self.manual_unpause_pending.drain(..) {
+            match rx.try_recv() {
+                Ok(result) => done.push((lbl, result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => still_pending.push((lbl, rx)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done.push((
+                        lbl.clone(),
+                        ReleaseBatchResult {
+                            released: Vec::new(),
+                            still_paused: vec![(lbl, "Unpause stopped unexpectedly.".into())],
+                        },
+                    ));
+                }
+            }
+        }
+        self.manual_unpause_pending = still_pending;
+        if !done.is_empty() {
+            let mut released = Vec::new();
+            let mut failures = Vec::new();
+            for (lbl, result) in done {
+                if result.still_paused.is_empty() {
+                    released.push(lbl);
+                } else {
+                    for (n, why) in result.still_paused {
+                        failures.push(format!("{n}: {why}"));
+                    }
+                }
+            }
+            if !failures.is_empty() {
+                self.banner = Some((true, format!("Still paused — {}", failures.join(", "))));
+            } else if !released.is_empty() {
+                self.banner = Some((
+                    false,
+                    format!(
+                        "Unpaused {} (confirmed by your router).",
+                        released.join(", ")
+                    ),
+                ));
             }
         }
     }
@@ -555,11 +577,14 @@ impl RulesPanel {
         live_devices: &[Value],
         host_keys: &HashSet<String>,
         dish_reachable: bool,
+        switching_dish: bool,
         demo_mode: bool,
     ) -> RulesAction {
         let mut action = RulesAction::None;
-        if dish_id != self.active_dish.as_deref() {
-            self.active_dish = dish_id.map(str::to_owned);
+        if switching_dish || dish_id != self.active_dish.as_deref() {
+            if dish_id != self.active_dish.as_deref() {
+                self.active_dish = dish_id.map(str::to_owned);
+            }
             self.form = None;
             self.form_error = None;
             if self.release_rx.is_none() {
@@ -568,6 +593,21 @@ impl RulesPanel {
         }
         self.poll_release(folder);
         let now_ms = crate::feed::now_ms();
+        if switching_dish {
+            card(ui, "Rules", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(
+                            "Switching dishes… Rules will unlock once the selected dish loads.",
+                        )
+                        .color(muted())
+                        .size(13.0),
+                    );
+                });
+            });
+            return action;
+        }
 
         let (Some(dir), Some(dish)) = (folder, dish_id) else {
             card(ui, "Rules", |ui| {
@@ -682,7 +722,11 @@ impl RulesPanel {
                                 .color(critical())
                                 .size(12.5),
                             );
-                            if self.manual_unpause_rx.is_some() {
+                            if self
+                                .manual_unpause_pending
+                                .iter()
+                                .any(|(lbl, _)| lbl == name)
+                            {
                                 ui.spinner();
                             } else if outlined_button(ui, "Unpause").clicked() {
                                 if let Some(feed) = account {
@@ -697,8 +741,7 @@ impl RulesPanel {
                                         mac_address: own.mac_address.clone(),
                                     };
                                     let (tx, rx) = channel();
-                                    self.manual_unpause_rx = Some(rx);
-                                    self.manual_unpause_label = Some(name.to_owned());
+                                    self.manual_unpause_pending.push((name.to_owned(), rx));
                                     feed.release_rule_devices(dir.clone(), vec![target], tx);
                                 } else {
                                     self.banner = Some((
@@ -967,9 +1010,8 @@ impl RulesPanel {
                                         && let Some(feed) = account
                                     {
                                         let (tx, rx) = channel();
-                                        self.manual_unpause_rx = Some(rx);
-                                        self.manual_unpause_label =
-                                            Some(format!("group {}", group.name));
+                                        self.manual_unpause_pending
+                                            .push((format!("group {}", group.name), rx));
                                         feed.release_rule_devices(dir.clone(), to_release, tx);
                                     }
                                     self.banner = Some((
@@ -1212,8 +1254,7 @@ impl RulesPanel {
                                         && let Some(feed) = account
                                     {
                                         let (tx, rx) = channel();
-                                        self.manual_unpause_rx = Some(rx);
-                                        self.manual_unpause_label = Some(label.to_owned());
+                                        self.manual_unpause_pending.push((label.to_owned(), rx));
                                         feed.release_rule_devices(dir.clone(), to_release, tx);
                                     }
                                     self.banner = Some((

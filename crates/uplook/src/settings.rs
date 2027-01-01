@@ -1457,9 +1457,8 @@ impl Settings {
         self.recorder_problem.as_deref()
     }
 
-    /// The question about paused devices, and what follows the answer. True to sign out.
-    pub fn release_step(&mut self, ui: &egui::Ui, account: Option<&AccountFeed>) -> bool {
-        let mut sign_out = false;
+    /// Polls any in-flight rule-device release started from Settings. Returns true to sign out.
+    pub fn poll_release(&mut self) -> bool {
         if let Some(rx) = &self.release_rx
             && let Ok(res) = rx.try_recv()
         {
@@ -1470,7 +1469,7 @@ impl Settings {
                         self.confirm_signout = false;
                         self.paused_devices.clear();
                         self.release_error = None;
-                        sign_out = true;
+                        return true;
                     }
                     Some(ReleaseIntent::TurnOffRecording) => {
                         if let Some(folder) = &self.folder {
@@ -1491,6 +1490,12 @@ impl Settings {
                 self.release_error = Some(format!("Still paused: {}.", list.join(", ")));
             }
         }
+        false
+    }
+
+    /// The question about paused devices, and what follows the answer. True to sign out.
+    pub fn release_step(&mut self, ui: &egui::Ui, account: Option<&AccountFeed>) -> bool {
+        let mut sign_out = self.poll_release();
 
         if let Some(intent) = self.release_intent
             && !self.paused_devices.is_empty()

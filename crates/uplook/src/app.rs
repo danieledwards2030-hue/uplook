@@ -372,6 +372,11 @@ impl App {
     }
 
     fn sign_out(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(win) = self.mac_signin.take() {
+            win.close();
+        }
+        self.signing_in = None;
         self.account = None;
         self.login_expired = false;
         self.expired = None;
@@ -549,7 +554,8 @@ impl App {
             if let Some(account) = &self.account {
                 let ov = account.overview();
                 let count = ov.reported_ms.len();
-                let chosen = ov.chosen;
+                let loaded = Self::dish_index(&ov);
+                let switching = ov.requested_dish_id.is_some() && ov.requested_dish_id != ov.dish;
                 let raw_name = |at: usize| ov.dish_names.get(at).and_then(|n| n.as_deref());
                 let label_at = |at: usize| format_dish_label(raw_name(at), at);
                 let draw_icon = |ui: &mut egui::Ui| {
@@ -565,15 +571,20 @@ impl App {
                         ui.label(RichText::new(label_at(0)).strong().color(text()).size(13.0));
                     }
                     _ => {
+                        let selected = if switching {
+                            format!("{} · Switching…", label_at(loaded))
+                        } else {
+                            label_at(loaded)
+                        };
                         egui::ComboBox::from_id_salt("top_dish_picker")
-                            .width(136.0)
-                            .selected_text(label_at(chosen))
+                            .width(if switching { 196.0 } else { 136.0 })
+                            .selected_text(selected)
                             .show_ui(ui, |ui| {
                                 for at in 0..count {
                                     let item = raw_name(at)
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| format!("Dish {}", at + 1));
-                                    if ui.selectable_label(at == chosen, item).clicked() {
+                                    if ui.selectable_label(at == loaded, item).clicked() {
                                         switch_dish = ov.dish_ids.get(at).cloned();
                                     }
                                 }
@@ -783,8 +794,10 @@ impl App {
             let nctx = NetworkContext {
                 account: None,
                 dish_id: Some(&dish_id),
+                dish_name: &demo.dish_name,
                 router_id: Some(&router_id),
                 dish_reachable: true,
+                switching_dish: false,
                 login_expired: false,
                 fake_mode: false,
                 demo_mode: true,
@@ -807,8 +820,10 @@ impl App {
                 let nctx = NetworkContext {
                     account: None,
                     dish_id: None,
+                    dish_name: snap.dish_label.as_deref().unwrap_or(""),
                     router_id: None,
                     dish_reachable: false,
+                    switching_dish: false,
                     login_expired: true,
                     fake_mode: self.fake_mode,
                     demo_mode: false,
@@ -838,22 +853,30 @@ impl App {
             );
             return;
         };
-        let (router, main_router, dish_id, dish_reachable) = {
+        let (router, main_router, dish_id, dish_name, dish_reachable, switching_dish) = {
             let ov = account.overview();
             let reachable = !ov.dish_unreachable && !ov.dish_quiet && !ov.internet_unreachable;
+            let loaded = Self::dish_index(&ov);
+            let raw = ov.dish_names.get(loaded).and_then(|n| n.as_deref());
+            let name = format_dish_label(raw, loaded);
+            let switching = ov.requested_dish_id.is_some() && ov.requested_dish_id != ov.dish;
             (
                 ov.router.clone(),
                 ov.main_router.clone(),
                 ov.dish.clone(),
+                name,
                 reachable,
+                switching,
             )
         };
         let router_id = main_router.as_ref().ok().map(String::as_str);
         let nctx = NetworkContext {
             account: Some(account),
             dish_id: dish_id.as_deref(),
+            dish_name: &dish_name,
             router_id,
             dish_reachable,
+            switching_dish,
             login_expired: false,
             fake_mode: self.fake_mode,
             demo_mode: false,
@@ -1132,7 +1155,7 @@ impl App {
                         uplook_recorder::dish_settings::reboot_in_grace(&folder, id, feed::now_ms())
                     })
                 });
-                let (router_status, client_count) = self
+                let (router_status, client_count, switching_dish) = self
                     .account
                     .as_ref()
                     .map(|a| {
@@ -1144,9 +1167,11 @@ impl App {
                             .then(|| ov.router.status.clone());
                         let count =
                             (!ov.router.clients.is_empty()).then_some(ov.router.clients.len());
-                        (rs, count)
+                        let switching =
+                            ov.requested_dish_id.is_some() && ov.requested_dish_id != ov.dish;
+                        (rs, count, switching)
                     })
-                    .unwrap_or((None, None));
+                    .unwrap_or((None, None, false));
                 let active_alerts = self.alerts.active_dish_alert_keys();
                 self.dish_settings.show(
                     ui,
@@ -1155,7 +1180,9 @@ impl App {
                     dish_id.as_deref(),
                     &dish_name,
                     asleep_info,
-                    if asleep_info.is_some() {
+                    if switching_dish {
+                        Some("switching dishes…")
+                    } else if asleep_info.is_some() {
                         None
                     } else {
                         dish_off_reason
@@ -1278,7 +1305,15 @@ impl App {
                 } else {
                     None
                 };
-                let effective_off = asleep_reason.as_deref().or(dish_off_reason);
+                let switching_dish = self.account.as_ref().is_some_and(|a| {
+                    let ov = a.overview();
+                    ov.requested_dish_id.is_some() && ov.requested_dish_id != ov.dish
+                });
+                let effective_off = if switching_dish {
+                    Some("switching dishes…")
+                } else {
+                    asleep_reason.as_deref().or(dish_off_reason)
+                };
                 let active_alerts = self.alerts.active_dish_alert_keys();
                 let prefs_folder = self.demo.as_ref().map(|d| d.folder.clone()).or_else(|| {
                     self.persist_prefs
@@ -1607,6 +1642,9 @@ impl eframe::App for App {
         // Keep any in-flight dish settings write/read finishing even if the user leaves the page (item 8).
         self.dish_settings.poll_background();
         self.router_settings.poll_background();
+        if self.settings.poll_release() {
+            self.sign_out();
+        }
 
         let minimized = ctx.input(|input| input.viewport().minimized == Some(true));
         // Router is read ONLY while Network page is showing (never on subviews/other tabs).

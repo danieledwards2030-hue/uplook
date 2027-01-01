@@ -1364,6 +1364,9 @@ impl Worker {
                 message: "Your Starlink login expired. Nothing was sent. Sign in again.".into(),
             };
         }
+        if !self.dish_still_selected(&dish_id) {
+            return DishConfigWriteOutcome::DishSwitched;
+        }
         let write_result = match &change {
             DishConfigChange::SnowMelt(mode) => self.account.set_snow_melt_mode(&dish_id, *mode),
             DishConfigChange::SleepSchedule {
@@ -2002,6 +2005,9 @@ impl Worker {
             };
         }
 
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
         // Single narrow write (never retried).
         let write_res = self
             .account
@@ -2247,6 +2253,9 @@ impl Worker {
             };
         }
 
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
         // Single narrow write (never retried).
         let write_res = self.account.set_custom_dns(&router_id, &normalized);
         let write_err = match self.classify_router_write_error(write_res) {
@@ -2492,6 +2501,10 @@ impl Worker {
             };
         }
 
+        if !self.dish_still_selected(&dish_id) {
+            scrub_secrets(&mut update, &mut change);
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
         // Single narrow write (never retried). Scrub passwords immediately afterward.
         let write_res = self
             .account
@@ -2528,6 +2541,9 @@ impl Worker {
         // Release router-write.lock while waiting 45 seconds without contacting the router.
         drop(lock_guard.take());
         for _ in 0..90 {
+            if !self.dish_still_selected(&dish_id) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
 
@@ -2680,6 +2696,19 @@ impl Worker {
         if !self.dish_still_selected(&dish_id) {
             return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
         }
+        let expected_router = if enabled {
+            self.main_router.as_deref() == Ok(router_id.as_str())
+        } else {
+            self.main_router.as_deref() == Ok(router_id.as_str())
+                || lock(&self.overview).bypassed_router.as_deref() == Some(router_id.as_str())
+        };
+        if !expected_router {
+            return RouterConfigWriteOutcome::Refused {
+                dish_id,
+                dish_name,
+                message: "This router does not match the selected dish. Nothing was sent.".into(),
+            };
+        }
         if lock(&self.overview).signed_out
             || matches!(self.account.ensure_signed_in(), Err(CloudError::SignedOut))
         {
@@ -2713,6 +2742,9 @@ impl Worker {
             };
         }
 
+        if !self.dish_still_selected(&dish_id) {
+            return RouterConfigWriteOutcome::DishSwitched { dish_id, dish_name };
+        }
         // Single narrow write (never retried).
         let write_res = self.account.set_bypass_mode(&router_id, enabled);
         let write_err = match self.classify_router_write_error(write_res) {
@@ -2738,6 +2770,9 @@ impl Worker {
         if write_err.is_some() {
             drop(lock_guard.take());
             for _ in 0..30 {
+                if !self.dish_still_selected(&dish_id) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
